@@ -1118,3 +1118,24 @@ def test_wait_document_ready_polls_until_new_doc_collections_respond():
     module.wait_document_ready(doc, attempts=5, delay=0.01, sleep=lambda _s: None)
     assert doc.calls == 3
 
+
+def test_connect_app_explains_uac_on_mk_e_unavailable(monkeypatch):
+    import sys
+    import types
+
+    def _boom(_progid):
+        raise RuntimeError("(-2147221021, 'Операция недоступна', None, None)")
+
+    client_mod = types.SimpleNamespace(GetActiveObject=_boom)
+    monkeypatch.setitem(sys.modules, "win32com", types.SimpleNamespace(client=client_mod))
+    monkeypatch.setitem(sys.modules, "win32com.client", client_mod)
+    monkeypatch.setattr(module, "_co_initialize", lambda: False)
+    builder = module.AcadBuilder({})
+    with pytest.raises(module.AcadConnectionError) as exc_info:
+        builder.connect_app()
+    msg = str(exc_info.value)
+    assert "От имени администратора" in msg
+    assert "код Windows COM: -2147221021" in msg
+    assert "Операция недоступна" not in msg
+
+

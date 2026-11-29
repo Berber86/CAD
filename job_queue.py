@@ -109,6 +109,24 @@ def session_log_path(job_folder: str | Path) -> Path:
     return data_dir_for(job_folder) / SESSION_LOG_NAME
 
 
+_SESSION_LOG_NOISE = (
+    # Дублирующие промежуточные строки ожидания/пересказа — в готовом файле
+    # отчёта достаточно самих ответов, найденных копий страниц и итогов файла.
+    re.compile(r"^Поиск:\s*запрос\b"),
+    re.compile(r"^Поиск завершён:"),
+    re.compile(r"^Разбор:\s*запрос\b"),
+    re.compile(r"^Разбор:\s*получено описаний\b"),
+    re.compile(r"^номера соседей первой ответила:"),
+    re.compile(r"^Подготовка схемы:"),
+)
+
+
+def _is_session_noise(text: str) -> bool:
+    return log_mode.is_log_file_noise(text) or any(
+        p.search(text) for p in _SESSION_LOG_NOISE
+    )
+
+
 def session_log_lines(entries: Iterable[Sequence[str]]) -> list[str]:
     """
     Тело ``session_log.txt`` из записей приёмника ``(метка, источник, уровень, текст)``.
@@ -117,8 +135,8 @@ def session_log_lines(entries: Iterable[Sequence[str]]) -> list[str]:
     поток: каждая страница OCR, каждый шаг загрузки и каждый повтор повторов
     при повторах запросов — читать такой лог тяжело и человеку, и при разборе
     сбоев. Теперь из информационных записей уходит только механический шум
-    (``log_mode.is_log_file_noise``: постраничные счётчики, шаги загрузок,
-    технические параметры), повторы подряд схлопываются в одну строку со
+    и живые ожидания/дубли (``log_mode.is_log_file_noise`` и
+    ``_SESSION_LOG_NOISE``), повторы подряд схлопываются в одну строку со
     счётчиком, а весь содержательный ход работы — шаги, итоги, предупреждения
     и ошибки любой длины — остаётся как был.
     """
@@ -127,7 +145,7 @@ def session_log_lines(entries: Iterable[Sequence[str]]) -> list[str]:
         text = str(text)
         if not text.strip():
             continue
-        if str(level) == log_mode.LEVEL_INFO and log_mode.is_log_file_noise(text):
+        if str(level) == log_mode.LEVEL_INFO and _is_session_noise(text):
             continue
         kept.append((str(stamp), str(source), str(level), text))
     grouped: list[list] = []

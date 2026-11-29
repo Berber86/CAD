@@ -129,7 +129,7 @@ class IntakeOutcome:
             lines.extend(f"  • {record.file}"
                          + (f" — {record.doc_type} от {record.doc_date}" if record.doc_type else "")
                          + (f", описание стр. {record.pages}" if record.pages else
-                            (", поиск страниц пропущен" if self.page_search_skipped
+                            (", полный PDF (страницы ищет Шаг 1)" if self.page_search_skipped
                              else ", страницы описания не найдены"))
                          for record in self.records)
         else:
@@ -489,6 +489,7 @@ def _collect_deeds_richmond(
                 target_dir=target_dir, base_url=base_url,
                 download=download, find_pages=find_pages if search_pages else None, ocr_dpi=ocr_dpi,
                 say=say, missing=outcome.missing,
+                on_record_will_report=on_record is not None,
             )
             if outcome_item is not None:
                 outcome.records.append(outcome_item)
@@ -504,7 +505,11 @@ def _collect_deeds_richmond(
             block=block_no, lot=lot_no,
             missing=[{"reason": item} for item in outcome.missing],
         )
-        say(f"папка описаний собрана: {len(outcome.records)} документ(ов)")
+        say(
+            f"документы соседей скачаны: {len(outcome.records)} шт."
+            if not include_our else
+            f"документы участка скачаны: {len(outcome.records)} шт."
+        )
     if include_our and not outcome.ok \
             and not any("наш участок" in item for item in outcome.missing):
         outcome.missing.append("наш участок не собран")
@@ -737,6 +742,7 @@ def _collect_deeds_acris(
                 extra_notes=[
                     f"ACRIS: CRFN {row.crfn}" if row.crfn else f"ACRIS: doc_id {row.document_id}"
                 ],
+                on_record_will_report=on_record is not None,
             )
             if outcome_item is not None:
                 outcome.records.append(outcome_item)
@@ -752,7 +758,11 @@ def _collect_deeds_acris(
             block=block_no, lot=lot_no,
             missing=[{"reason": item} for item in outcome.missing],
         )
-        say(f"папка описаний собрана: {len(outcome.records)} документ(ов)")
+        say(
+            f"документы соседей скачаны: {len(outcome.records)} шт."
+            if not include_our else
+            f"документы участка скачаны: {len(outcome.records)} шт."
+        )
     if include_our and not outcome.ok \
             and not any("наш участок" in item for item in outcome.missing):
         outcome.missing.append("наш участок не собран")
@@ -788,6 +798,7 @@ def _collect_one(
     missing: list[str],
     source_url: str = "",
     extra_notes: Iterable[str] = (),
+    on_record_will_report: bool = False,
 ) -> deed_store.StoredDeed | None:
     """Один документ: скачать → найти описание → обрезать → положить с паспортом."""
     name = Path(rcclerk.document_file_name(role, lot_value, tag)).stem
@@ -818,7 +829,10 @@ def _collect_one(
         trimmed_path: Path | None = None
         found = deed_pages.DescriptionPages()
         if find_pages is None:
-            say(f"  {name}: полный PDF сохранён; страницы найдёт следующий этап")
+            if on_record_will_report:
+                pass
+            else:
+                say(f"  {name}: PDF скачан")
         else:
             say(f"  {name}: ищу начало и конец описания (локальный OCR, {int(ocr_dpi)} dpi)…")
             try:

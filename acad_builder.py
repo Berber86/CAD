@@ -1944,6 +1944,33 @@ def _geometry_points(geom: Any) -> list[tuple[float, float]]:
     return out
 
 
+def _format_acad_unavailable_error(exc: Exception, *, require_drawing: bool) -> str:
+    """Понятное объяснение ошибки подключения к AutoCAD (включая UAC / права)."""
+    detail = str(exc or "")
+    first_step = (
+        "1) Откройте AutoCAD и нужный DWG (не стартовый экран);"
+        if require_drawing else
+        "1) Откройте AutoCAD (можно без чертежа, со стартового экрана);"
+    )
+    if "-2147221021" in detail or "MK_E_UNAVAILABLE" in detail or "Операция недоступна" in detail:
+        return (
+            "Не удалось подключиться к запущенному AutoCAD (Windows не видит активный процесс AutoCAD).\n"
+            f"{first_step}\n"
+            "2) Дождитесь полной загрузки;\n"
+            "3) Если AutoCAD уже открыт — проверьте права запуска: AutoCAD и эта программа должны "
+            "быть запущены с одинаковыми правами (если AutoCAD открыт «От имени администратора», "
+            "запустите программу так же, или откройте AutoCAD без прав администратора);\n"
+            "4) Повторите попытку (код Windows COM: -2147221021)."
+        )
+    step2 = "2) Дождитесь полной загрузки чертежа;" if require_drawing else "2) Дождитесь полной загрузки;"
+    return (
+        "Не удалось подключиться к запущенному AutoCAD.\n"
+        f"{first_step}\n"
+        f"{step2}\n"
+        f"3) Повторите попытку. Детали: {exc}"
+    )
+
+
 class AcadBuilder:
     """
     Отрисовка Legal Description в активном документе запущенного AutoCAD.
@@ -3063,10 +3090,7 @@ class AcadBuilder:
             if co_inited:
                 _co_uninitialize()
             raise AcadConnectionError(
-                "Не удалось подключиться к запущенному AutoCAD.\n"
-                "1) Откройте AutoCAD и нужный DWG (не стартовый экран);\n"
-                "2) Дождитесь полной загрузки чертежа;\n"
-                f"3) Повторите попытку. Детали: {exc}"
+                _format_acad_unavailable_error(exc, require_drawing=True)
             ) from exc
 
         deadline = time.monotonic() + max(0.0, float(active_document_wait))
@@ -3120,10 +3144,7 @@ class AcadBuilder:
             if co_inited:
                 _co_uninitialize()
             raise AcadConnectionError(
-                "Не удалось подключиться к запущенному AutoCAD.\n"
-                "1) Откройте AutoCAD (можно без чертежа, со стартового экрана);\n"
-                "2) Дождитесь полной загрузки;\n"
-                f"3) Повторите попытку. Детали: {exc}"
+                _format_acad_unavailable_error(exc, require_drawing=False)
             ) from exc
         if co_inited:
             self._com_owned = True

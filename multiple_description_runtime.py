@@ -443,7 +443,7 @@ def _process_batch_file(job: FileJob, index: int, total: int | None, cfg: Mappin
     err_note = ''
     if result.status != 'parsed' and result.parse is not None and result.parse.error:
         err_note = f" ({md_errors.describe_parse_failure(result.parse)})"
-    emit(detail, f"Файл: {status_text.get(result.status, 'неизвестное состояние')}{err_note}, "
+    emit(detail, f"Файл {job.path.name}: {status_text.get(result.status, 'неизвестное состояние')}{err_note}, "
                  f"описаний {len(result.parse.items) if result.parse else 0}.")
     file_result = FileResult(job, result, result.status)
     if result.parse is None:
@@ -484,8 +484,9 @@ def _finish_batch(files: list[FileResult], sources: list[drawing.DescriptionSour
         emit(detail, f"Геометрически сопоставлено пар участков: {paired}.")
     unlocated = sum(not entry.placement_known for entry in scene.plans)
     if unlocated:
-        emit(detail, f"{unlocated} контуров без явной привязки к перекрёстку в описании; "
-                     "построены как в обычном режиме — проверьте их положение на схеме.")
+        emit(detail, f"У {unlocated} контуров в тексте нет точного румба от перекрёстка "
+                     "(без явной привязки к углу): положение выведено по словесному направлению, "
+                     "как в обычном режиме — проверьте стыковку на схеме.")
     partial = sum(entry.diagnostic == 'partial_description' for entry in scene.plans)
     if partial:
         emit(detail, f"{partial} описаний неполные: построены по известным сторонам, "

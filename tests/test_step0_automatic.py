@@ -710,6 +710,52 @@ def test_continue_after_neighbours_does_not_claim_our_collected_when_empty(gui, 
     assert "наш участок уже собран" not in log_text
 
 
+def test_queue_session_log_is_clear_and_has_no_manual_autocad_contradictions(
+        gui, tmp_path, monkeypatch):
+    import job_queue
+
+    app, _calls = setup_app(gui, monkeypatch, tmp_path)
+    folder = tmp_path / "3887#383 Ridgewood Ave"
+    folder.mkdir()
+    app._data_add_folders([folder])
+    fake_portal(app, monkeypatch)
+    _collect_spy(gui, monkeypatch, tmp_path, [])
+
+    # Эмулируем запуск задания из очереди с автопотоком:
+    # _job_start_task -> _start_step0_auto -> portal identified + lookup -> wait_all
+    app._job_runner_active = True
+    app._job_current = 0
+    app._job_tasks[0]["status"] = "выполняется"
+    app._job_start_task(app._job_tasks[0])
+    app._handle_step0_portal_identified(
+        ("383 Ridgewood Ave", "Staten Island", "6323", "32", "ocr", "map.png"))
+    _drain_until(app, lambda: not app._step0_running and app._step0_our_outcome is not None)
+    from dataclasses import replace as dc_replace
+    parcel_res = dc_replace(
+        parcel(gui),
+        usage=gui.TokenUsage(
+            prompt_tokens=200, completion_tokens=50, total_tokens=250,
+            provider="hydra", provider_label="Hydra AI", model="claude-haiku-5.5",
+        ),
+    )
+    app._finish_step0_portal_lookup("ok", parcel_res)
+    wait_all(app)
+
+    lines = job_queue.session_log_lines(app._job_log_sink or [])
+    joined = "\n".join(lines)
+    assert "Расчёт сброшен" not in joined
+    assert "AutoCAD не запускается автоматически" not in joined
+    assert "AutoCAD не запускался" not in joined
+    assert "После ручной отрисовки" not in joined
+    assert "поиск страниц пропущен" not in joined
+    assert joined.count("Сбор завершён") == 1
+    assert "перехожу к построению в AutoCAD" in joined
+    assert any("[разбор]" in ln and "OUR LOT 32 NEW.pdf: разбор выполнен" in ln for ln in lines)
+    assert any("[ии]" in ln and "[Токены прохода]" in ln for ln in lines)
+    assert not any("[шаг1] Шаг 0:" in ln for ln in lines)
+
+
+
 
 
 

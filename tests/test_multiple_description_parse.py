@@ -396,3 +396,40 @@ def test_parse_pages_stops_retrying_on_auth_error(status):
     assert len(result.attempts) == 1
     assert result.attempts[0].failure_kind == f'http_{status}'
 
+
+def test_read_response_normalizes_direct_description_extra_notes_and_bare_items():
+    direct = item('7')['data']
+    att_direct = md.read_response(json.dumps(direct), [1])
+    assert att_direct.valid_response and att_direct.complete
+    assert [i.data.lot_number for i in att_direct.items] == ['7']
+
+    with_notes = json.dumps({'descriptions': [item('8')], 'complete': True, 'note': 'Schedule A', 'reason': 'ok'})
+    att_notes = md.read_response(with_notes, [2])
+    assert att_notes.valid_response and att_notes.complete
+    assert [i.data.lot_number for i in att_notes.items] == ['8']
+
+    bare_in_list = json.dumps({'descriptions': [{**item('9')['data'], 'note': 'extra'}]})
+    att_bare = md.read_response(bare_in_list, [3])
+    assert att_bare.valid_response and att_bare.complete
+    assert [i.data.lot_number for i in att_bare.items] == ['9']
+
+    raw_list = json.dumps([item('10')])
+    att_list = md.read_response(raw_list, [4])
+    assert att_list.valid_response and [i.data.lot_number for i in att_list.items] == ['10']
+
+    empty_with_reason = json.dumps({'descriptions': [], 'complete': False, 'reason': 'No description on page'})
+    att_empty = md.read_response(empty_with_reason, [1])
+    assert not att_empty.valid_response and att_empty.issue == 'no_usable_result'
+
+    empty_confirmed = json.dumps({'descriptions': [], 'complete': True, 'note': 'short form only'})
+    att_confirmed = md.read_response(empty_confirmed, [1])
+    assert att_confirmed.valid_response and att_confirmed.complete and not att_confirmed.items
+
+
+def test_read_response_invalid_envelope_records_safe_keys_only():
+    att = md.read_response(json.dumps({'foo': 'SECRET_TEXT', 'bar_baz': 123}), [1])
+    assert not att.valid_response and att.issue == 'invalid_envelope'
+    assert att.issue_detail == 'тип dict, ключи: foo, bar_baz'
+    assert 'SECRET_TEXT' not in att.issue_detail
+
+

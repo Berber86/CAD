@@ -2325,4 +2325,47 @@ def test_ctrl_t_yandex_fails_closed_when_viewer_did_not_change(tmp_path, monkeyp
     assert typed == []
 
 
+def test_neighbour_race_waits_for_second_model_when_first_returns_empty(tmp_path, monkeypatch):
+    import threading
+
+    usage = nyc_portal.TokenUsage(prompt_tokens=10, total_tokens=10)
+    terra_started = threading.Event()
+
+    def ask(system, user_text, cfg, **kwargs):
+        if kwargs["model"] == "main-model":
+            # Основная отвечает пусто и быстро
+            return {"left_neighbor_lot": None, "right_neighbor_lot": None,
+                    "confidence": "low"}, usage
+        terra_started.set()
+        return {"left_neighbor_lot": "27", "right_neighbor_lot": "98",
+                "confidence": "high"}, usage
+
+    _race_setup(monkeypatch, tmp_path, ask)
+    result = nyc_portal.lookup_parcel(
+        "383 Ridgewood Ave", tmp_path, cfg=dict(_RACE_CFG),
+        provider="hydra", model="main-model", api_key="hydra-key")
+    assert terra_started.is_set()
+    assert result.neighbours == ["27", "98"]
+    assert result.neighbour_model.endswith(nyc_portal.NEIGHBOUR_RACE_MODEL)
+
+
+def test_neighbour_race_keeps_empty_fallback_when_second_model_fails(tmp_path, monkeypatch):
+    usage = nyc_portal.TokenUsage(prompt_tokens=10, total_tokens=10)
+
+    def ask(system, user_text, cfg, **kwargs):
+        if kwargs["model"] == "main-model":
+            return {"left_neighbor_lot": None, "right_neighbor_lot": None,
+                    "confidence": "low"}, usage
+        raise RuntimeError("second model failed")
+
+    _race_setup(monkeypatch, tmp_path, ask)
+    monkeypatch.setattr(nyc_portal.time, "sleep", lambda _s: None)
+    result = nyc_portal.lookup_parcel(
+        "15 Algonkin St", tmp_path, cfg=dict(_RACE_CFG),
+        provider="hydra", model="main-model", api_key="hydra-key")
+    assert result.neighbours == []
+    assert result.neighbour_model == "hydra: main-model"
+
+
+
 

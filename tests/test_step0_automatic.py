@@ -627,4 +627,43 @@ def test_auto_2ft_threshold_triggers_our_old_and_restores_backup_if_our_old_give
     assert any("OUR OLD не дал контура" in text for _lvl, text in app2._step0_lines)
 
 
+def test_auto_fallback_skips_already_failed_neighbours_and_queue_reports_zero_contours(
+        gui, tmp_path, monkeypatch):
+    parse_calls = []
+
+    def always_bad_envelope(imgs, ctx):
+        parse_calls.append(ctx.get("filename_lot"))
+        return '{"unexpected": "envelope"}'
+
+    app, _calls = setup_app(gui, monkeypatch, tmp_path, parse=always_bad_envelope)
+    app.step0_address_var.set("Staten Island test address")
+    data_dir = tmp_path / "3887#383 Ridgewood Ave" / "data"
+    app.step0_folder_var.set(str(data_dir))
+    fake_portal(app, monkeypatch)
+    _collect_spy(gui, monkeypatch, tmp_path, [])
+    app._start_step0_auto()
+    app._finish_step0_portal_lookup("ok", parcel(gui))
+    wait_all(app)
+    assert app._step0_our_old_tried
+    # OUR NEW (3 попытки) + сосед LOT 30 (3 попытки) + OUR OLD (3 попытки);
+    # повторного разбора уже упавшего LOT 30 на откате OUR OLD быть не должно!
+    assert parse_calls == ["32", "32", "32", "30", "30", "30", "32", "32", "32"]
+
+    # Проверяем, что очередь показывает ошибку именно про 0 контуров после разбора,
+    # а не ложное «автопоток остановился до разбора».
+    failed_details = []
+    app._job_tasks = [{
+        "path": tmp_path / "3887#383 Ridgewood Ave",
+        "info": object(),
+        "status": "выполняется",
+        "detail": "",
+    }]
+    app._job_current = 0
+    app._job_log_sink = []
+    monkeypatch.setattr(app, "_job_fail_task", lambda msg: failed_details.append(msg))
+    app._job_after_autoflow(app._job_tasks[0])
+    assert failed_details == ["после разбора PDF нет пригодных контуров для отрисовки"]
+
+
+
 

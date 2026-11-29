@@ -182,3 +182,37 @@ def test_call_sends_temperature_and_json_mode_and_strips_only_explicit_400_rejec
     assert seen[0]['temperature'] == 0.0 and seen[0]['response_format'] == {'type': 'json_object'}
     assert 'response_format' not in seen[1] and seen[1]['temperature'] == 0.0
 
+
+def test_sender_with_use_json_schema_sends_strict_envelope_and_degrades_stepwise():
+    class SchemaUnsupported(Exception):
+        status_code = 400
+
+        def __init__(self, msg):
+            super().__init__(msg)
+
+    seen = []
+
+    class DegradingClient:
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+
+        def create(self, **kwargs):
+            seen.append(dict(kwargs))
+            fmt = (kwargs.get('response_format') or {}).get('type') if 'response_format' in kwargs else None
+            if fmt == 'json_schema':
+                raise SchemaUnsupported('Unsupported response_format json_schema')
+            if fmt == 'json_object':
+                raise SchemaUnsupported('Unsupported json_object')
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=answer([item()]), refusal=None))])
+
+    raw = transport.make_sender(DegradingClient(), 'claude-haiku-5.5', use_json_schema=True)(pages(1), {})
+    assert raw == answer([item()])
+    assert len(seen) == 3
+    assert seen[0]['response_format']['type'] == 'json_schema'
+    assert seen[0]['response_format']['json_schema']['name'] == 'multiple_legal_descriptions'
+    assert seen[0]['response_format']['json_schema']['strict'] is True
+    assert set(seen[0]['response_format']['json_schema']['schema']['required']) == {'descriptions', 'complete'}
+    assert seen[1]['response_format'] == {'type': 'json_object'}
+    assert 'response_format' not in seen[2]
+
+

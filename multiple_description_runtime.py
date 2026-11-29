@@ -361,11 +361,31 @@ def _process_batch_file(job: FileJob, index: int, total: int | None, cfg: Mappin
                         search_send: Callable[..., Any] | None,
                         search_base_url: str, force_parse: bool,
                         key_secret: str = '',
+                        skip_failed: Mapping[Path, tuple[str, str]] | None = None,
                         current: Callable[[], bool],
                         detail: Callable[[str], None] | None) -> tuple[FileResult, list[drawing.DescriptionSource], list[bool]]:
     if not current():
         raise _BatchCancelled
     emit(detail, f"Файл {index}" + (f" из {total}" if total else "") + f": {job.path.name}.")
+    if skip_failed and not force_parse:
+        try:
+            resolved_path = job.path.resolve()
+        except OSError:
+            resolved_path = job.path
+        prior = skip_failed.get(resolved_path) or skip_failed.get(job.path)
+        if isinstance(prior, tuple) and len(prior) == 2:
+            prior_sha, prior_status = prior
+            try:
+                current_sha = file_metadata._digest(job.path)
+            except OSError:
+                current_sha = ""
+            if current_sha and current_sha == prior_sha and prior_status in (
+                    'parse_failed', 'no_candidates', 'images_unavailable'):
+                emit(detail, "Файл: уже проверялся в этом автопотоке (без пригодных описаний) — повторный разбор пропущен.")
+                stub = pipeline.PipelineResult(
+                    {'pdf_sha256': current_sha}, None, prior_status, False, None, None, (),
+                )
+                return FileResult(job, stub, prior_status), [], []
     api_cfg = cfg.get('api') if isinstance(cfg.get('api'), Mapping) else {}
     output_format = str(api_cfg.get('vision_output_format') or 'auto').strip().lower()
     if output_format == 'jpg':
@@ -422,7 +442,7 @@ def _process_batch_file(job: FileJob, index: int, total: int | None, cfg: Mappin
                    'parse_failed': 'разбор не выполнен'}
     err_note = ''
     if result.status != 'parsed' and result.parse is not None and result.parse.error:
-        err_note = f" ({md_errors.describe_failure(result.parse.error)})"
+        err_note = f" ({md_errors.describe_parse_failure(result.parse)})"
     emit(detail, f"Файл: {status_text.get(result.status, 'неизвестное состояние')}{err_note}, "
                  f"описаний {len(result.parse.items) if result.parse else 0}.")
     file_result = FileResult(job, result, result.status)
@@ -502,6 +522,7 @@ def _run_batch_jobs(jobs: Iterable[FileJob], total: int | None, cfg: Mapping[str
                     search_base_url: str = legal_page_search.BASE_URL, scale: float = 16.0,
                     force_parse: bool = False,
                     key_secret: str = '',
+                    skip_failed: Mapping[Path, tuple[str, str]] | None = None,
                     current: Callable[[], bool] = lambda: True,
                     progress: Callable[[int, int], None] | None = None,
                     detail: Callable[[str], None] | None = None) -> BatchResult:
@@ -518,7 +539,8 @@ def _run_batch_jobs(jobs: Iterable[FileJob], total: int | None, cfg: Mapping[str
                 job, index, total, cfg, target=target, search_api_key=search_api_key,
                 send=send, choose=choose, search_send=search_send,
                 search_base_url=search_base_url, force_parse=force_parse,
-                key_secret=key_secret, current=current, detail=detail)
+                key_secret=key_secret, skip_failed=skip_failed,
+                current=current, detail=detail)
             files.append(file_result)
             sources.extend(file_sources)
             source_complete.extend(file_complete)
@@ -534,6 +556,7 @@ def run_batch(jobs: Sequence[FileJob], cfg: Mapping[str, Any], *, target: Resolv
               search_base_url: str = legal_page_search.BASE_URL, scale: float = 16.0,
               force_parse: bool = False,
               key_secret: str = '',
+              skip_failed: Mapping[Path, tuple[str, str]] | None = None,
               current: Callable[[], bool] = lambda: True,
               progress: Callable[[int, int], None] | None = None,
               detail: Callable[[str], None] | None = None) -> BatchResult:
@@ -542,6 +565,7 @@ def run_batch(jobs: Sequence[FileJob], cfg: Mapping[str, Any], *, target: Resolv
                            send=send, choose=choose, search_send=search_send,
                            search_base_url=search_base_url, scale=scale,
                            force_parse=force_parse, key_secret=key_secret,
+                           skip_failed=skip_failed,
                            current=current, progress=progress, detail=detail)
 
 
@@ -575,7 +599,12 @@ def _make_callbacks(target: ResolvedTarget, cfg: Mapping[str, Any], client: Any,
     raw_temp = api.get('temperature', 0.0)
     temperature = float(raw_temp) if raw_temp is not None else 0.0
     effort = lp.resolve_reasoning_effort(cfg, provider=target.provider, model=target.model)
-    sender_kw = {'temperature': temperature} if 'temperature' in inspect.signature(transport.make_sender).parameters else {}
+    sender_params = inspect.signature(transport.make_sender).parameters
+    sender_kw: dict[str, Any] = {}
+    if 'temperature' in sender_params:
+        sender_kw['temperature'] = temperature
+    if 'use_json_schema' in sender_params:
+        sender_kw['use_json_schema'] = True
     selector_kw = {'temperature': temperature} if 'temperature' in inspect.signature(transport.make_selector).parameters else {}
     send = transport.make_sender(client, target.model, effort, **sender_kw)
     choose = transport.make_selector(client, target.model, effort, **selector_kw)

@@ -637,6 +637,8 @@ class SurveyApp(ctk.CTk):
         )
         self._step0_our_old_tried = False
         self._step0_our_new_backup: tuple[list[Any], Any] | None = None
+        self._step0_auto_last_error = ""
+        self._step0_auto_skip_failed: dict[Path, tuple[str, str]] = {}
         # ИИ-автоповорот через LLM ВСЕГДА выключен по умолчанию (доп. платный вызов API);
         # включается только разово на 1 конкретный запуск с явным предупреждением.
         self.auto_orient_var = ctk.BooleanVar(value=False)
@@ -3832,7 +3834,9 @@ class SurveyApp(ctk.CTk):
         data_dir = job_queue.data_dir_for(task["path"])
         if context is None or Path(context[1]).resolve() != data_dir.resolve():
             self._job_fail_task(
-                self._job_last_error_line() or "автопоток остановился до разбора")
+                self._job_last_error_line()
+                or getattr(self, "_step0_auto_last_error", "")
+                or "автопоток остановился до разбора")
             return
         saved_view = context[3] if len(context) > 3 else None
         if self._input_incomplete or (hasattr(saved_view, "drawable") and not saved_view.drawable):
@@ -4392,6 +4396,8 @@ class SurveyApp(ctk.CTk):
         self._step0_auto_identity = None
         self._step0_our_old_tried = False
         self._step0_our_new_backup = None
+        self._step0_auto_last_error = ""
+        self._step0_auto_skip_failed = {}
         self._reset_step0_early()
         self._step0_stop.clear()
         self._start_step0_portal_lookup()
@@ -10183,6 +10189,8 @@ class SurveyApp(ctk.CTk):
             self.step0_auto_button.configure(state="normal")
         self._step0_our_old_tried = False
         self._step0_our_new_backup = None
+        self._step0_auto_last_error = ""
+        self._step0_auto_skip_failed = {}
         self._step0_stop.set()
         self._stop_auto_stream()
         if self._step0_portal_running:
@@ -10658,9 +10666,11 @@ class SurveyApp(ctk.CTk):
         self.progress.start()
         self._select_result_tab("🧾 Журнал")
         self._set_status(f"Тест всех описаний: файлов {len(jobs)}. Возможны платные запросы.", key=True)
+        skip_failed = dict(getattr(self, "_step0_auto_skip_failed", {}) or {})
+        self._step0_auto_skip_failed = {}
         self._start_background(self._multi_pdf_worker,
                                args=(jobs, signature, cfg, provider, model, key, secret,
-                                     self._current_scale(), force))
+                                     self._current_scale(), force, skip_failed))
 
     def _restore_multi_cache(self) -> None:
         """Select one our PDF and restore its complete cached parse, offline."""
@@ -10728,7 +10738,9 @@ class SurveyApp(ctk.CTk):
                 post("multi_cache_missing", None)
 
     def _multi_pdf_worker(self, jobs: Any, signature: Any, cfg: dict[str, Any], provider: str,
-                          model: str, key: str | None, secret: str, scale: float, force: bool) -> None:
+                          model: str, key: str | None, secret: str, scale: float, force: bool,
+                          skip_failed: dict[Path, tuple[str, str]] | None = None) -> None:
+        import inspect
         from multiple_description_runtime import (prepare_runtime, provider_target, run_batch,
                                                    open_runtime_callbacks, Cancelled, ROUTERAI_GROK_MODEL)
         from multiple_description_handoff import build_handoff
@@ -10752,13 +10764,17 @@ class SurveyApp(ctk.CTk):
                     hedge = provider_target(cfg, "routerai", ROUTERAI_GROK_MODEL, key_secret=secret)
                 except Exception:  # noqa: BLE001 - страховка необязательна
                     hedge = None
+            batch_kw: dict[str, Any] = {}
+            if skip_failed and "skip_failed" in inspect.signature(run_batch).parameters:
+                batch_kw["skip_failed"] = skip_failed
             with open_runtime_callbacks(target, cfg, hedge_target=hedge,
                                         progress=lambda text: post("multi_progress", text)) as (send, choose):
                 batch = run_batch(jobs, cfg, target=target, search_api_key=router_key,
                                   search_base_url=router.base_url, send=send, choose=choose,
                                   scale=scale, force_parse=force, key_secret=secret,
                                   current=self._worker_is_current,
-                                  detail=lambda text: post("multi_progress", text))
+                                  detail=lambda text: post("multi_progress", text),
+                                  **batch_kw)
             if batch.cancelled or not self._worker_is_current():
                 return
             view = build_handoff(batch, expected_jobs=jobs)
@@ -10857,6 +10873,21 @@ class SurveyApp(ctk.CTk):
                     old_item = old_items[0]
                     old_item.is_main = True
                     neighbour_items = [item for item in self.pdf_set if not item.is_main]
+                    skip_map: dict[Path, tuple[str, str]] = {}
+                    for doc in getattr(view, "documents", ()) or ():
+                        if (not getattr(doc, "is_main", False)
+                                and not getattr(doc, "descriptions", ())
+                                and getattr(doc, "pdf_sha256", None)
+                                and getattr(doc, "status", "") in (
+                                    "parse_failed", "no_candidates", "images_unavailable"
+                                )):
+                            try:
+                                skip_map[Path(doc.source).resolve()] = (
+                                    str(doc.pdf_sha256), str(doc.status),
+                                )
+                            except OSError:
+                                pass
+                    self._step0_auto_skip_failed = skip_map
                     self._step0_our_new_backup = (list(self.pdf_set), view)
                     self._step0_our_old_tried = True
                     self._finish_busy()
@@ -10909,6 +10940,7 @@ class SurveyApp(ctk.CTk):
             self._ready_source_signature = None
             self._input_incomplete = True
             if was_auto:
+                self._step0_auto_last_error = "обработка PDF остановилась (источник изменился)"
                 self._step0_log("Автопоток: обработка PDF остановилась; AutoCAD не запускался. Проверьте результат в журнале.", level=log_mode.LEVEL_WARN)
             return
         if view is None:
@@ -10919,6 +10951,7 @@ class SurveyApp(ctk.CTk):
             if error_detail:
                 self._log_line(error_detail, level=log_mode.LEVEL_ERROR)
             if was_auto:
+                self._step0_auto_last_error = status_msg
                 extra = f" ({error_detail})" if error_detail else ""
                 self._step0_log(f"Автопоток: обработка PDF остановилась{extra}; AutoCAD не запускался. Проверьте результат в журнале.", level=log_mode.LEVEL_WARN)
             return
@@ -10933,6 +10966,7 @@ class SurveyApp(ctk.CTk):
             self._set_status(status_msg, error=True)
             self._log_line(status_msg, level=log_mode.LEVEL_ERROR)
             if was_auto:
+                self._step0_auto_last_error = status_msg
                 self._step0_log(f"Автопоток: обработка PDF остановилась ({reason}); AutoCAD не запускался. Проверьте результат в журнале.", level=log_mode.LEVEL_WARN)
             return
         # A PDF may have changed after the background worker built its scene.
@@ -10946,12 +10980,14 @@ class SurveyApp(ctk.CTk):
             self._input_incomplete = True
             self._set_status("PDF изменился; повторите обработку.", warn=True)
             if was_auto:
+                self._step0_auto_last_error = "обработка PDF остановилась (PDF изменился)"
                 self._step0_log("Автопоток: обработка PDF остановилась (PDF изменился); AutoCAD не запускался.", level=log_mode.LEVEL_WARN)
             return
         if was_auto:
             # Use the portal lot captured for these PDFs even if the deed does
             # not confirm it; it is a filename label, not a claim of accuracy.
             if auto_identity and self._step0_outcome is not None and view.drawable:
+                self._step0_auto_last_error = ""
                 self._step0_log(
                     f"Автопоток: разбор PDF завершён — подготовлено контуров: {len(view.drawable)}; "
                     "AutoCAD не запускался. Проверьте схему перед ручной отрисовкой.",
@@ -10964,9 +11000,12 @@ class SurveyApp(ctk.CTk):
                 self._log_line(note, level=log_mode.LEVEL_KEY)
             elif auto_identity:
                 self._auto_dwg_context = None
+                self._step0_auto_last_error = "после разбора PDF нет пригодных контуров для отрисовки"
                 note = "Автопоток: ни одного контура для отрисовки не получено; автосохранение DWG отключено."
                 self._step0_log(note, level=log_mode.LEVEL_WARN)
                 self._log_line(note, level=log_mode.LEVEL_WARN)
+            else:
+                self._step0_auto_last_error = "после разбора PDF нет пригодных контуров для отрисовки"
             self._select_step_tab(STEP_TAB_BOUNDARY)
         self._ready_source_signature = signature if view.drawable else None
         self._input_incomplete = not bool(view.drawable)

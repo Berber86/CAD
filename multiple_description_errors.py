@@ -43,7 +43,34 @@ def describe_failure(kind: str) -> str:
     return {'timeout': 'тайм-аут', 'connection_error': 'ошибка соединения',
             'provider_refusal': 'отказ модели', 'empty_response': 'пустой ответ модели',
             'invalid_provider_response': 'неверный формат ответа провайдера',
+            'invalid_json': 'некорректный JSON от модели',
+            'invalid_envelope': 'неверная структура JSON-ответа',
+            'invalid_item': 'повреждены данные описания',
+            'no_usable_result': 'пригодные описания в ответе не найдены',
+            'inconsistent_completeness': 'противоречивый признак полноты',
+            'invalid_response': 'некорректный тип ответа модели',
+            'request_failed': 'сбой запроса к модели',
+            'size_rejected': 'размер запроса отклонён провайдером',
             'other': 'причину определить не удалось'}.get(kind, 'причину определить не удалось')
+
+
+def describe_parse_failure(parse_result: Any) -> str:
+    """Best safe Russian explanation of why a ParseResult failed."""
+    if parse_result is None:
+        return 'причину определить не удалось'
+    error = str(getattr(parse_result, 'error', None) or '')
+    attempts = getattr(parse_result, 'attempts', ()) or ()
+    last = attempts[-1] if attempts else None
+    if error in ('request_failed', 'size_rejected', 'other', '') and last is not None:
+        failure_kind = getattr(last, 'failure_kind', None)
+        if isinstance(failure_kind, str) and failure_kind and failure_kind != 'other':
+            return describe_failure(failure_kind)
+    label = describe_failure(error) if error else 'причину определить не удалось'
+    detail = getattr(last, 'issue_detail', None) if last is not None else None
+    if isinstance(detail, str) and detail and error in (
+            'invalid_json', 'invalid_envelope', 'invalid_item', 'invalid_response'):
+        return f'{label}: {detail}'
+    return label
 
 
 _KNOWN_CODE_LABELS: dict[str, str] = {

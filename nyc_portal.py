@@ -1695,30 +1695,67 @@ def lookup_parcel(
         outcome_queue: queue.SimpleQueue = queue.SimpleQueue()
         race_done = threading.Event()
 
-        def run_leg(leg) -> None:
+        def run_leg(leg_idx: int, leg) -> None:
             leg_provider, leg_model, leg_key, leg_cfg, leg_label = leg
             try:
+                if leg_idx > 0 and race_done.wait(0.25):
+                    return
                 outcome_queue.put(("ok", leg_label, leg_provider, leg_model,
                                    ask_neighbours(leg_provider, leg_model, leg_key, leg_cfg, race_done)))
             except Exception as exc:  # noqa: BLE001 - вторая модель может спасти
                 outcome_queue.put(("err", leg_label, leg_provider, leg_model, exc))
 
-        for leg in legs:
+        for idx, leg in enumerate(legs):
             threading.Thread(
-                target=run_leg, args=(leg,), daemon=True, name="portal-neighbour-race",
+                target=run_leg, args=(idx, leg), daemon=True, name="portal-neighbour-race",
             ).start()
+
+        def _has_neighbours(parsed_tuple) -> bool:
+            return bool(parsed_tuple[0] or parsed_tuple[1])
+
+        def _conf_rank(conf_value: Any) -> int:
+            norm = str(conf_value or "").strip().lower()
+            if norm in ("high", "высокая"):
+                return 3
+            if norm in ("medium", "средняя"):
+                return 2
+            if norm in ("low", "низкая"):
+                return 1
+            return 0
+
         winner = None
+        fallback_winner = None
+        waited_after_empty = False
         race_errors: list[str] = []
         try:
-            for _ in legs:
+            for idx in range(len(legs)):
                 kind, leg_label, leg_provider, leg_model, payload = outcome_queue.get()
                 if kind == "ok":
-                    race_done.set()
-                    winner = (leg_label, leg_provider, leg_model, payload)
-                    break
-                race_errors.append(f"{leg_label} ({leg_provider}: {leg_model}): {payload}")
+                    parsed_item = payload[0]
+                    if _has_neighbours(parsed_item):
+                        race_done.set()
+                        winner = (leg_label, leg_provider, leg_model, payload)
+                        break
+                    if fallback_winner is None:
+                        fallback_winner = (leg_label, leg_provider, leg_model, payload)
+                        if idx + 1 < len(legs):
+                            waited_after_empty = True
+                            if progress:
+                                progress(
+                                    f"номера соседей: {leg_model} ({leg_label}) не назвала ни одного "
+                                    "соседа — дожидаюсь ответа второй модели"
+                                )
+                    else:
+                        prev_parsed = fallback_winner[3][0]
+                        if ((_conf_rank(parsed_item[2]), parsed_item[4] is not None)
+                                > (_conf_rank(prev_parsed[2]), prev_parsed[4] is not None)):
+                            fallback_winner = (leg_label, leg_provider, leg_model, payload)
+                else:
+                    race_errors.append(f"{leg_label} ({leg_provider}: {leg_model}): {payload}")
         finally:
             race_done.set()
+        if winner is None:
+            winner = fallback_winner
         if winner is None:
             raise PortalLookupError(
                 "Ни одна из двух моделей не ответила про соседей: "
@@ -1728,10 +1765,21 @@ def lookup_parcel(
         left, right, confidence, notes, llm_angle = parsed
         neighbour_model = f"{leg_provider}: {leg_model}"
         if progress:
-            progress(
-                f"номера соседей первой ответила: {leg_model} ({leg_label}) — "
-                "принимаю её ответ; второй запрос договаривает в фоне"
-            )
+            if waited_after_empty and _has_neighbours(parsed):
+                progress(
+                    f"номера соседей дала вторая модель: {leg_model} ({leg_label}) — "
+                    "принимаю её ответ"
+                )
+            elif waited_after_empty:
+                progress(
+                    f"номера соседей: ни одна модель не назвала соседей — "
+                    f"беру ответ {leg_model} ({leg_label})"
+                )
+            else:
+                progress(
+                    f"номера соседей первой ответила: {leg_model} ({leg_label}) — "
+                    "принимаю её ответ; второй запрос договаривает в фоне"
+                )
     # Тот же угол — кодом, двумя способами; все три значения клиент сравнит
     # сам (программа выбор не делает). Кэш — JSON рядом со снимком карты.
     estimates = front_street.estimate_all(capture.map_image)

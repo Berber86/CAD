@@ -42,3 +42,24 @@ def test_safe_exception_reason_never_leaks_secret_messages():
         RuntimeError('provider_key_unavailable')
     )
 
+
+def test_describe_parse_failure_reports_safe_reason_for_parse_and_transport_codes():
+    from types import SimpleNamespace
+    from multiple_description_errors import describe_parse_failure
+
+    assert describe_parse_failure(None) == 'причину определить не удалось'
+    parsed_bad = SimpleNamespace(
+        error='invalid_envelope',
+        attempts=(SimpleNamespace(failure_kind=None, issue_detail='тип dict, ключи: foo'),),
+    )
+    assert describe_parse_failure(parsed_bad) == 'неверная структура JSON-ответа: тип dict, ключи: foo'
+    req_timeout = SimpleNamespace(
+        error='request_failed',
+        attempts=(SimpleNamespace(failure_kind='timeout', issue_detail=None),),
+    )
+    assert describe_parse_failure(req_timeout) == 'тайм-аут'
+    assert describe_parse_failure(SimpleNamespace(error='no_usable_result', attempts=())) == (
+        'пригодные описания в ответе не найдены'
+    )
+
+

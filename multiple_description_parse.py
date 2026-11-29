@@ -17,8 +17,8 @@ import re
 import time
 from typing import Any, Callable, Mapping, Sequence
 
-from llm_parser import LegalDescription, Segment
-from pydantic import model_validator
+from llm_parser import LegalDescription, Segment, make_strict_schema
+from pydantic import BaseModel, ConfigDict, model_validator
 from legal_street_policy import NYC_STREET_INSTRUCTION
 
 MAX_IMAGES = 50
@@ -75,17 +75,30 @@ COMPARISON_INSTRUCTION = (
 )
 
 
+def envelope_json_schema() -> dict[str, Any]:
+    """Strict JSON schema for the top-level multiple-descriptions envelope."""
+    schema_data = make_strict_schema(DescriptionEnvelope)
+    defs = schema_data.get("$defs")
+    if isinstance(defs, dict) and isinstance(defs.get("LegalDescription"), dict):
+        props = defs["LegalDescription"].get("properties")
+        if isinstance(props, dict) and isinstance(props.get("corner_to_pob_bearing"), dict):
+            props["corner_to_pob_bearing"]["description"] = (
+                "Bearing from intersection to POB only if explicitly stated in the document; otherwise null. "
+                "Never infer from frontage or a word direction."
+            )
+    return schema_data
+
+
 def system_instruction() -> str:
     """Exact static parsing prompt; changes invalidate the diagnostic cache."""
-    schema_data = LegalDescription.model_json_schema()
-    schema_data['properties']['corner_to_pob_bearing']['description'] = (
-        'Bearing from intersection to POB only if explicitly stated in the document; otherwise null. '
-        'Never infer from frontage or a word direction.'
+    schema = json.dumps(envelope_json_schema(), ensure_ascii=False, separators=(',', ':'))
+    return (
+        INSTRUCTION + '\n' + NYC_STREET_INSTRUCTION
+        + '\nThe entire JSON response must strictly conform to this JSON schema: ' + schema
+        + '\nUse top-level object {"descriptions": [{"complete": true|false, "data": <LegalDescription>}], '
+        + '"complete": true|false}. If no boundary description exists on the supplied pages, return '
+        + '{"descriptions": [], "complete": true}. Return JSON only.'
     )
-    schema = json.dumps(schema_data, ensure_ascii=False, separators=(',', ':'))
-    return (INSTRUCTION + '\n' + NYC_STREET_INSTRUCTION + '\nEach item data must conform to this JSON schema: ' + schema +
-            '\nUse exactly the keys descriptions and complete at the top level, and exactly '
-            'the keys complete and data for each item. Return JSON only.')
 
 
 class ParseDisabled(RuntimeError):
@@ -105,6 +118,18 @@ class ImageSizeRejected(Exception):
 class PageImage:
     number: int
     data_url: str
+
+
+class DescriptionEnvelopeItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    complete: bool
+    data: LegalDescription
+
+
+class DescriptionEnvelope(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    descriptions: list[DescriptionEnvelopeItem]
+    complete: bool
 
 
 class PartialLegalDescription(LegalDescription):
@@ -136,6 +161,7 @@ class Attempt:
     issue: str | None
     failure_kind: str | None = None
     elapsed_seconds: float | None = None
+    issue_detail: str | None = None
 
 
 @dataclass(frozen=True)
@@ -281,6 +307,11 @@ def extract_json_text(raw: str) -> str:
         stripped = inner.strip()
         if stripped.startswith("{"):
             return stripped
+    fences = re.findall(r"```(?:json)?\s*([\s\S]*?)```", text, flags=re.IGNORECASE)
+    for inner in fences:
+        stripped = inner.strip()
+        if stripped.startswith("{") or stripped.startswith("["):
+            return stripped
     if fences:
         return fences[0].strip()
     open_fence = re.search(r"```(?:json)?\s*([\s\S]+)$", text, flags=re.IGNORECASE)
@@ -300,6 +331,11 @@ def decode_json_object(raw: str, *, expected_keys: frozenset[str] | None = None)
     if cleaned.startswith("{"):
         value, end = decoder.raw_decode(cleaned, 0)
         if not isinstance(value, dict) or cleaned[end:].strip().startswith("{"):
+            raise ValueError("invalid json envelope")
+        return value, cleaned
+    if cleaned.startswith("["):
+        value, end = decoder.raw_decode(cleaned, 0)
+        if not isinstance(value, list) or cleaned[end:].strip().startswith(("{", "[")):
             raise ValueError("invalid json envelope")
         return value, cleaned
     fallback_value: Any = None
@@ -323,10 +359,103 @@ def decode_json_object(raw: str, *, expected_keys: frozenset[str] | None = None)
     raise ValueError("no json object found")
 
 
+def _safe_structure_note(value: Any) -> str:
+    """Short, value-free structure summary (only top-level key names/types, never content)."""
+    if isinstance(value, dict):
+        keys = []
+        for raw_key in list(value.keys())[:6]:
+            clean = re.sub(r"[^A-Za-z0-9_]", "", str(raw_key))[:24]
+            if clean:
+                keys.append(clean)
+        return f"тип dict, ключи: {', '.join(keys)}" if keys else "тип dict, ключи нераспознаны"
+    return f"тип {type(value).__name__}"
+
+
+_ENVELOPE_META_KEYS = frozenset({
+    "complete", "note", "notes", "reason", "explanation",
+    "summary", "message", "page", "pages", "comment",
+})
+
+
+def _strip_envelope_meta(raw_data: dict[str, Any]) -> dict[str, Any]:
+    """Drop outer envelope/comment keys (not in LegalDescription fields) when unwrapping."""
+    allowed = LegalDescription.model_fields
+    return {
+        k: v for k, v in raw_data.items()
+        if k in allowed or k not in _ENVELOPE_META_KEYS
+    }
+
+
+def _normalize_envelope_item(entry: Any) -> Any:
+    """Normalize a single item into {complete, data} while keeping invalid shapes detectable."""
+    if not isinstance(entry, dict):
+        return entry
+    if isinstance(entry.get("data"), dict):
+        comp = entry.get("complete")
+        if not isinstance(comp, bool):
+            segs = entry["data"].get("segments")
+            if isinstance(segs, list) and segs:
+                comp = len(segs) >= 3
+        return {"complete": comp, "data": _strip_envelope_meta(entry["data"])}
+    if isinstance(entry.get("segments"), list):
+        segs = entry["segments"]
+        comp = entry["complete"] if isinstance(entry.get("complete"), bool) else len(segs) >= 3
+        return {"complete": comp, "data": _strip_envelope_meta(entry)}
+    return entry
+
+
+def _normalize_envelope(value: Any) -> dict[str, Any] | None:
+    """Accept common LLM JSON wrappers around LegalDescription(s) without inventing geometry."""
+    if isinstance(value, list):
+        if not value:
+            return {"descriptions": [], "complete": False}
+        norm = [_normalize_envelope_item(entry) for entry in value]
+        if not any(isinstance(e, dict) and isinstance(e.get("data"), dict) for e in norm):
+            return None
+        flags = [e.get("complete") for e in norm if isinstance(e, dict) and isinstance(e.get("complete"), bool)]
+        comp = all(flags) if len(flags) == len(norm) and flags else False
+        return {"descriptions": norm, "complete": comp}
+    if not isinstance(value, dict):
+        return None
+    raw_list: Any = None
+    if isinstance(value.get("descriptions"), list):
+        raw_list = value["descriptions"]
+    else:
+        for alt_key in ("items", "results", "legal_descriptions", "parcels", "lots"):
+            candidate = value.get(alt_key)
+            if isinstance(candidate, list) and (
+                (not candidate and "segments" not in value)
+                or any(isinstance(e, dict) and (isinstance(e.get("segments"), list) or isinstance(e.get("data"), dict))
+                       for e in candidate)
+            ):
+                raw_list = candidate
+                break
+    if raw_list is not None:
+        norm = [_normalize_envelope_item(entry) for entry in raw_list]
+        if isinstance(value.get("complete"), bool):
+            comp = value["complete"]
+        elif not norm:
+            comp = False
+        else:
+            flags = [e.get("complete") for e in norm if isinstance(e, dict) and isinstance(e.get("complete"), bool)]
+            comp = all(flags) if len(flags) == len(norm) and flags else False
+        return {"descriptions": norm, "complete": comp}
+    if isinstance(value.get("data"), dict) and isinstance(value["data"].get("segments"), list):
+        item_norm = _normalize_envelope_item(value)
+        comp = item_norm["complete"] if isinstance(item_norm.get("complete"), bool) else False
+        return {"descriptions": [item_norm], "complete": comp}
+    if isinstance(value.get("segments"), list):
+        item_norm = _normalize_envelope_item(value)
+        comp = item_norm["complete"] if isinstance(item_norm.get("complete"), bool) else False
+        return {"descriptions": [item_norm], "complete": comp}
+    return None
+
+
 def read_response(raw: str, pages: Sequence[int]) -> Attempt:
     """Validate entries independently; never store raw response or image data."""
     if not isinstance(raw, str):
-        return Attempt(tuple(pages), (), False, False, "invalid_response")
+        return Attempt(tuple(pages), (), False, False, "invalid_response",
+                       issue_detail=_safe_structure_note(raw))
     cleaned = extract_json_text(raw)
     try:
         value, cleaned = decode_json_object(raw, expected_keys=frozenset({"descriptions", "complete"}))
@@ -337,19 +466,21 @@ def read_response(raw: str, pages: Sequence[int]) -> Attempt:
             if match is not None:
                 recovery_text = recovery_text[match.start():]
         items, _ = _items(_recover_prefix(recovery_text))
-        return Attempt(tuple(pages), items, False, False, "invalid_json")
-    if (not isinstance(value, dict) or set(value) != {"descriptions", "complete"}
-            or not isinstance(value["complete"], bool)):
-        return Attempt(tuple(pages), (), False, False, "invalid_envelope")
-    items, all_valid = _items(value["descriptions"])
+        detail = "нет JSON-объекта" if "{" not in cleaned else "обрыв или некорректный JSON"
+        return Attempt(tuple(pages), items, False, False, "invalid_json", issue_detail=detail)
+    envelope = _normalize_envelope(value)
+    if envelope is None:
+        return Attempt(tuple(pages), (), False, False, "invalid_envelope",
+                       issue_detail=_safe_structure_note(value))
+    items, all_valid = _items(envelope["descriptions"])
     if not all_valid:
         return Attempt(tuple(pages), items, False, False, "invalid_item")
-    if not value["complete"] and not items:
+    if not envelope["complete"] and not items:
         return Attempt(tuple(pages), (), False, False, "no_usable_result")
     # A complete document cannot contain an item explicitly marked incomplete.
-    if value["complete"] and any(not item.complete for item in items):
+    if envelope["complete"] and any(not item.complete for item in items):
         return Attempt(tuple(pages), items, False, False, "inconsistent_completeness")
-    return Attempt(tuple(pages), items, value["complete"], True, None)
+    return Attempt(tuple(pages), items, envelope["complete"], True, None)
 
 
 def _closure_score(attempt: Attempt) -> tuple[int, float]:
@@ -465,9 +596,12 @@ def parse_pages(
         issues = {"invalid_json": "некорректный JSON", "invalid_envelope": "неверная структура ответа",
                   "invalid_item": "повреждено описание", "no_usable_result": "нет пригодных сторон",
                   "inconsistent_completeness": "противоречие в признаке полноты"}
+        issue_label = issues.get(attempt.issue, "неясный ответ")
+        if attempt.issue_detail and not attempt.valid_response:
+            issue_label = f"{issue_label} ({attempt.issue_detail})"
         emit(progress, f"Разбор: получено описаний {len(attempt.items)}, "
                        + ("ответ принят." if attempt.valid_response else
-                          f"ответ неполный или повреждён: {issues.get(attempt.issue, 'неясный ответ')}."))
+                          f"ответ неполный или повреждён: {issue_label}."))
         if attempt.valid_response:
             selected = len(attempts) - 1
             rest = tuple(n for n in candidates if n not in attempt.pages)

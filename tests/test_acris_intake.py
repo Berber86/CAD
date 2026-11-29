@@ -296,3 +296,42 @@ def test_acris_blocked_with_empty_open_data_reports_both(tmp_path):
     assert not outcome.ok
     assert any("страницей отказа ACRIS" in item and "NYC Open Data" in item for item in outcome.missing)
 
+
+def test_acris_live_browser_pacing_between_documents(tmp_path, monkeypatch):
+    import acris_viewer
+    import browser_save
+    import time
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(browser_save, "available", lambda: True)
+    monkeypatch.setattr(time, "sleep", lambda sec: sleeps.append(sec))
+
+    def fake_viewer(url, destination, **_kwargs):
+        Path(destination).write_bytes(b"%PDF-1.4 ok")
+        return Path(destination), "browser"
+
+    monkeypatch.setattr(acris_viewer, "download_pdf_via_viewer", fake_viewer)
+
+    html = (
+        "<html><body>Records 1 - 2<table>"
+        "<tr><td>CRFN</td><td>Lot</td><td>Partial</td><td>Doc Date</td>"
+        "<td>Recorded / Filed</td><td>Document Type</td><td>Pages</td></tr>"
+        "<tr><td>2023000000008</td><td>8</td><td>ENTIRE LOT</td><td>12/8/2023</td>"
+        "<td>12/15/2023 1:00:00 PM</td><td>DEED</td><td>10</td></tr>"
+        "<tr><td>1998000000008</td><td>8</td><td>ENTIRE LOT</td><td>6/14/1998</td>"
+        "<td>7/1/1998 1:00:00 PM</td><td>DEED</td><td>4</td></tr>"
+        "</table></body></html>"
+    )
+
+    outcome = deed_intake.collect_deeds(
+        block=1330, lot=8, borough="Brooklyn", folder=tmp_path,
+        acris_fetch_page=lambda _c, _b, _l, _pg: html,
+        acris_id_fetcher=lambda crfn: f"2023120800{crfn[-6:]}",
+        page_finder=_empty_pages,
+        downloads_dir=tmp_path / "dl",
+    )
+    assert outcome.ok
+    assert len(outcome.records) == 2
+    assert round(sum(sleeps), 2) == 2.5
+
+

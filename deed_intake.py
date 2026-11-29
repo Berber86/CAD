@@ -618,6 +618,7 @@ def _collect_deeds_acris(
 
     plans: list[tuple[str, int]] = [("our", lot_no)] if include_our else []
     plans.extend(("neighbour", value) for value in neighbour_lots)
+    browser_docs_started = 0
 
     for role, lot_value in plans:
         check_stop()
@@ -706,6 +707,15 @@ def _collect_deeds_acris(
         )
         for clerk_row, tag in chosen:
             check_stop()
+            if acris_downloader is None:
+                import browser_save
+                import time
+
+                if browser_docs_started > 0 and browser_save.available():
+                    for _ in range(10):
+                        check_stop()
+                        time.sleep(0.25)
+                browser_docs_started += 1
             row = by_adapted[id(clerk_row)]
             if not row.document_id:
                 try:

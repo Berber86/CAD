@@ -237,8 +237,9 @@ Strict rules:
 2. Maximum 4 actions per round. Prefer minimal, surgical recovery steps (e.g. dismiss modal/cookie banner, click Save/Download/Search/OK button, focus an input, press Escape or F5, wait for loading spinner).
 3. Put realistic pauses ("pause" in seconds) after actions that trigger page loads, dropdowns, or dialogs.
 4. Safety: NEVER click the window close/minimize/maximize buttons in the top-right corner (x >= 910 and y <= 45). NEVER try to solve Cloudflare, Turnstile, or CAPTCHA challenges — if any human verification/captcha appears, return status="give_up", give_up_reason="cloudflare_captcha", actions=[].
-5. If the desired end state is ALREADY achieved on the screenshot, return status="resolved", actions=[].
-6. Always fill "diagnosis" and "plan_idea" so engineers can inspect logs and turn recurring fixes into deterministic code."""
+5. If an explicit server rate-limit or error banner like "HTTP 429 Too Many Requests", "Too Many Requests", "HTTP 405 Method Not Allowed", "403 Forbidden", or "503 Service Unavailable" is visible over the document/viewer, NEVER spam Save/Download/OK clicks again (that extends the block); return status="give_up", give_up_reason="http_429_rate_limit" (or "broken_server"), actions=[].
+6. If the desired end state is ALREADY achieved on the screenshot, return status="resolved", actions=[].
+7. Always fill "diagnosis" and "plan_idea" so engineers can inspect logs and turn recurring fixes into deterministic code."""
 
 
 def enabled_in_config(cfg: Mapping[str, Any] | None) -> bool:

@@ -902,3 +902,56 @@ def test_nyc_portal_does_not_repeat_rest_or_lie_when_doctor_did_not_act(tmp_path
         )
     assert attempts["n"] == 1
     assert not any("поправил" in line for line in logs)
+
+
+def test_doctor_prompt_forbids_429_spam_and_viewer_handles_429_give_up(tmp_path):
+    assert "HTTP 429 Too Many Requests" in ui_doctor.DOCTOR_SYSTEM_PROMPT
+    assert "http_429_rate_limit" in ui_doctor.DOCTOR_SYSTEM_PROMPT
+
+    downloads = tmp_path / "dl"
+    downloads.mkdir()
+    win = _browser_win(19, title="ACRIS VTU")
+    now = {"t": 0.0}
+
+    class _Clock:
+        def monotonic(self): return now["t"]
+        def sleep(self, sec): now["t"] += sec
+
+    clock = _Clock()
+    state = {"dialog": False}
+    rows_viewer = [
+        acris_viewer.ScreenText("DOCUMENT ID: 2024", (20, 20, 220, 40)),
+        acris_viewer.ScreenText("75%", (140, 60, 180, 80)),
+    ]
+    rows_dialog = [*rows_viewer, acris_viewer.ScreenText("OK", (400, 350, 440, 370)),
+                   acris_viewer.ScreenText("Save", (120, 120, 170, 140))]
+
+    def cap_rows(_h):
+        return rows_dialog if state["dialog"] else rows_viewer
+
+    def fake_click(_h, _x, _y):
+        state["dialog"] = not state["dialog"]
+        return True
+
+    with pytest.raises(rcclerk.ManualStepNeeded) as caught:
+        acris_viewer.download_pdf_via_viewer(
+            "https://a836-acris.nyc.gov/DS/DocumentSearch/DocumentImageView?doc_id=2024101000085001",
+            tmp_path / "OUT.pdf",
+            downloads_dir=downloads,
+            open_browser=lambda _u: None,
+            windows_fn=lambda: [win],
+            active_fn=lambda: 19,
+            bounds_fn=lambda _h: (0, 0, 1200, 800),
+            capture_rows_fn=cap_rows,
+            click_fn=fake_click,
+            focus_fn=lambda _h: True,
+            download_wait_sec=0.2,
+            poll_sec=0.1,
+            sleep=clock.sleep,
+            monotonic=clock.monotonic,
+            ui_doctor=lambda **_kw: ui_doctor.DoctorOutcome(
+                resolved=False, acted=False, gave_up=True, give_up_reason="http_429_rate_limit",
+            ),
+        )
+    assert "429" in str(caught.value)
+

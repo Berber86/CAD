@@ -1598,6 +1598,168 @@ def _try_click_adobe_download(handle: int) -> tuple[int, int] | None:
     return None
 
 
+def _is_floppy_save_icon(
+    img, x0: int, x1: int, y0: int, y1: int, bg_luma: float, *, thresh: float = 28.0,
+) -> bool:
+    """Match Microsoft Edge PDF viewer's floppy-disk Save icon."""
+    width = x1 - x0 + 1
+    height = y1 - y0 + 1
+    if width < 9 or height < 9:
+        return False
+    rows: list[tuple[int, list[int]]] = []
+    for y in range(y0, y1 + 1):
+        xs = [
+            x for x in range(x0, x1 + 1)
+            if abs((sum(img.getpixel((x, y))[:3]) / 3.0) - bg_luma) >= thresh
+        ]
+        if xs:
+            rows.append((y, xs))
+    if len(rows) < 9:
+        return False
+    iy0, iy1 = rows[0][0], rows[-1][0]
+    ix0 = min(min(xs) for _, xs in rows)
+    ix1 = max(max(xs) for _, xs in rows)
+    iw = ix1 - ix0 + 1
+    ih = iy1 - iy0 + 1
+    if iw < 9 or ih < 9 or not (0.75 <= iw / ih <= 1.25):
+        return False
+    top_spans = [
+        max(xs) - min(xs) + 1 for y, xs in rows if y <= iy0 + max(1, int(ih * 0.15))
+    ]
+    bot_spans = [
+        max(xs) - min(xs) + 1 for y, xs in rows if y >= iy1 - max(1, int(ih * 0.15))
+    ]
+    if not top_spans or max(top_spans) < int(iw * 0.70):
+        return False
+    if not bot_spans or max(bot_spans) < int(iw * 0.85):
+        return False
+    mid_rows = [
+        (y, xs) for y, xs in rows if iy0 + int(ih * 0.28) <= y <= iy1 - int(ih * 0.10)
+    ]
+    if len(mid_rows) < 4:
+        return False
+    walled = sum(1 for _, xs in mid_rows if min(xs) <= ix0 + 1 and max(xs) >= ix1 - 1)
+    return walled >= max(4, int(len(mid_rows) * 0.75))
+
+
+def find_edge_download_point(image) -> tuple[int, int] | None:
+    """Return window-relative (x, y) of Microsoft Edge PDF viewer's Save (floppy) icon."""
+    try:
+        rgb = image.convert("RGB")
+    except Exception:  # noqa: BLE001
+        return None
+    w, h = rgb.size
+    if w < 600 or h < 300:
+        return None
+    y_min, y_max = int(h * 0.05), int(h * 0.22)
+    band_rows: list[tuple[int, int]] = []
+    for y in range(y_min, y_max):
+        samples = [
+            sum(rgb.getpixel((x, y))[:3]) // 3 for x in range(int(w * 0.30), w - 20, 8)
+        ]
+        if not samples:
+            continue
+        med = sorted(samples)[len(samples) // 2]
+        uniform = sum(1 for s in samples if abs(s - med) <= 10)
+        if uniform >= int(len(samples) * 0.65):
+            band_rows.append((y, med))
+    if not band_rows:
+        return None
+    bands: list[list[tuple[int, int]]] = []
+    cur = [band_rows[0]]
+    for row in band_rows[1:]:
+        if row[0] == cur[-1][0] + 1 and abs(row[1] - cur[0][1]) <= 6:
+            cur.append(row)
+        else:
+            bands.append(cur)
+            cur = [row]
+    bands.append(cur)
+    for band in sorted(bands, key=len, reverse=True):
+        if len(band) < 24:
+            continue
+        by0, by1 = band[0][0], band[-1][0]
+        bh = by1 - by0 + 1
+        if not (24 <= bh <= 72):
+            continue
+        bg_luma = float(sorted(r[1] for r in band)[len(band) // 2])
+        # Never mistake Adobe Acrobat Chrome toolbar for Edge's built-in viewer.
+        red_left = sum(
+            1 for y in range(by0, by1 + 1) for x in range(0, min(120, w))
+            if (px := rgb.getpixel((x, y)))[0] > 95
+            and px[0] > px[1] * 2 + 20 and px[0] > px[2] * 2 + 20
+        )
+        if red_left >= 25:
+            continue
+        x_start = int(w * 0.55)
+        x_end = w - 10
+        cols: list[tuple[int, int, int]] = []
+        for x in range(x_start, x_end):
+            ys = [
+                y for y in range(by0 + 3, by1 - 2)
+                if abs((sum(rgb.getpixel((x, y))[:3]) / 3.0) - bg_luma) >= 28.0
+            ]
+            if ys:
+                cols.append((x, min(ys), max(ys)))
+        clusters: list[list[int]] = []
+        gap = max(4, int(bh * 0.16))
+        for x, cy0, cy1 in cols:
+            if not clusters or x > clusters[-1][1] + gap:
+                clusters.append([x, x, cy0, cy1])
+            else:
+                clusters[-1][1] = x
+                clusters[-1][2] = min(clusters[-1][2], cy0)
+                clusters[-1][3] = max(clusters[-1][3], cy1)
+        seps = [
+            i for i, c in enumerate(clusters)
+            if (c[1] - c[0] + 1) <= 3 and int(bh * 0.25) <= (c[3] - c[2] + 1) <= int(bh * 0.70)
+        ]
+        # Primary match: [sep] [Print] [Save floppy] [sep] on the right side.
+        for idx in range(len(seps) - 1):
+            i1, i2 = seps[idx], seps[idx + 1]
+            between = clusters[i1 + 1 : i2]
+            if len(between) == 2 and _is_floppy_save_icon(
+                rgb, between[1][0], between[1][1], by0 + 3, by1 - 2, bg_luma,
+            ):
+                c_save = between[1]
+                return ((c_save[0] + c_save[1]) // 2, (by0 + by1) // 2)
+        # Secondary match: right-side toolbar (>= 2 separators) when Print/Save group differs.
+        if len(seps) >= 2:
+            for c in reversed(clusters):
+                if c[0] < int(w * 0.70):
+                    continue
+                cw = c[1] - c[0] + 1
+                if 9 <= cw <= 36 and _is_floppy_save_icon(
+                    rgb, c[0], c[1], by0 + 3, by1 - 2, bg_luma,
+                ):
+                    return ((c[0] + c[1]) // 2, (by0 + by1) // 2)
+    return None
+
+
+def _try_click_edge_download(handle: int) -> tuple[int, int] | None:
+    """Click Microsoft Edge PDF viewer's Save (floppy) icon when visible."""
+    if not handle or os.name != "nt":
+        return None
+    bounds = window_bounds(handle)
+    if bounds is None:
+        return None
+    try:
+        from PIL import ImageGrab
+
+        image = ImageGrab.grab(bbox=bounds, all_screens=True)
+    except Exception:  # noqa: BLE001
+        return None
+    rel = find_edge_download_point(image)
+    if rel is None:
+        return None
+    if int(active_window_handle()) != int(handle):
+        return None
+    abs_x = int(bounds[0] + rel[0])
+    abs_y = int(bounds[1] + rel[1])
+    if click_browser_window(handle, abs_x, abs_y):
+        return (abs_x, abs_y)
+    return None
+
+
 def _find_save_dialog_controls(dlg_handle: int) -> tuple[tuple[int, int] | None, tuple[int, int] | None]:
     """Return desktop (x, y) centers for (#32770 filename Edit, Save Button)."""
     if not dlg_handle or os.name != "nt":
@@ -1933,6 +2095,7 @@ def save_pdf_if_possible(
     type_text_fn: Optional[Callable[[str], bool]] = None,
     press_enter_fn: Optional[Callable[[], bool]] = None,
     adobe_download_fn: Optional[Callable[[int], object]] = None,
+    edge_download_fn: Optional[Callable[[int], object]] = None,
     sleep: Callable[[float], None] = time.sleep,
     wait: float = 0.8,
     require_pdf_title: bool = True,
@@ -1972,6 +2135,14 @@ def save_pdf_if_possible(
         and os.name == "nt"
     )
     adobe_fn = _try_click_adobe_download if live_adobe else adobe_download_fn
+    live_edge = (
+        edge_download_fn is None
+        and adobe_download_fn is None
+        and press_ctrl_s_fn is None
+        and dialog_open_fn is None
+        and os.name == "nt"
+    )
+    edge_fn = _try_click_edge_download if live_edge else edge_download_fn
     adobe_attempts = 4 if live_adobe else (1 if adobe_fn is not None else 0)
 
     clicked_adobe = False
@@ -2097,12 +2268,45 @@ def save_pdf_if_possible(
     saved_path, outcome = _await_dialog_and_save(use_adobe_budget=clicked_adobe)
     if saved_path is not None:
         return saved_path
+    if outcome == "no_dialog" and not clicked_adobe and edge_fn is not None:
+        try:
+            already_open = bool(dialog_open())
+        except Exception:  # noqa: BLE001
+            already_open = False
+        if already_open:
+            retry_path, _ = _await_dialog_and_save(use_adobe_budget=False)
+            if retry_path is not None:
+                return retry_path
+        elif bring(candidate.handle):
+            try:
+                if edge_fn(candidate.handle):  # type: ignore[misc]
+                    _set_last_save_note(
+                        "после Ctrl+S диалог не открылся — нажата кнопка «Сохранить» в PDF-просмотрщике Edge"
+                    )
+                    retry_path, _ = _await_dialog_and_save(use_adobe_budget=True)
+                    if retry_path is not None:
+                        return retry_path
+                    return None
+            except Exception:  # noqa: BLE001
+                pass
     if outcome == "mhtml":
         if not clicked_adobe and adobe_fn is not None and bring(candidate.handle):
             try:
                 if adobe_fn(candidate.handle):
                     _set_last_save_note(
                         "Chrome сохранил веб-страницу (MHTML) по Ctrl+S — удалена и нажата кнопка скачивания (↓) в Adobe Acrobat"
+                    )
+                    retry_path, _ = _await_dialog_and_save(use_adobe_budget=True)
+                    if retry_path is not None:
+                        return retry_path
+                    return None
+            except Exception:  # noqa: BLE001
+                pass
+        if not clicked_adobe and edge_fn is not None and bring(candidate.handle):
+            try:
+                if edge_fn(candidate.handle):  # type: ignore[misc]
+                    _set_last_save_note(
+                        "сохранена веб-страница (MHTML) по Ctrl+S — удалена и нажата кнопка «Сохранить» в Edge"
                     )
                     retry_path, _ = _await_dialog_and_save(use_adobe_budget=True)
                     if retry_path is not None:

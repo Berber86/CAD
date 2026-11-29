@@ -1264,4 +1264,121 @@ def test_looks_like_yandex_new_tab_screen_ocr_and_visual_diff():
     )
 
 
+def _draw_edge_pdf_toolbar(
+    img, *, by0: int, by1: int, bg: tuple[int, int, int], fg: tuple[int, int, int], sep: tuple[int, int, int],
+) -> tuple[int, int]:
+    from PIL import ImageDraw
+
+    d = ImageDraw.Draw(img)
+    w, _h = img.size
+    d.rectangle((0, by0, w - 1, by1), fill=bg)
+    cy = (by0 + by1) // 2
+    # Vertical 1px separators around [Print][Save] and [Expand][Settings]
+    sep1, sep2, sep3 = int(w * 0.79), int(w * 0.84), int(w * 0.89)
+    for sx in (sep1, sep2, sep3):
+        d.line((sx, cy - 8, sx, cy + 7), fill=sep, width=1)
+    # Left separator -> Print icon
+    px = sep1 + 18
+    d.rectangle((px + 2, cy - 6, px + 11, cy - 3), outline=fg, width=1)
+    d.rectangle((px, cy - 3, px + 15, cy + 4), outline=fg, width=1)
+    d.rectangle((px + 3, cy + 1, px + 12, cy + 7), outline=fg, width=1)
+    # Right of Print -> Floppy Save icon
+    fx, fy = sep1 + 52, cy - 7
+    d.rectangle((fx, fy, fx + 13, fy + 13), outline=fg, width=1)
+    d.rectangle((fx + 3, fy, fx + 9, fy + 4), outline=fg, width=1)
+    d.rectangle((fx + 2, fy + 7, fx + 11, fy + 13), outline=fg, width=1)
+    # Second group: Expand + Settings icons
+    ex = sep2 + 18
+    d.line((ex, cy + 7, ex + 13, cy - 6), fill=fg, width=2)
+    gx = sep2 + 52
+    d.ellipse((gx, cy - 6, gx + 12, cy + 6), outline=fg, width=2)
+    return (fx + 6, (by0 + by1) // 2)
+
+
+def test_find_edge_download_point_detects_light_and_dark_and_ignores_adobe_and_plain():
+    from PIL import Image, ImageDraw
+
+    # Light Microsoft Edge PDF viewer
+    light = Image.new("RGB", (1936, 1096), (230, 230, 230))
+    d = ImageDraw.Draw(light)
+    d.rectangle((0, 0, 1935, 87), fill=(255, 255, 255))
+    expected_light = _draw_edge_pdf_toolbar(
+        light, by0=88, by1=127, bg=(247, 247, 247), fg=(38, 38, 38), sep=(182, 182, 182),
+    )
+    pt_light = browser_save.find_edge_download_point(light)
+    assert pt_light is not None
+    assert abs(pt_light[0] - expected_light[0]) <= 3
+    assert abs(pt_light[1] - expected_light[1]) <= 3
+
+    # Dark Microsoft Edge PDF viewer
+    dark = Image.new("RGB", (1600, 900), (24, 24, 24))
+    d2 = ImageDraw.Draw(dark)
+    d2.rectangle((0, 0, 1599, 75), fill=(32, 32, 32))
+    expected_dark = _draw_edge_pdf_toolbar(
+        dark, by0=76, by1=114, bg=(51, 51, 51), fg=(240, 240, 240), sep=(110, 110, 110),
+    )
+    pt_dark = browser_save.find_edge_download_point(dark)
+    assert pt_dark is not None
+    assert abs(pt_dark[0] - expected_dark[0]) <= 3
+    assert abs(pt_dark[1] - expected_dark[1]) <= 3
+
+    # Must ignore Adobe Acrobat Chrome toolbar (red Acrobat badge on the left)
+    adobe = light.copy()
+    ImageDraw.Draw(adobe).rectangle((16, 95, 36, 119), fill=(210, 35, 30))
+    assert browser_save.find_edge_download_point(adobe) is None
+
+    # Must ignore plain white document
+    assert browser_save.find_edge_download_point(Image.new("RGB", (1600, 900), (255, 255, 255))) is None
+
+
+def test_save_pdf_falls_back_to_edge_download_button_when_ctrl_s_misses(tmp_path):
+    target = tmp_path / "lot98.pdf"
+    events: list[object] = []
+    edge_clicked = {"yes": False}
+
+    def fake_edge_click(handle: int):
+        events.append(("edge_click", handle))
+        edge_clicked["yes"] = True
+        return (1595, 107)
+
+    def fake_write(text: str) -> bool:
+        events.append(("write", text))
+        Path(text).write_bytes(b"%PDF-1.7 edge-saved")
+        return True
+
+    res = browser_save.save_pdf_if_possible(
+        target,
+        windows=lambda: [BrowserWindow(10, "viewer — Профиль 1: Microsoft Edge", "msedge.exe", r"C:\Edge\msedge.exe")],
+        foreground_fn=lambda _h: True,
+        active_handle_fn=lambda: 10,
+        press_ctrl_s_fn=lambda: events.append("ctrl+s") or True,
+        dialog_open_fn=lambda: edge_clicked["yes"],
+        type_text_fn=fake_write,
+        press_enter_fn=lambda: events.append("enter") or True,
+        edge_download_fn=fake_edge_click,
+        sleep=lambda _s: None,
+    )
+    assert res == target
+    assert target.read_bytes() == b"%PDF-1.7 edge-saved"
+    assert events[:2] == ["ctrl+s", ("edge_click", 10)]
+    assert browser_save.last_save_note() == ""
+
+    # And when Edge click still opens no dialog, diagnostic note is kept.
+    res_fail = browser_save.save_pdf_if_possible(
+        tmp_path / "lot98_fail.pdf",
+        windows=lambda: [BrowserWindow(10, "viewer — Профиль 1: Microsoft Edge", "msedge.exe", r"C:\Edge\msedge.exe")],
+        foreground_fn=lambda _h: True,
+        active_handle_fn=lambda: 10,
+        press_ctrl_s_fn=lambda: True,
+        dialog_open_fn=lambda: False,
+        type_text_fn=lambda _t: False,
+        press_enter_fn=lambda: True,
+        edge_download_fn=lambda _h: (1595, 107),
+        sleep=lambda _s: None,
+    )
+    assert res_fail is None
+    assert "Edge" in browser_save.last_save_note()
+
+
+
 

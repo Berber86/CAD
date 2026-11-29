@@ -4658,8 +4658,9 @@ class SurveyApp(ctk.CTk):
             self._auto_submit_step0_outcome(our)
             return
         self._step0_early_phase = "neighbours"
+        our_prefix = "наш участок уже собран" if our.ok else "наш участок не собран"
         self._step0_log(
-            "Автопоток: наш участок уже собран; докачиваю соседей: "
+            f"Автопоток: {our_prefix}; докачиваю соседей: "
             + ", ".join(str(value) for value in lots) + ".",
             level=log_mode.LEVEL_KEY)
         self._start_step0_intake(neighbours_override=lots, include_our=False)

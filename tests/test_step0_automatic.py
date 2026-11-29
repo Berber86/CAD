@@ -696,6 +696,21 @@ def test_ui_freeze_watchdog_dumps_stack_to_home_log(gui, tmp_path, monkeypatch):
     assert "Thread" in text or "Current thread" in text
 
 
+def test_continue_after_neighbours_does_not_claim_our_collected_when_empty(gui, tmp_path, monkeypatch):
+    import deed_intake
+
+    app, _calls = setup_app(gui, monkeypatch, tmp_path)
+    app._step0_our_outcome = deed_intake.IntakeOutcome(folder=tmp_path)
+    app._step0_neighbour_lots = [7, 9]
+    app._step0_running = True  # чтобы тест только проверил честный текст без запуска потока
+    monkeypatch.setattr(app, "_start_step0_intake", lambda **_k: None)
+    app._continue_after_neighbours()
+    log_text = "\n".join(msg for _lvl, msg in app._step0_lines)
+    assert "наш участок не собран; докачиваю соседей: 7, 9." in log_text
+    assert "наш участок уже собран" not in log_text
+
+
+
 
 
 

@@ -54,11 +54,12 @@ BBL_PAGE_PATH = "/DS/DocumentSearch/BBL"
 RESULTS_PATH = "/DS/DocumentSearch/BBLResult"
 IMAGE_VIEW_PATH = "/DS/DocumentSearch/DocumentImageView"
 
-#: Официальный NYC Open Data: ACRIS Real Property Master. По CRFN из строки
-#: результатов даёт ``document_id`` — тот самый, что сайт подставляет в
+#: Официальный NYC Open Data: ACRIS Real Property Master и Legals. По CRFN или
+#: BBL дают ``document_id`` — тот самый, что сайт подставляет в
 #: ``DocumentImageView?doc_id=...`` (проверено на образце пользователя:
-#: CRFN 2024000265906 -> 2024101000085001). Доступен без стены для роботов.
+#: CRFN 2024000265906 -> 2024101000085001). Доступны без стены для роботов.
 OPEN_DATA_MASTER_URL = "https://data.cityofnewyork.us/resource/bnx9-e6tj.json"
+OPEN_DATA_LEGALS_URL = "https://data.cityofnewyork.us/resource/8h5j-fqxa.json"
 
 #: Код района -> подпись в форме ACRIS (она же hid_borough_name).
 BOROUGH_NAMES: dict[int, str] = {
@@ -175,7 +176,12 @@ def search_post_data(
 
 def document_image_url(doc_id: str | int, *, base: str = BASE_URL) -> str:
     """Адрес обёртки документа (кнопка IMG): PDF-читалка Acordex VTU."""
-    return f"{base}{IMAGE_VIEW_PATH}?doc_id={int(doc_id)}"
+    text = str(doc_id).strip()
+    if text.isdigit():
+        return f"{base}{IMAGE_VIEW_PATH}?doc_id={int(text)}"
+    if re.fullmatch(r"[A-Za-z0-9_]{4,32}", text):
+        return f"{base}{IMAGE_VIEW_PATH}?doc_id={text}"
+    raise ValueError(f"некорректный document_id: {doc_id!r}")
 
 
 def _certifi_context():
@@ -222,12 +228,19 @@ def _open(request, *, timeout: float, opener=None):
         return urllib.request.urlopen(request, timeout=timeout, context=context)
 
 
-def _fetch_master_json(params: dict[str, str], *, opener=None, timeout: float = 45.0) -> list:
+def _fetch_open_data_json(
+    base_url: str,
+    params: dict[str, str],
+    *,
+    opener=None,
+    timeout: float = 45.0,
+    source_label: str = "ACRIS Master",
+) -> list:
     import urllib.error
     import urllib.parse
     import urllib.request
 
-    url = f"{OPEN_DATA_MASTER_URL}?{urllib.parse.urlencode(params)}"
+    url = f"{base_url}?{urllib.parse.urlencode(params)}"
     request = urllib.request.Request(url, headers={
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -239,9 +252,9 @@ def _fetch_master_json(params: dict[str, str], *, opener=None, timeout: float = 
         with _open(request, timeout=timeout, opener=opener) as response:
             payload = response.read()
     except urllib.error.HTTPError as exc:
-        raise AcrisError(f"NYC Open Data ответил {exc.code} вместо данных ACRIS Master") from exc
+        raise AcrisError(f"NYC Open Data ответил {exc.code} вместо данных {source_label}") from exc
     except Exception as exc:  # noqa: BLE001
-        raise AcrisError(f"не удалось спросить NYC Open Data: {exc}") from exc
+        raise AcrisError(f"не удалось спросить NYC Open Data ({source_label}): {exc}") from exc
     try:
         data = json.loads(payload.decode("utf-8", errors="replace"))
     except ValueError as exc:
@@ -249,6 +262,103 @@ def _fetch_master_json(params: dict[str, str], *, opener=None, timeout: float = 
     if not isinstance(data, list):
         raise AcrisError("NYC Open Data вернул неожиданный ответ")
     return data
+
+
+def _fetch_master_json(params: dict[str, str], *, opener=None, timeout: float = 45.0) -> list:
+    return _fetch_open_data_json(
+        OPEN_DATA_MASTER_URL, params, opener=opener, timeout=timeout, source_label="ACRIS Master",
+    )
+
+
+_VALID_DOC_ID_RE = re.compile(r"[A-Za-z0-9_]{6,32}")
+
+
+def fetch_open_data_rows(
+    borough: object,
+    block: int | str,
+    lot: int | str,
+    *,
+    opener=None,
+    timeout: float = 45.0,
+) -> list["AcrisRow"]:
+    """
+    Резервный список документов участка из официального NYC Open Data:
+    ``Legals (8h5j-fqxa)`` даёт ``document_id`` по BBL, а ``Master (bnx9-e6tj)``
+    отдаёт тип, даты и CRFN. Работает без сайта ACRIS (и без 307/блокировок),
+    но самые свежие записи последних недель там могут появляться с задержкой.
+    """
+    code = borough_code(borough)
+    block_no = int(block)
+    lot_no = int(lot)
+    if block_no <= 0 or lot_no <= 0:
+        raise ValueError("block and lot must be positive")
+    legals = _fetch_open_data_json(
+        OPEN_DATA_LEGALS_URL,
+        {
+            "borough": str(code),
+            "block": str(block_no),
+            "lot": str(lot_no),
+            "$select": "document_id",
+            "$limit": "5000",
+        },
+        opener=opener,
+        timeout=timeout,
+        source_label="ACRIS Legals",
+    )
+    doc_ids: list[str] = []
+    seen_ids: set[str] = set()
+    for entry in legals:
+        if not isinstance(entry, dict):
+            continue
+        doc_id = str(entry.get("document_id") or "").strip()
+        if doc_id and doc_id not in seen_ids and _VALID_DOC_ID_RE.fullmatch(doc_id):
+            seen_ids.add(doc_id)
+            doc_ids.append(doc_id)
+    if not doc_ids:
+        return []
+
+    rows: list[AcrisRow] = []
+    seen_master: set[str] = set()
+    for idx in range(0, len(doc_ids), 100):
+        chunk = doc_ids[idx:idx + 100]
+        where = "document_id in(" + ",".join(f"'{d}'" for d in chunk) + ")"
+        master_rows = _fetch_open_data_json(
+            OPEN_DATA_MASTER_URL,
+            {
+                "$where": where,
+                "$select": "document_id,crfn,doc_type,document_date,recorded_datetime",
+                "$limit": "5000",
+            },
+            opener=opener,
+            timeout=timeout,
+            source_label="ACRIS Master",
+        )
+        for item in master_rows:
+            if not isinstance(item, dict):
+                continue
+            doc_id = str(item.get("document_id") or "").strip()
+            if not doc_id or doc_id in seen_master:
+                continue
+            seen_master.add(doc_id)
+            doc_date = _parse_date(str(item.get("document_date") or ""))
+            recorded = _parse_datetime(str(item.get("recorded_datetime") or ""))
+            rows.append(AcrisRow(
+                crfn=str(item.get("crfn") or "").strip(),
+                lot=str(lot_no),
+                doc_date=doc_date,
+                recorded=recorded,
+                doc_type=str(item.get("doc_type") or "").strip(),
+                document_id=doc_id,
+                raw=f"OpenData {item.get('doc_type') or '?'} {doc_id} {item.get('document_date') or ''}".strip(),
+            ))
+    rows.sort(
+        key=lambda row: (
+            row.recorded or (datetime.combine(row.doc_date, datetime.min.time()) if row.doc_date else datetime.min),
+            row.document_id,
+        ),
+        reverse=True,
+    )
+    return rows
 
 
 def fetch_document_ids(crfns, *, opener=None, timeout: float = 45.0) -> dict[str, str]:
@@ -289,6 +399,96 @@ def attach_document_ids(rows, *, opener=None, timeout: float = 45.0) -> list:
     return rows
 
 
+def _format_blocked_status(code: int, location: str, form_url: str) -> str:
+    where = f" (→ {location})" if location else ""
+    return f"ACRIS ответил {code}{where} вместо результатов — откройте в браузере: {form_url}"
+
+
+def _decode_response_charset(content_type: str) -> str:
+    m = re.search(r"charset=([^\s;\"']+)", str(content_type or ""), re.IGNORECASE)
+    return m.group(1).strip() if m else ""
+
+
+def _fetch_results_httpx(
+    post_url: str,
+    form_url: str,
+    body: bytes,
+    headers: dict[str, str],
+    *,
+    timeout: float = 45.0,
+    transport=None,
+) -> tuple[bytes, str]:
+    """
+    Прямой POST результатов через httpx: держит сессионные cookies,
+    прогревает ``GET /DS/DocumentSearch/BBL`` и следует 307/308-редиректам
+    с сохранением метода POST и тела формы (стандартный ``urllib`` в Python
+    на 307 после POST падает сразу, даже не проверяя Location и Set-Cookie).
+    """
+    import ssl
+    import httpx
+
+    def _run(verify):
+        with httpx.Client(
+            follow_redirects=True,
+            timeout=float(timeout),
+            verify=verify,
+            transport=transport,
+        ) as client:
+            # Сначала прогреваем форму поиска: получаем сессионные cookies (ASP.NET / WAF).
+            get_headers = {
+                "User-Agent": headers["User-Agent"],
+                "Accept": headers["Accept"],
+                "Accept-Language": headers["Accept-Language"],
+            }
+            form_resp = client.get(form_url, headers=get_headers, timeout=min(float(timeout), 15.0))
+            form_charset = _decode_response_charset(form_resp.headers.get("content-type", ""))
+            form_head = rcclerk._decode_html(form_resp.content[:8192], form_charset).lower()  # noqa: SLF001
+            if any(mark in form_head for mark in BLOCKED_MARKS):
+                raise AcrisBlocked(
+                    "ACRIS показал страницу отказа для автоматических запросов — "
+                    f"откройте поиск в браузере: {form_url}"
+                )
+            if form_resp.status_code in (403, 429, 503):
+                raise AcrisBlocked(_format_blocked_status(
+                    form_resp.status_code, form_resp.headers.get("location", ""), form_url,
+                ))
+            resp = client.post(post_url, content=body, headers=headers)
+            if resp.status_code >= 300:
+                raise AcrisBlocked(_format_blocked_status(
+                    resp.status_code, resp.headers.get("location", ""), form_url,
+                ))
+            resp_charset = _decode_response_charset(resp.headers.get("content-type", ""))
+            if resp.url.path.rstrip("/") == BBL_PAGE_PATH and resp.history:
+                head = rcclerk._decode_html(resp.content[:8192], resp_charset).lower()  # noqa: SLF001
+                if "records 1" not in head and "no records" not in head and "crfn" not in head:
+                    prev_code = getattr(resp.history[-1], "status_code", 307)
+                    raise AcrisBlocked(_format_blocked_status(int(prev_code), str(resp.url), form_url))
+            return resp.content, resp_charset
+
+    try:
+        try:
+            return _run(True)
+        except httpx.ConnectError as exc:
+            if transport is None and "CERTIFICATE_VERIFY_FAILED" in str(exc):
+                return _run(ssl.create_default_context())
+            raise
+    except AcrisBlocked:
+        raise
+    except httpx.TooManyRedirects as exc:
+        resp = getattr(exc, "response", None)
+        code = getattr(resp, "status_code", 307) if resp is not None else 307
+        loc = resp.headers.get("location", "") if resp is not None else ""
+        if not loc and getattr(exc, "request", None) is not None:
+            loc = str(exc.request.url)
+        raise AcrisBlocked(_format_blocked_status(int(code), str(loc), form_url)) from exc
+    except httpx.HTTPStatusError as exc:
+        resp = exc.response
+        loc = resp.headers.get("location", "") if resp is not None else ""
+        raise AcrisBlocked(_format_blocked_status(int(resp.status_code), str(loc), form_url)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise AcrisError(f"не удалось получить результаты ACRIS: {exc}") from exc
+
+
 def fetch_results_html(
     borough: object,
     block: int | str,
@@ -304,8 +504,7 @@ def fetch_results_html(
     Страница результатов поиска по BBL (HTML) прямым POST.
 
     Если ACRIS показал страницу отказа для роботов — ``AcrisBlocked``:
-    тогда список открывают в настоящем браузере, а разбор работает по
-    сохранённой странице (ровно как присланные образцы).
+    тогда список можно взять из резерва NYC Open Data или открыть в браузере.
     """
     import urllib.error
     import urllib.parse
@@ -313,8 +512,9 @@ def fetch_results_html(
 
     data = search_post_data(borough, block, lot, max_rows=max_rows, page=page)
     url = f"{base}{RESULTS_PATH}"
+    form_url = search_page_url(base=base)
     body = urllib.parse.urlencode(data).encode("utf-8")
-    request = urllib.request.Request(url, data=body, headers={
+    headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
             "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
@@ -322,29 +522,36 @@ def fetch_results_html(
         "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
         "Content-Type": "application/x-www-form-urlencoded",
-        "Referer": search_page_url(base=base),
-    })
-    try:
-        with _open(request, timeout=timeout, opener=opener) as response:
-            charset = ""
-            try:
-                charset = str(response.headers.get_content_charset() or "")
-            except Exception:  # noqa: BLE001
+        "Origin": base.rstrip("/"),
+        "Referer": form_url,
+    }
+    use_urllib = opener is not None or getattr(urllib.request.urlopen, "__module__", "") != "urllib.request"
+    if not use_urllib:
+        try:
+            payload, charset = _fetch_results_httpx(url, form_url, body, headers, timeout=timeout)
+        except ImportError:
+            use_urllib = True
+    if use_urllib:
+        request = urllib.request.Request(url, data=body, headers=headers)
+        try:
+            with _open(request, timeout=timeout, opener=opener) as response:
                 charset = ""
-            payload = response.read()
-    except urllib.error.HTTPError as exc:
-        raise AcrisBlocked(
-            f"ACRIS ответил {exc.code} вместо результатов — откройте в браузере: "
-            f"{search_page_url(base=base)}"
-        ) from exc
-    except Exception as exc:  # noqa: BLE001
-        raise AcrisError(f"не удалось получить результаты ACRIS: {exc}") from exc
+                try:
+                    charset = str(response.headers.get_content_charset() or "")
+                except Exception:  # noqa: BLE001
+                    charset = ""
+                payload = response.read()
+        except urllib.error.HTTPError as exc:
+            loc = exc.headers.get("Location", "") if exc.headers else ""
+            raise AcrisBlocked(_format_blocked_status(int(exc.code), str(loc), form_url)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise AcrisError(f"не удалось получить результаты ACRIS: {exc}") from exc
     html = rcclerk._decode_html(payload, charset)  # noqa: SLF001 - общий декодер проекта
     lowered = html[:6000].lower()
     if any(mark in lowered for mark in BLOCKED_MARKS):
         raise AcrisBlocked(
             "ACRIS показал страницу отказа для автоматических запросов — "
-            f"откройте поиск в браузере: {search_page_url(base=base)}"
+            f"откройте поиск в браузере: {form_url}"
         )
     return html
 
@@ -528,19 +735,18 @@ def _parse_date(text: str) -> Optional[date]:
 def _parse_datetime(text: str) -> Optional[datetime]:
     m = re.search(r"(\d{1,2})/(\d{1,2})/(\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([AP]M)?",
                   text or "", re.IGNORECASE)
-    if not m:
-        return None
-    hour = int(m.group(4))
-    ampm = (m.group(7) or "").upper()
-    if ampm == "PM" and hour < 12:
-        hour += 12
-    elif ampm == "AM" and hour == 12:
-        hour = 0
-    try:
-        return datetime(int(m.group(3)), int(m.group(1)), int(m.group(2)),
-                        hour, int(m.group(5)), int(m.group(6) or 0))
-    except ValueError:
-        pass
+    if m:
+        hour = int(m.group(4))
+        ampm = (m.group(7) or "").upper()
+        if ampm == "PM" and hour < 12:
+            hour += 12
+        elif ampm == "AM" and hour == 12:
+            hour = 0
+        try:
+            return datetime(int(m.group(3)), int(m.group(1)), int(m.group(2)),
+                            hour, int(m.group(5)), int(m.group(6) or 0))
+        except ValueError:
+            pass
     # Дата другим форматом (ISO, точки, месяц словом) + время отдельно.
     day = _parse_date(text)
     if day is None:

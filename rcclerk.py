@@ -47,12 +47,15 @@ KIND_SATISFACTION = "SATISFACTION"
 KIND_OTHER = "OTHER"
 
 #: Русские названия: страницу часто сохраняют с переводом браузера (см. §5 плана).
-DEED_WORDS = ("ПОСТУПОК", "КУПЧ", "АКТ КУПЛИ", "ДАРСТВЕНН", "ЗАВЕЩАНИ", "DEED")
+DEED_WORDS = (
+    "ПОСТУПОК", "КУПЧ", "АКТ КУПЛИ", "ДАРСТВЕНН", "ЗАВЕЩАНИ",
+    "DEED", "DEEDO", "DEEDP", "CORRD",
+)
 MORTGAGE_WORDS = ("ИПОТЕК", "ЗАКЛАДН", "MORTGAGE", "MTGE")
 #: Погашение ипотеки и переуступка — **не** описание участка, хотя в них есть слово «ипотека».
 SATISFACTION_WORDS = (
     "ПОГАШЕН", "ПРЕКРАЩЕН", "РАСПИСК", "SATISFACTION", "DISCHARGE", "RELEASE",
-    "ASSIGNMENT", "ПЕРЕУСТУП", "A/MTG", "A/MTGE",
+    "ASSIGNMENT", "ASST", "ПЕРЕУСТУП", "A/MTG", "A/MTGE",
 )
 
 

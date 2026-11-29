@@ -31,6 +31,7 @@
 
 from __future__ import annotations
 
+import re
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -65,6 +66,8 @@ PageFinder = Callable[[Path], deed_pages.DescriptionPages]
 AcrisPageFetcher = Callable[[int, int, int, int], str]
 #: ``acris_id_fetcher(crfn)`` → document_id документа ACRIS.
 AcrisIdFetcher = Callable[[str], str]
+#: ``acris_open_data_fetcher(код района, block, lot)`` → строки списка из NYC Open Data.
+AcrisOpenDataFetcher = Callable[[int, int, int], list[acris.AcrisRow]]
 
 
 class IntakeCancelled(RuntimeError):
@@ -248,7 +251,7 @@ def make_acris_downloader(
         if ui_doctor is not None:
             options["ui_doctor"] = ui_doctor
         endorsement = str(row.endorsement_id or "").strip()
-        if endorsement.isdigit() and len(endorsement) == 16:
+        if re.fullmatch(r"(?:\d{16}|[A-Za-z]{1,4}_\d{6,20})", endorsement):
             return download_it(
                 acris.document_image_url(endorsement), destination, **options,
             )
@@ -316,6 +319,7 @@ def collect_deeds(
     acris_fetch_page: AcrisPageFetcher | None = None,
     acris_downloader: Downloader | None = None,
     acris_id_fetcher: AcrisIdFetcher | None = None,
+    acris_open_data_fetcher: AcrisOpenDataFetcher | None = None,
     auto_save=None,
     ocr_dpi: int = ocr_pages.DEFAULT_DPI,
     downloads_dir: str | Path | None = None,
@@ -380,7 +384,9 @@ def collect_deeds(
         identity_by_lot=identity_by_lot, neighbours=neighbours, folder=folder,
         with_old_for_neighbour=with_old_for_neighbour,
         acris_fetch_page=acris_fetch_page, acris_downloader=acris_downloader,
-        acris_id_fetcher=acris_id_fetcher, downloads_dir=downloads_dir,
+        acris_id_fetcher=acris_id_fetcher,
+        acris_open_data_fetcher=acris_open_data_fetcher,
+        downloads_dir=downloads_dir,
         ocr_dpi=ocr_dpi, page_finder=page_finder,
         search_pages=search_pages, progress=progress, should_stop=should_stop,
         on_record=on_record, pdf_wait_sec=pdf_wait_sec, include_our=include_our,
@@ -565,6 +571,7 @@ def _collect_deeds_acris(
     acris_fetch_page: AcrisPageFetcher | None = None,
     acris_downloader: Downloader | None = None,
     acris_id_fetcher: AcrisIdFetcher | None = None,
+    acris_open_data_fetcher: AcrisOpenDataFetcher | None = None,
     downloads_dir: str | Path | None = None,
     ocr_dpi: int = ocr_pages.DEFAULT_DPI,
     page_finder: PageFinder | None = None,
@@ -591,6 +598,9 @@ def _collect_deeds_acris(
     fetch_page = acris_fetch_page or (
         lambda c, b, l, pg: acris.fetch_results_html(c, b, l, page=pg)
     )
+    open_data_fetch = acris_open_data_fetcher or (
+        acris.fetch_open_data_rows if acris_fetch_page is None else None
+    )
     resolve_id = acris_id_fetcher or acris.fetch_document_id
     find_pages = page_finder or (
         lambda pdf: _default_page_finder(pdf, dpi=ocr_dpi, progress=progress)
@@ -614,16 +624,37 @@ def _collect_deeds_acris(
         who = "наш участок" if role == "our" else "сосед"
         say(f"{who}: блок {block_no}, лот {lot_value} — читаю список документов в ACRIS…")
         first_page_html: list[str] = []
+        rows: list[acris.AcrisRow] = []
+        used_open_data = False
         try:
             rows = _fetch_acris_rows(code, block_no, lot_value, fetch_page,
                                      on_first_page=first_page_html.append)
         except acris.AcrisBlocked as exc:
-            outcome.missing.append(f"{who} (лот {lot_value}): список закрыт страницей отказа ACRIS — {exc}")
-            continue
+            if open_data_fetch is None:
+                outcome.missing.append(f"{who} (лот {lot_value}): список закрыт страницей отказа ACRIS — {exc}")
+                continue
+            say(f"{who} (лот {lot_value}): прямой список ACRIS закрыт ({exc}) — пробую резерв NYC Open Data…")
+            try:
+                rows = list(open_data_fetch(code, block_no, lot_value))
+            except Exception as od_exc:  # noqa: BLE001
+                outcome.missing.append(
+                    f"{who} (лот {lot_value}): список закрыт страницей отказа ACRIS — {exc}; "
+                    f"резерв NYC Open Data тоже не ответил — {od_exc}"
+                )
+                continue
+            if not rows:
+                outcome.missing.append(
+                    f"{who} (лот {lot_value}): список закрыт страницей отказа ACRIS — {exc}; "
+                    "в резерве NYC Open Data записей тоже нет"
+                )
+                continue
+            used_open_data = True
+            say(f"{who} (лот {lot_value}): резерв NYC Open Data вернул строк — {len(rows)} "
+                "(самые свежие записи последних недель там могут ещё отсутствовать)")
         except Exception as exc:  # noqa: BLE001 - сеть бывает разной
             outcome.missing.append(f"{who} (лот {lot_value}): список не открылся — {exc}")
             continue
-        if not rows:
+        if not rows and not used_open_data:
             snippet = _page_text_snippet(first_page_html[0]) if first_page_html else ""
             outcome.missing.append(
                 f"{who} (лот {lot_value}): в ACRIS нет строк документов — "
@@ -693,7 +724,9 @@ def _collect_deeds_acris(
                 download=lot_download, find_pages=find_pages if search_pages else None,
                 ocr_dpi=ocr_dpi, say=say, missing=outcome.missing,
                 source_url=row.image_url,
-                extra_notes=[f"ACRIS: CRFN {row.crfn}"],
+                extra_notes=[
+                    f"ACRIS: CRFN {row.crfn}" if row.crfn else f"ACRIS: doc_id {row.document_id}"
+                ],
             )
             if outcome_item is not None:
                 outcome.records.append(outcome_item)

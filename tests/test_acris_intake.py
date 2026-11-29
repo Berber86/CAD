@@ -223,3 +223,76 @@ def test_make_acris_downloader_passes_long_captcha_wait(tmp_path):
     row = rcclerk.DeedRow(endorsement_id=DOC_ID, doc_type="DEED")
     download(row, tmp_path / "x.pdf")
     assert seen["download_wait_sec"] == 300.0
+
+
+def test_acris_falls_back_to_open_data_when_direct_post_returns_307(tmp_path):
+    from datetime import date, datetime
+    import acris
+
+    def blocked_fetch(code, block, lot, page):
+        raise acris.AcrisBlocked("ACRIS ответил 307 (→ /DS/DocumentSearch/BBL) вместо результатов")
+
+    def open_data_fetch(code, block, lot):
+        if lot == 8:
+            return [
+                acris.AcrisRow(
+                    crfn="2024000265906",
+                    doc_type="DEEDO",
+                    doc_date=date(2024, 9, 11),
+                    recorded=datetime(2024, 10, 10, 15, 0, 18),
+                    document_id=DOC_ID,
+                ),
+                acris.AcrisRow(
+                    crfn="",
+                    doc_type="DEED",
+                    doc_date=date(1998, 6, 14),
+                    document_id="FT_3100000826110",
+                ),
+            ]
+        return [
+            acris.AcrisRow(
+                crfn=f"202300000000{lot}",
+                doc_type="DEED",
+                doc_date=date(2023, 5, 1),
+                document_id=f"202305010000000{lot}",
+            )
+        ]
+
+    seen_urls = []
+
+    def viewer(url, destination, **kwargs):
+        seen_urls.append((url, destination.name))
+        Path(destination).write_bytes(b"%PDF-1.4 ok")
+        return Path(destination), "browser"
+
+    outcome = deed_intake.collect_deeds(
+        block=1330, lot=8, borough="Brooklyn",
+        neighbours=[7, 9], folder=tmp_path,
+        acris_fetch_page=blocked_fetch,
+        acris_open_data_fetcher=open_data_fetch,
+        acris_downloader=deed_intake.make_acris_downloader(
+            downloads_dir=tmp_path / "dl", viewer_download=viewer,
+        ),
+        page_finder=_empty_pages,
+    )
+    assert outcome.ok
+    assert {r.file for r in outcome.records} == {
+        "OUR LOT 8 NEW.pdf", "OUR LOT 8 OLD.pdf", "LOT 7 NEW.pdf", "LOT 9 NEW.pdf",
+    }
+    assert any("doc_id=FT_3100000826110" in url for url, _ in seen_urls)
+    assert any("резерв NYC Open Data" in note for note in outcome.notes)
+
+
+def test_acris_blocked_with_empty_open_data_reports_both(tmp_path):
+    import acris
+
+    outcome = deed_intake.collect_deeds(
+        block=1330, lot=8, borough="Brooklyn", folder=tmp_path,
+        acris_fetch_page=lambda c, b, l, pg: (_ for _ in ()).throw(acris.AcrisBlocked("ACRIS ответил 307")),
+        acris_open_data_fetcher=lambda c, b, l: [],
+        acris_downloader=_downloader,
+        page_finder=_empty_pages,
+    )
+    assert not outcome.ok
+    assert any("страницей отказа ACRIS" in item and "NYC Open Data" in item for item in outcome.missing)
+

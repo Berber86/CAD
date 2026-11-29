@@ -91,6 +91,10 @@ def _call(client: Any, model: str, messages: list[dict[str, Any]],
                 if 'temperature' in kwargs and 'temperature' in msg:
                     kwargs.pop('temperature', None)
                     dropped = True
+            elif (status is None and not isinstance(exc, (TimeoutError, OSError))
+                  and 'extra_body' in kwargs and ('reasoning' in msg or 'extra_body' in msg)):
+                kwargs.pop('extra_body', None)
+                dropped = True
             if not dropped:
                 raise
     raise ProviderResponseError('invalid_provider_response')

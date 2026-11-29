@@ -618,6 +618,30 @@ def find_new_pdf(
     return None
 
 
+def has_active_download(
+    folder: str | Path,
+    *,
+    since: float | None = None,
+) -> bool:
+    """True, если в папке загрузок прямо сейчас докачивается временный файл браузера."""
+    try:
+        entries = list(Path(folder).iterdir())
+    except OSError:
+        return False
+    for path in entries:
+        if path.suffix.lower() not in PARTIAL_SUFFIXES:
+            continue
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        if since is not None and st.st_mtime < since:
+            continue
+        if path.is_file():
+            return True
+    return False
+
+
 def _drop_our_pending(path: Path, downloads_dir: Path) -> None:
     """Удаляет наш собственный временный файл из «Загрузок» (чужие не трогаем)."""
     try:

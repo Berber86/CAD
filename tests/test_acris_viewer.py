@@ -737,7 +737,175 @@ def test_http_429_persistent_after_retry_reports_rate_limit_not_timeout(tmp_path
         )
     msg = str(caught.value)
     assert "429" in msg and "Подождите" in msg
+    assert "VPN" in msg
+    assert "0 документов" in msg
     assert "Block/Lot" not in msg
     assert doctor_calls == []
+
+
+def test_rate_limit_streak_escalates_cooldown_and_resets_on_success():
+    acris_viewer.reset_rate_limit_cooldown()
+    assert acris_viewer._current_rate_limit_streak() == 0
+    assert acris_viewer._bump_rate_limit_streak() == 1
+    assert acris_viewer._bump_rate_limit_streak() == 2
+    acris_viewer._set_rate_limit_cooldown(30.0 * min(3, acris_viewer._current_rate_limit_streak()))
+    assert acris_viewer._rate_limit_remaining() > 35.0
+    acris_viewer._clear_rate_limit_streak()
+    assert acris_viewer._current_rate_limit_streak() == 0
+    acris_viewer.reset_rate_limit_cooldown()
+
+
+def test_wait_healthy_does_not_click_save_when_429_frame_blanks_out(tmp_path):
+    """Живой сбой [19:02:13]->[19:02:34] / [19:07:58]: 1-й кадр показал HTTP 429,
+    затем фрейм VTU побелел (тулбар без текста ошибки). Раньше wait_healthy
+    обнулял ошибку через 3 кадра и жал Save->OK, вызывая потом ИИ-доктора.
+    Теперь программа сразу прерывает wait_healthy, не нажимает Save и не жжёт ИИ-доктора."""
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    clock = _Clock()
+    clicks: list[tuple[int, int]] = []
+    doctor_calls: list[dict] = []
+    state = {"probe_n": 0}
+    err_429 = READY_ROWS + [ScreenText("HTTP429TooManyRequests", (20, 290, 240, 310))]
+
+    def capture(_handle):
+        state["probe_n"] += 1
+        # На каждой попытке: только 1-й кадр с 429, остальные 10 кадров — белый лист (READY_ROWS)
+        return err_429 if state["probe_n"] in (1, 10) else READY_ROWS
+
+    def reload_tab(_hwnd):
+        state["probe_n"] = 9  # после F5 следующий кадр (10) снова 429
+        return True
+
+    with pytest.raises(rcclerk.ManualStepNeeded) as caught:
+        acris_viewer.download_pdf_via_viewer(
+            DOC_URL, tmp_path / "out.pdf",
+            downloads_dir=downloads,
+            open_browser=lambda _u: None,
+            windows_fn=lambda: [_window()],
+            active_fn=lambda: 7,
+            bounds_fn=lambda _h: (0, 0, 1600, 900),
+            capture_rows_fn=capture,
+            click_fn=lambda _h, x, y: clicks.append((x, y)) or True,
+            focus_fn=lambda _h: True,
+            reload_fn=reload_tab,
+            sleep=clock.sleep, monotonic=clock.monotonic,
+            viewer_wait_sec=20, dialog_wait_sec=5, download_wait_sec=5,
+            rate_limit_cooldown_sec=2.0, max_rate_limit_retries=1, poll_sec=0.1,
+            ui_doctor=lambda **kw: doctor_calls.append(kw),
+        )
+    assert clicks == []
+    assert doctor_calls == []
+    assert "429" in str(caught.value)
+    assert "VPN" in str(caught.value)
+
+
+def test_large_145_page_document_scales_wait_and_waits_for_crdownload(tmp_path):
+    """Большие документы (145 стр. как 2023120800648030):
+    1) по надписи «of 145» увеличивается лимит ожидания (> 45 с);
+    2) если к концу ожидания браузер ещё качает .crdownload, загрузка дожидается окончания."""
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    target = tmp_path / "out" / "LOT 7 NEW.pdf"
+    clock = _Clock()
+    large_rows = [
+        ScreenText("DOCUMENT ID:", (127, 48, 225, 63)),
+        ScreenText("2023120800648030", (117, 62, 235, 79)),
+        ScreenText("of 145", (122, 95, 165, 113)),
+        ScreenText("73%", (256, 94, 291, 113)),
+    ]
+    large_dialog = large_rows + [
+        ScreenText("Save", (128, 130, 169, 150)),
+        ScreenText("Cancel", (152, 194, 207, 214)),
+        ScreenText("OK", (242, 194, 270, 214)),
+    ]
+    state = {"dialog": False, "ok": False, "finalized": False}
+    logs: list[str] = []
+
+    def capture(_handle):
+        return large_dialog if state["dialog"] else large_rows
+
+    def click(_handle, _x, _y):
+        if not state["dialog"]:
+            state["dialog"] = True
+        else:
+            state["ok"] = True
+            # Браузер начал качать большой файл во временный .crdownload
+            (downloads / "Unconfirmed.crdownload").write_bytes(b"partial")
+        return True
+
+    def fake_sleep(sec):
+        clock.sleep(sec)
+        # Файл догружается после 120-й секунды (сильно позже стандартных 45 с!)
+        if state["ok"] and not state["finalized"] and clock.now >= 120.0:
+            state["finalized"] = True
+            (downloads / "Unconfirmed.crdownload").unlink(missing_ok=True)
+            (downloads / "2023120800648030.pdf").write_bytes(b"%PDF-1.4 145pages")
+
+    assert acris_viewer.viewer_page_count(large_rows) == 145
+    saved, rung = acris_viewer.download_pdf_via_viewer(
+        DOC_URL, target,
+        downloads_dir=downloads,
+        open_browser=lambda _u: None,
+        windows_fn=lambda: [_window()],
+        active_fn=lambda: 7,
+        bounds_fn=lambda _h: (0, 0, 1600, 900),
+        capture_rows_fn=capture,
+        click_fn=click,
+        focus_fn=lambda _h: True,
+        sleep=fake_sleep, monotonic=clock.monotonic,
+        progress=logs.append,
+        viewer_wait_sec=5, dialog_wait_sec=5, download_wait_sec=45.0, poll_sec=1.0,
+    )
+    assert (saved, rung) == (target, "browser")
+    assert target.read_bytes() == b"%PDF-1.4 145pages"
+    assert any("145 стр." in line for line in logs)
+    assert clock.now >= 120.0
+
+
+def test_crdownload_extends_short_deadline_until_finished(tmp_path):
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    target = tmp_path / "out" / "OUR LOT 8 NEW.pdf"
+    clock = _Clock()
+    state = {"dialog": False, "ok": False, "done": False}
+    logs: list[str] = []
+
+    def capture(_handle):
+        return DIALOG_ROWS if state["dialog"] else READY_ROWS
+
+    def click(_handle, _x, _y):
+        if not state["dialog"]:
+            state["dialog"] = True
+        else:
+            state["ok"] = True
+            (downloads / "doc.pdf.crdownload").write_bytes(b"loading")
+        return True
+
+    def fake_sleep(sec):
+        clock.sleep(sec)
+        # Загрузилось на 4-й секунде при коротком deadline=1.0 с
+        if state["ok"] and not state["done"] and clock.now >= 4.0:
+            state["done"] = True
+            (downloads / "doc.pdf.crdownload").unlink(missing_ok=True)
+            (downloads / "doc.pdf").write_bytes(b"%PDF-1.4 slow")
+
+    saved, _ = acris_viewer.download_pdf_via_viewer(
+        DOC_URL, target,
+        downloads_dir=downloads,
+        open_browser=lambda _u: None,
+        windows_fn=lambda: [_window()],
+        active_fn=lambda: 7,
+        bounds_fn=lambda _h: (0, 0, 1600, 900),
+        capture_rows_fn=capture,
+        click_fn=click,
+        focus_fn=lambda _h: True,
+        sleep=fake_sleep, monotonic=clock.monotonic,
+        progress=logs.append,
+        viewer_wait_sec=5, dialog_wait_sec=5, download_wait_sec=1.0, poll_sec=0.25,
+    )
+    assert saved.read_bytes() == b"%PDF-1.4 slow"
+    assert any("докачивает PDF" in line for line in logs)
+
 
 

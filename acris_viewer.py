@@ -77,6 +77,7 @@ _OK_POINT_CACHE: dict[tuple[str, int, int], tuple[int, int]] = {}
 #: Общая пауза охлаждения между живыми документами ACRIS после HTTP 429.
 _RATE_LIMIT_LOCK = threading.Lock()
 _RATE_LIMIT_UNTIL: float = 0.0
+_RATE_LIMIT_STREAK: int = 0
 
 Progress = Callable[[str], None]
 StopCheck = Callable[[], bool]
@@ -124,6 +125,23 @@ def _of_anchor(rows: Sequence[ScreenText]) -> Optional[ScreenText]:
     for row in rows:
         if re.search(r"\bof\s+\d+", row.text, re.IGNORECASE):
             return row
+    return None
+
+
+def viewer_page_count(rows: Sequence[ScreenText]) -> Optional[int]:
+    """Число страниц документа из тулбара читалки («of 145» / «из 145»)."""
+    for row in rows:
+        match = re.search(r"\b(?:of|из)\s+(\d{1,5})\b", row.text or "", re.IGNORECASE)
+        if match:
+            count = int(match.group(1))
+            if count > 0:
+                return count
+    joined = " ".join(row.text for row in rows)
+    match = re.search(r"\b(?:of|из)\s+(\d{1,5})\b", joined, re.IGNORECASE)
+    if match:
+        count = int(match.group(1))
+        if count > 0:
+            return count
     return None
 
 
@@ -218,6 +236,24 @@ def _set_rate_limit_cooldown(seconds: float) -> None:
             _RATE_LIMIT_UNTIL = until
 
 
+def _bump_rate_limit_streak() -> int:
+    with _RATE_LIMIT_LOCK:
+        global _RATE_LIMIT_STREAK
+        _RATE_LIMIT_STREAK += 1
+        return _RATE_LIMIT_STREAK
+
+
+def _clear_rate_limit_streak() -> None:
+    with _RATE_LIMIT_LOCK:
+        global _RATE_LIMIT_STREAK
+        _RATE_LIMIT_STREAK = 0
+
+
+def _current_rate_limit_streak() -> int:
+    with _RATE_LIMIT_LOCK:
+        return _RATE_LIMIT_STREAK
+
+
 def _rate_limit_remaining() -> float:
     with _RATE_LIMIT_LOCK:
         return max(0.0, _RATE_LIMIT_UNTIL - time.monotonic())
@@ -225,8 +261,9 @@ def _rate_limit_remaining() -> float:
 
 def reset_rate_limit_cooldown() -> None:
     with _RATE_LIMIT_LOCK:
-        global _RATE_LIMIT_UNTIL
+        global _RATE_LIMIT_UNTIL, _RATE_LIMIT_STREAK
         _RATE_LIMIT_UNTIL = 0.0
+        _RATE_LIMIT_STREAK = 0
 
 
 def http_error_text(rows: Sequence[ScreenText]) -> Optional[str]:
@@ -425,7 +462,9 @@ def download_pdf_via_viewer(
 
     def record_live_cooldown() -> None:
         if live_cooldown:
-            _set_rate_limit_cooldown(max(15.0, float(rate_limit_cooldown_sec)))
+            streak = _bump_rate_limit_streak()
+            factor = min(3, max(1, streak))
+            _set_rate_limit_cooldown(max(15.0, float(rate_limit_cooldown_sec)) * factor)
 
     def manual(message: str) -> rcclerk.ManualStepNeeded:
         return rcclerk.ManualStepNeeded(f"{message} " + _MANUAL_HINT.format(url=url), url, folder=folder)
@@ -434,9 +473,11 @@ def download_pdf_via_viewer(
         if _is_rate_limit_error(error):
             return rcclerk.ManualStepNeeded(
                 f"сервер ACRIS временно ограничил частоту запросов ({error}). "
-                "Подождите 1–2 минуты, обновите страницу документа в браузере (F5) "
-                "или откройте его позже, нажмите дискету (Save) и сразу OK — PDF "
-                "упадёт в «Загрузки», его подберёт кнопка «📂 Загрузки» в Шаге 0.",
+                "Подождите 1–2 минуты или перезагрузите / смените VPN (IP-адрес — при "
+                "блокировке сайт ACRIS может также показывать 0 документов в поиске по "
+                "участку), обновите страницу документа в браузере (F5), нажмите дискету "
+                "(Save) и сразу OK — PDF упадёт в «Загрузки», его подберёт кнопка "
+                "«📂 Загрузки» в Шаге 0.",
                 url, folder=folder,
             )
         # Прямая ссылка при ошибке сессии (например 405) не поможет и человеку:
@@ -470,7 +511,12 @@ def download_pdf_via_viewer(
             sleep(max(0.05, float(poll_sec)))
 
     window: Optional[browser_save.BrowserWindow] = None
-    probe_state: dict[str, object] = {"error_seq": 0, "error_hits": 0, "last_error": ""}
+    probe_state: dict[str, object] = {
+        "error_seq": 0,
+        "error_hits": 0,
+        "last_error": "",
+        "saw_rate_limit": False,
+    }
 
     def probe_viewer() -> Optional[list[ScreenText]]:
         """Один снимок окна: строки здоровой читалки; None — рано или битая."""
@@ -492,6 +538,8 @@ def download_pdf_via_viewer(
             probe_state["error_seq"] = int(probe_state["error_seq"]) + 1
             probe_state["error_hits"] = int(probe_state["error_hits"]) + 1
             probe_state["last_error"] = error
+            if _is_rate_limit_error(error):
+                probe_state["saw_rate_limit"] = True
             return None
         probe_state["error_seq"] = 0
         return rows
@@ -499,9 +547,10 @@ def download_pdf_via_viewer(
     def wait_healthy() -> Optional[list[ScreenText]]:
         """
         Дождаться живой читалки: два здоровых снимка подряд — открылась;
-        при замеченной HTTP-ошибке не сбрасываем настороженность после одного
-        моргнувшего кадра OCR — требуем 3 чистых кадра подряд либо 2 попадания
-        ошибки.
+        если же внутри читалки появилась серверная ошибка (HTTP 429/405/403/503),
+        немедленно выходим: VTU сам без перезагрузки страницу не восстановит, а
+        ждать «пока фрейм побелеет» и нажимать Save → OK на битом документе
+        нельзя.
         """
         probe_state["error_seq"] = 0
         probe_state["error_hits"] = 0
@@ -513,19 +562,20 @@ def download_pdf_via_viewer(
             check_stop()
             rows = probe_viewer()
             if rows is not None:
+                if int(probe_state["error_hits"]) > 0:
+                    return None
                 healthy += 1
-                needed = 3 if int(probe_state["error_hits"]) > 0 else 2
-                if healthy >= needed:
+                if healthy >= 2:
                     probe_state["error_hits"] = 0
                     probe_state["last_error"] = ""
                     return rows
             else:
                 healthy = 0
-                if int(probe_state["error_hits"]) == 1 and not announced:
-                    announced = True
-                    say("читалка открылась, но страница документа не загрузилась: "
-                        f"«{probe_state['last_error']}»")
-                if int(probe_state["error_hits"]) >= 2:
+                if int(probe_state["error_hits"]) >= 1:
+                    if not announced:
+                        announced = True
+                        say("читалка открылась, но страница документа не загрузилась: "
+                            f"«{probe_state['last_error']}»")
                     return None
             if monotonic() >= deadline:
                 return None
@@ -674,7 +724,9 @@ def download_pdf_via_viewer(
                 record_live_cooldown()
                 raise manual_http_error(err_429)
 
-        if (not rows or window is None) and ui_doctor is not None and not _is_rate_limit_error(str(probe_state["last_error"])):
+        if (not rows or window is None) and ui_doctor is not None \
+                and not _is_rate_limit_error(str(probe_state["last_error"])) \
+                and not bool(probe_state.get("saw_rate_limit")):
             doc_res = call_ui_doctor(
                 symptom=(
                     f"читалка показала ошибку ({probe_state['last_error']})"
@@ -794,11 +846,23 @@ def download_pdf_via_viewer(
         # PDF предыдущего документа, оставшийся в папке, не должен приниматься
         # за результат этого клика. Секундный запас — на расхождение часов ФС.
         since = time.time() - 1.0
+        doc_pages = viewer_page_count(rows)
+        effective_download_wait = max(0.0, float(download_wait_sec))
+        if doc_pages is not None and doc_pages > 25:
+            scaled_wait = min(300.0, effective_download_wait + float(doc_pages - 20) * 1.5)
+            if scaled_wait > effective_download_wait + 1.0:
+                effective_download_wait = scaled_wait
+                say(
+                    f"документ большой ({doc_pages} стр.) — увеличиваю ожидание PDF до "
+                    f"{int(round(effective_download_wait))} с"
+                )
         say(f"жду, пока PDF упадёт в «{folder}»…")
 
         found: Optional[Path] = None
         retry_429_error = ""
-        download_deadline = monotonic() + max(0.0, float(download_wait_sec))
+        download_deadline = monotonic() + effective_download_wait
+        active_grace_cap = download_deadline + 120.0
+        announced_active_download = False
         next_probe = monotonic() + PDF_PROBE_INTERVAL_SEC
         seen_save_dialogs: set[int] = set()
         while found is None:
@@ -806,8 +870,15 @@ def download_pdf_via_viewer(
             found = find_pdf_fn(folder, since=since)
             if found is not None:
                 break
-            if monotonic() >= download_deadline:
-                break
+            now = monotonic()
+            if now >= download_deadline:
+                if now < active_grace_cap and rcclerk.has_active_download(folder, since=since):
+                    if not announced_active_download:
+                        announced_active_download = True
+                        say("браузер ещё докачивает PDF в «Загрузки» — жду завершения…")
+                    download_deadline = min(active_grace_cap, now + 5.0)
+                else:
+                    break
             if window is not None and browser_save.available():
                 dlg_res = browser_save.confirm_open_save_dialog(
                     window.handle, seen_dialogs=seen_save_dialogs,
@@ -832,6 +903,8 @@ def download_pdf_via_viewer(
                     current = []
                 error = http_error_text(current)
                 if error:
+                    if _is_rate_limit_error(error):
+                        probe_state["saw_rate_limit"] = True
                     if _is_rate_limit_error(error) and rate_limit_retries_left > 0:
                         retry_429_error = error
                         break
@@ -857,6 +930,8 @@ def download_pdf_via_viewer(
                 next_probe = monotonic() + PDF_PROBE_INTERVAL_SEC
                 error = http_error_text(current)
                 if error:
+                    if _is_rate_limit_error(error):
+                        probe_state["saw_rate_limit"] = True
                     if _is_rate_limit_error(error) and rate_limit_retries_left > 0:
                         retry_429_error = error
                         break
@@ -874,6 +949,8 @@ def download_pdf_via_viewer(
                 final_rows = []
             final_error = http_error_text(final_rows)
             if final_error:
+                if _is_rate_limit_error(final_error):
+                    probe_state["saw_rate_limit"] = True
                 if _is_rate_limit_error(final_error) and rate_limit_retries_left > 0:
                     retry_429_error = final_error
                 else:
@@ -891,9 +968,13 @@ def download_pdf_via_viewer(
             attempt += 1
             continue
 
+        if found is None and bool(probe_state.get("saw_rate_limit")):
+            record_live_cooldown()
+            raise manual_http_error(str(probe_state.get("last_error") or "HTTP 429 Too Many Requests"))
+
         if found is None and ui_doctor is not None:
             doc_res = call_ui_doctor(
-                symptom=f"после нажатия OK PDF не появился в «{folder}» за {int(download_wait_sec)} с.",
+                symptom=f"после нажатия OK PDF не появился в «{folder}» за {int(effective_download_wait)} с.",
                 goal=(
                     "Довести сохранение PDF документа ACRIS до скачивания в «Загрузки» "
                     "(подтвердить диалог сохранения, нажать OK или разрешить загрузку). "
@@ -936,7 +1017,8 @@ def download_pdf_via_viewer(
                     browser_save.dismiss_stale_save_dialogs()
                 except Exception:  # noqa: BLE001
                     pass
-            raise manual(f"PDF не появился в «{folder}» за {int(download_wait_sec)} с.{shot}")
+            raise manual(f"PDF не появился в «{folder}» за {int(effective_download_wait)} с.{shot}")
+        _clear_rate_limit_streak()
         shutil.copyfile(found, target)
         say(f"файл взят из загрузок: {Path(found).name}")
         return target, "browser"

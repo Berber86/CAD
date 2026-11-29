@@ -665,5 +665,38 @@ def test_auto_fallback_skips_already_failed_neighbours_and_queue_reports_zero_co
     assert failed_details == ["после разбора PDF нет пригодных контуров для отрисовки"]
 
 
+def test_drain_events_coalesces_step0_log_redraws_and_caps_buffer(gui, tmp_path, monkeypatch):
+    app, _calls = setup_app(gui, monkeypatch, tmp_path)
+    renders = []
+    orig_set_report = app._set_step0_report
+    monkeypatch.setattr(app, "_set_step0_report", lambda text: (renders.append(text), orig_set_report(text))[1])
+
+    for i in range(25):
+        app._post("step0_progress", f"строка прогресса {i}")
+    app._drain_events()
+    assert len(renders) == 1
+    assert "строка прогресса 0" in renders[0]
+    assert "строка прогресса 24" in renders[0]
+
+    for i in range(600):
+        app._step0_log(f"буфер {i}")
+    assert len(app._step0_lines) == 500
+    assert "буфер 599" in app._step0_lines[-1][1]
+
+
+def test_ui_freeze_watchdog_dumps_stack_to_home_log(gui, tmp_path, monkeypatch):
+    app, _calls = setup_app(gui, monkeypatch, tmp_path)
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
+    app._dump_ui_freeze(6.2)
+    freeze_log = tmp_path / "tsai_freeze.log"
+    assert freeze_log.is_file()
+    text = freeze_log.read_text(encoding="utf-8")
+    assert "UI FREEZE" in text
+    assert "stalled=6.2s" in text
+    assert "Thread" in text or "Current thread" in text
+
+
+
+
 
 

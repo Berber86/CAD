@@ -29,6 +29,7 @@ import copy
 import datetime as _dt
 import dataclasses
 from datetime import datetime
+import faulthandler
 import io
 import json
 import math
@@ -691,6 +692,13 @@ class SurveyApp(ctk.CTk):
         self.step0_manual_role_var = ctk.StringVar(value=STEP0_MANUAL_ROLES[0])
         self.step0_manual_lot_var = ctk.StringVar(value="")
         self._step0_lines: list[tuple[str, str]] = []
+        self._defer_log_render = False
+        self._dirty_step0_log = False
+        self._dirty_main_log = False
+        self._ui_heartbeat_at = time.monotonic()
+        self._ui_heartbeat_ticks = 0
+        self._ui_heartbeat_after_id: Any = None
+        self._ui_freeze_stop = threading.Event()
         self._step0_portal_running = False
         self._step0_portal_restore_topmost: bool | None = None
         self._step0_lookup_snapshot: tuple[str, Any] | None = None
@@ -911,6 +919,7 @@ class SurveyApp(ctk.CTk):
         self._refresh_stepper()
         self._render_empty_inspector()
         self.after(120, self._drain_events)
+        self._start_ui_freeze_watchdog()
         self._show_ready()
 
     # ------------------------------------------------------------------ UI --
@@ -4308,6 +4317,7 @@ class SurveyApp(ctk.CTk):
 
     def _step0_log(self, message: str, level: str = log_mode.LEVEL_INFO) -> None:
         self._step0_lines.append((level, self._step0_timestamp(message)))
+        del self._step0_lines[:-500]
         self._render_step0_log()
         # Полный лог сессии задания очереди («Данные») пишется в его data.
         if getattr(self, "_job_log_sink", None) is not None:
@@ -4325,6 +4335,10 @@ class SurveyApp(ctk.CTk):
             pass
 
     def _render_step0_log(self) -> None:
+        if getattr(self, "_defer_log_render", False):
+            self._dirty_step0_log = True
+            return
+        self._dirty_step0_log = False
         visible = log_mode.filter_entries(self._step0_lines, self._log_mode())
         self._set_step0_report("\n".join(visible) or STEP0_EMPTY_REPORT)
 
@@ -6845,6 +6859,10 @@ class SurveyApp(ctk.CTk):
         self._refresh_log_view()
 
     def _refresh_log_view(self) -> None:
+        if getattr(self, "_defer_log_render", False):
+            self._dirty_main_log = True
+            return
+        self._dirty_main_log = False
         box = getattr(self, "log_box", None)
         if box is None:
             return
@@ -9926,6 +9944,14 @@ class SurveyApp(ctk.CTk):
         except Exception:  # noqa: BLE001
             pass
         self._closing = True
+        if getattr(self, "_ui_freeze_stop", None) is not None:
+            self._ui_freeze_stop.set()
+        if getattr(self, "_ui_heartbeat_after_id", None) is not None:
+            try:
+                self.after_cancel(self._ui_heartbeat_after_id)
+            except Exception:  # noqa: BLE001
+                pass
+            self._ui_heartbeat_after_id = None
         self._step0_stop.set()
         self._stop_auto_stream()
         self._generation += 1
@@ -12854,16 +12880,74 @@ class SurveyApp(ctk.CTk):
                 return None
             return builder.draw_plan(plan)
 
+    def _start_ui_freeze_watchdog(self) -> None:
+        """Фоновый сторожок: при замирании главного потока Tkinter (> 5 с) пишет стек в ~/tsai_freeze.log."""
+        self._ui_heartbeat_at = time.monotonic()
+        self._ui_heartbeat_ticks = 0
+        try:
+            self._ui_heartbeat_after_id = self.after(1000, self._tick_ui_heartbeat)
+        except Exception:  # noqa: BLE001
+            return
+
+        def watch() -> None:
+            last_dump = 0.0
+            while not self._ui_freeze_stop.wait(1.5):
+                if getattr(self, "_closing", False):
+                    return
+                if self._ui_heartbeat_ticks < 1:
+                    continue  # mainloop() ещё не начался (или headless-тест)
+                now = time.monotonic()
+                stalled = now - self._ui_heartbeat_at
+                if stalled >= 5.0 and (now - last_dump) >= 30.0:
+                    last_dump = now
+                    self._dump_ui_freeze(stalled)
+
+        threading.Thread(target=watch, daemon=True, name="ui-freeze-watchdog").start()
+
+    def _tick_ui_heartbeat(self) -> None:
+        if getattr(self, "_closing", False):
+            return
+        self._ui_heartbeat_at = time.monotonic()
+        self._ui_heartbeat_ticks += 1
+        try:
+            self._ui_heartbeat_after_id = self.after(1000, self._tick_ui_heartbeat)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _dump_ui_freeze(self, stalled_sec: float) -> None:
+        log_path = Path.home() / "tsai_freeze.log"
+        try:
+            if log_path.is_file() and log_path.stat().st_size > 1_000_000:
+                tail = log_path.read_text(encoding="utf-8", errors="replace")[-200_000:]
+                log_path.write_text(tail, encoding="utf-8", errors="replace")
+            with log_path.open("a", encoding="utf-8", errors="replace") as fh:
+                fh.write(
+                    f"\n=== UI FREEZE {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} "
+                    f"stalled={stalled_sec:.1f}s busy={self._busy} "
+                    f"auto={self._step0_auto_stage} portal={self._step0_portal_running} "
+                    f"step0={self._step0_running} ===\n"
+                )
+                faulthandler.dump_traceback(file=fh, all_threads=True)
+        except Exception:  # noqa: BLE001
+            pass
+
     def _drain_events(self) -> None:
         """Tkinter-поток: забирает сообщения из рабочего потока."""
         if getattr(self, "_closing", False):
             return
+        self._ui_heartbeat_at = time.monotonic()
+        batch_start = time.monotonic()
+        handled = 0
+        self._defer_log_render = True
         try:
             while not self._events.empty():
+                if handled > 0 and (time.monotonic() - batch_start) >= 0.05:
+                    break
                 try:
                     generation, kind, payload = self._events.get_nowait()
                 except queue.Empty:
                     break
+                handled += 1
                 if generation != self._generation:
                     # A completion can race reset between its generation check and enqueue.
                     if kind == "step0_portal_done" and self._step0_portal_running:
@@ -12876,8 +12960,20 @@ class SurveyApp(ctk.CTk):
                 except Exception as exc:  # noqa: BLE001 - одно событие не останавливает очередь
                     self._report_event_error(kind, exc)
         finally:
+            self._defer_log_render = False
+            if getattr(self, "_dirty_step0_log", False):
+                try:
+                    self._render_step0_log()
+                except Exception:  # noqa: BLE001
+                    self._dirty_step0_log = False
+            if getattr(self, "_dirty_main_log", False):
+                try:
+                    self._refresh_log_view()
+                except Exception:  # noqa: BLE001
+                    self._dirty_main_log = False
             # Опрос событий перезапускается всегда, даже если обработчик упал.
-            self.after(120, self._drain_events)
+            delay_ms = 15 if not self._events.empty() else 120
+            self.after(delay_ms, self._drain_events)
 
     def _report_event_error(self, kind: str, exc: BaseException) -> None:
         """Сообщает об ошибке обработчика события, не останавливая программу."""
@@ -13128,6 +13224,7 @@ class SurveyApp(ctk.CTk):
                 else log_mode.LEVEL_INFO
             )
             self._step0_lines.append((level, text))
+            del self._step0_lines[:-500]
             self._render_step0_log()
             # Ход фоновой работы (сбор ACRIS/Клерка, портал) обязан попадать и в
             # session_log.txt задания очереди: без этих строк в логе задания не

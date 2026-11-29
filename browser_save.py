@@ -778,6 +778,11 @@ def _user32():  # noqa: ANN202 - ctypes object
         user32.GetWindowTextW.restype = ctypes.c_int
         user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
         user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        try:
+            user32.IsHungAppWindow.argtypes = (wintypes.HWND,)
+            user32.IsHungAppWindow.restype = wintypes.BOOL
+        except AttributeError:
+            pass
         user32.SetCursorPos.argtypes = (ctypes.c_int, ctypes.c_int)
         user32.SetCursorPos.restype = wintypes.BOOL
         user32.mouse_event.argtypes = (
@@ -787,6 +792,17 @@ def _user32():  # noqa: ANN202 - ctypes object
         return user32
     except Exception:  # noqa: BLE001
         return None
+
+
+def _is_hung_window(user32, handle: int) -> bool:
+    """True when Windows marks ``handle`` as non-responsive; avoids GUI deadlocks."""
+    fn = getattr(user32, "IsHungAppWindow", None)
+    if fn is None or not handle:
+        return False
+    try:
+        return bool(fn(int(handle)))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _process_image_path(pid: int) -> str:
@@ -829,12 +845,15 @@ def list_windows() -> list[BrowserWindow]:
     from ctypes import wintypes
 
     result: list[BrowserWindow] = []
+    pid_paths: dict[int, str] = {}
     callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     user32.EnumWindows.argtypes = (callback_type, wintypes.LPARAM)
     user32.EnumWindows.restype = wintypes.BOOL
 
     def collect(handle, _param):  # noqa: ANN001 - EnumWindows callback
         if not user32.IsWindowVisible(handle):
+            return True
+        if _is_hung_window(user32, int(handle)):
             return True
         length = user32.GetWindowTextLengthW(handle)
         if length <= 0:
@@ -843,7 +862,11 @@ def list_windows() -> list[BrowserWindow]:
         user32.GetWindowTextW(handle, title_buffer, length + 1)
         pid = wintypes.DWORD()
         user32.GetWindowThreadProcessId(handle, ctypes.byref(pid))
-        path = _process_image_path(pid.value)
+        pid_val = int(pid.value)
+        path = pid_paths.get(pid_val)
+        if path is None:
+            path = _process_image_path(pid_val)
+            pid_paths[pid_val] = path
         if title_buffer.value.strip() and path:
             result.append(BrowserWindow(
                 handle=int(handle), title=title_buffer.value,
@@ -944,10 +967,12 @@ def foreground(handle: int, *, timeout: float = 1.5) -> bool:
             return True
     except Exception:  # noqa: BLE001
         pass
-    attached_threads: list[int] = []
     try:
         import ctypes
         from ctypes import wintypes
+
+        if _is_hung_window(user32, int(handle)):
+            return False
 
         # Do not restore a maximized browser to its small remembered window size on
         # every keystroke. Restore only when minimized.
@@ -968,15 +993,22 @@ def foreground(handle: int, *, timeout: float = 1.5) -> bool:
         except AttributeError:  # simple callable doubles in non-Windows tests
             pass
         current_thread = int(kernel32.GetCurrentThreadId())
+        own_pid = os.getpid()
 
-        # The portal runs from a worker thread. Temporarily attach its input queue to
-        # the UI/foreground and browser queues so Windows permits a deliberate,
-        # verified foreground switch; always detach before returning.
-        for thread_id in dict.fromkeys((foreground_thread, target_thread)):
-            if thread_id and thread_id != current_thread and user32.AttachThreadInput(
-                current_thread, thread_id, True,
-            ):
-                attached_threads.append(thread_id)
+        # Never attach our worker thread to our own process's Tkinter UI queue:
+        # doing so couples Tkinter's message loop with the target browser thread
+        # and can freeze the main window whenever Chrome/Edge/Shell is busy.
+        # When our own app owns the foreground window, AllowSetForegroundWindow
+        # already permits handing focus to the browser without AttachThreadInput.
+        attach_candidates: tuple[int, ...] = ()
+        if (
+            not (foreground_handle and int(foreground_pid.value) == own_pid)
+            and not _is_hung_window(user32, foreground_handle)
+        ):
+            attach_candidates = tuple(dict.fromkeys(
+                tid for tid in (foreground_thread, target_thread)
+                if tid and tid != current_thread
+            ))
 
         # Let the target browser process become foreground when the current app owns
         # the active window; this does not send keys or activate any other process.
@@ -985,8 +1017,19 @@ def foreground(handle: int, *, timeout: float = 1.5) -> bool:
 
         deadline = time.monotonic() + max(0.0, float(timeout))
         while True:
-            user32.BringWindowToTop(handle)
-            user32.SetForegroundWindow(handle)
+            attached_threads: list[int] = []
+            try:
+                for thread_id in attach_candidates:
+                    if user32.AttachThreadInput(current_thread, thread_id, True):
+                        attached_threads.append(thread_id)
+                user32.BringWindowToTop(handle)
+                user32.SetForegroundWindow(handle)
+            finally:
+                for thread_id in reversed(attached_threads):
+                    try:
+                        user32.AttachThreadInput(current_thread, thread_id, False)
+                    except Exception:  # noqa: BLE001 - best-effort input queue cleanup
+                        pass
             if int(user32.GetForegroundWindow() or 0) == int(handle):
                 return True
             if time.monotonic() >= deadline:
@@ -994,12 +1037,6 @@ def foreground(handle: int, *, timeout: float = 1.5) -> bool:
             time.sleep(0.05)
     except Exception:  # noqa: BLE001
         return False
-    finally:
-        for thread_id in reversed(attached_threads):
-            try:
-                user32.AttachThreadInput(current_thread, thread_id, False)
-            except Exception:  # noqa: BLE001 - best-effort input queue cleanup
-                pass
 
 
 def maximize_browser_window(handle: int) -> bool:
@@ -1765,7 +1802,7 @@ def _find_save_dialog_controls(dlg_handle: int) -> tuple[tuple[int, int] | None,
     if not dlg_handle or os.name != "nt":
         return None, None
     user32 = _user32()
-    if user32 is None:
+    if user32 is None or _is_hung_window(user32, int(dlg_handle)):
         return None, None
     try:
         import ctypes

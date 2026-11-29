@@ -1380,5 +1380,69 @@ def test_save_pdf_falls_back_to_edge_download_button_when_ctrl_s_misses(tmp_path
     assert "Edge" in browser_save.last_save_note()
 
 
+def test_foreground_skips_attach_on_own_process_and_blocks_hung_windows(monkeypatch):
+    import ctypes
+    import os
+    import browser_save
+
+    own_pid = os.getpid()
+    calls = []
+    fg_state = {"hwnd": 99}
+    hung = {"flag": False}
+
+    class User32:
+        def IsHungAppWindow(self, handle):
+            calls.append(("is_hung", handle))
+            return hung["flag"] and handle == 10
+
+        def IsIconic(self, _h):
+            return False
+
+        def GetForegroundWindow(self):
+            return fg_state["hwnd"]
+
+        def GetWindowThreadProcessId(self, handle, process_id):
+            process_id._obj.value = 1234 if handle == 10 else own_pid
+            return 40 if handle == 10 else 30
+
+        def AttachThreadInput(self, source, target, attach):
+            calls.append(("attach", source, target, attach))
+            return True
+
+        def AllowSetForegroundWindow(self, pid):
+            calls.append(("allow", pid))
+            return True
+
+        def BringWindowToTop(self, handle):
+            calls.append(("top", handle))
+            return True
+
+        def SetForegroundWindow(self, handle):
+            calls.append(("activate", handle))
+            fg_state["hwnd"] = handle
+            return True
+
+    class Kernel32:
+        def GetCurrentThreadId(self):
+            return 5
+
+    monkeypatch.setattr(browser_save, "list_windows", lambda: [_yandex()])
+    monkeypatch.setattr(browser_save, "_user32", lambda: User32())
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *_a, **_k: Kernel32(), raising=False)
+    monkeypatch.setattr(browser_save.time, "sleep", lambda _s: None)
+
+    assert browser_save.foreground(10, timeout=0.1)
+    assert ("activate", 10) in calls
+    # Own Tkinter UI process owns foreground -> MUST NOT attach UI queue to browser!
+    assert not any(c[0] == "attach" for c in calls)
+
+    calls.clear()
+    fg_state["hwnd"] = 99
+    hung["flag"] = True
+    assert not browser_save.foreground(10, timeout=0.1)
+    assert not any(c[0] in {"attach", "activate"} for c in calls)
+
+
+
 
 

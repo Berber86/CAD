@@ -2367,5 +2367,183 @@ def test_neighbour_race_keeps_empty_fallback_when_second_model_fails(tmp_path, m
     assert result.neighbour_model == "hydra: main-model"
 
 
+def test_type_into_address_skips_ctrl_a_on_empty_field_and_clears_when_needed(monkeypatch):
+    """На пустом поле Ctrl+A не жмём (страница не синеет); на грязном или со склейкой — жмём."""
+    rows = [
+        nyc_portal.ScreenText("Address (Enter an Address, Intersection or Common Place Name)",
+                              (40, 253, 420, 270)),
+        nyc_portal.ScreenText("Terms of Use:", (40, 326, 120, 342)),
+    ]
+    ctrl_a_calls = []
+    clicks = []
+    monkeypatch.setattr(nyc_portal.browser_save, "window_bounds", lambda _h: (0, 0, 1600, 900))
+    monkeypatch.setattr(nyc_portal, "_focus", lambda _h: None)
+    monkeypatch.setattr(nyc_portal.browser_save, "click_browser_window",
+                        lambda _h, x, y: clicks.append((x, y)) or True)
+    monkeypatch.setattr(nyc_portal.browser_save, "press_ctrl_a", lambda: ctrl_a_calls.append(True) or True)
+    monkeypatch.setattr(nyc_portal.browser_save, "type_text", lambda _t: True)
+    monkeypatch.setattr(nyc_portal.browser_save, "press_key", lambda _k: True)
+    monkeypatch.setattr(nyc_portal, "_save_window_capture", lambda _h, p: p)
+    monkeypatch.setattr(nyc_portal.time, "sleep", lambda _s: None)
+
+    # 1) На чистой форме все клики промахиваются — Ctrl+A не вызывается ни разу!
+    empty_screen = [nyc_portal.ScreenText("Terms of Use:", (40, 326, 120, 342))]
+    monkeypatch.setattr(nyc_portal, "_screen_ocr_region", lambda _p, _r: empty_screen)
+    with pytest.raises(nyc_portal.PortalLookupError, match="Не удалось ввести адрес"):
+        nyc_portal._type_into_address(1, "18 Princewood Avenue, Staten Island", rows)
+    assert ctrl_a_calls == []
+    assert len(clicks) == 3
+
+    # 2) Если в пустом на вид поле после ввода обнаружился приклеенный старый префикс,
+    # фокус уже в <input>, поэтому Ctrl+A безопасно перезаписывает только это поле.
+    ctrl_a_calls.clear()
+    monkeypatch.setattr(
+        nyc_portal, "_screen_ocr_region",
+        lambda _p, _r: [
+            nyc_portal.ScreenText("Address (Enter an Address, Intersection or Common Place Name)",
+                                  (40, 253, 420, 270)),
+            nyc_portal.ScreenText("99 old18 Princewood Avenue, Staten Island", (42, 295, 400, 310)),
+            nyc_portal.ScreenText("Terms of Use:", (40, 326, 120, 342)),
+        ],
+    )
+    strategy = nyc_portal._type_into_address(1, "18 Princewood Avenue, Staten Island", rows)
+    assert strategy == "label"
+    assert len(ctrl_a_calls) == 1
+
+
+def test_detect_horizontal_input_bands_and_blank_map_match_portal_layout(tmp_path, monkeypatch):
+    """Полосы под Address и пустая серая карта Esri распознаются точно по снимку окна."""
+    from PIL import Image, ImageDraw
+
+    shot = tmp_path / "portal_stuck.png"
+    img = Image.new("RGB", (1616, 876), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    # Правая половина карты залита однородным светло-серым фоном Esri
+    draw.rectangle((630, 140, 1615, 875), fill=(220, 220, 220))
+    # Две горизонтальные серые линии под Address (y=287..288 и y=313) даже при синей подписи
+    draw.rectangle((41, 253, 420, 270), fill=(51, 103, 209))
+    draw.rectangle((41, 287, 613, 288), fill=(204, 204, 204))
+    draw.line([(41, 313), (613, 313)], fill=(204, 204, 204), width=1)
+    img.save(shot)
+
+    assert nyc_portal._map_pane_looks_blank(shot) is True
+    bands = nyc_portal._detect_horizontal_input_bands(shot, (41, 253, 420, 270), 326)
+    assert bands == [(289, 312), (272, 286)]
+
+    # Если карта отрисована (улицы/блоки), _map_pane_looks_blank == False
+    draw.rectangle((700, 200, 1400, 750), fill=(180, 230, 255))
+    img.save(shot)
+    assert nyc_portal._map_pane_looks_blank(shot) is False
+
+    # С кэшированными полосами label бьёт в 300, а label_low — в 279 (над line1, не в Terms!)
+    rows = [
+        nyc_portal.ScreenText("Address (Enter an Address, Intersection or Common Place Name)",
+                              (41, 253, 420, 270)),
+        nyc_portal.ScreenText("Terms of Use:", (41, 326, 120, 342)),
+    ]
+    nyc_portal._THREAD_STATE.last_capture_meta = {
+        "handle": 7,
+        "label_box": (41, 253, 420, 270),
+        "input_bands": bands,
+    }
+    try:
+        clicks = []
+        monkeypatch.setattr(nyc_portal.browser_save, "window_bounds", lambda _h: (0, 0, 1616, 876))
+        monkeypatch.setattr(nyc_portal, "_focus", lambda _h: None)
+        monkeypatch.setattr(nyc_portal.browser_save, "click_browser_window",
+                            lambda _h, x, y: clicks.append((x, y)) or True)
+        monkeypatch.setattr(nyc_portal.browser_save, "type_text", lambda _t: True)
+        monkeypatch.setattr(nyc_portal, "_save_window_capture", lambda _h, p: p)
+        monkeypatch.setattr(nyc_portal.time, "sleep", lambda _s: None)
+        screens = iter([
+            [nyc_portal.ScreenText("Terms of Use:", (41, 326, 120, 342))],
+            [nyc_portal.ScreenText("18 Princewood Avenue, Staten Island", (45, 274, 380, 285))],
+        ])
+        monkeypatch.setattr(nyc_portal, "_screen_ocr_region", lambda _p, _r: next(screens))
+        strategy = nyc_portal._type_into_address(7, "18 Princewood Avenue, Staten Island", rows)
+        assert strategy == "label_low"
+        assert clicks == [(161, 300), (161, 279)]
+    finally:
+        nyc_portal._THREAD_STATE.last_capture_meta = None
+
+
+def test_address_form_ready_waits_for_widget_when_map_blank_and_no_markers(tmp_path, monkeypatch):
+    """Если видна только подпись Common Place при серой карте без плейсхолдера, ждём 2-ю проверку."""
+    from PIL import Image, ImageDraw
+
+    q, clicks, keys, waits, captures, scans = _optimal_setup(monkeypatch, tmp_path)
+
+    def blank_capture(_h, path):
+        captures.append(True)
+        img = Image.new("RGB", (1000, 800), (255, 255, 255))
+        draw = ImageDraw.Draw(img)
+        if len(captures) <= 3:
+            draw.rectangle((520, 130, 980, 740), fill=(220, 220, 220))
+        else:
+            draw.rectangle((520, 130, 980, 740), fill=(120, 190, 240))
+        img.save(Path(path))
+
+    monkeypatch.setattr(nyc_portal, "_save_window_capture", blank_capture)
+    static_only = [
+        nyc_portal.ScreenText("Select", (40, 200, 120, 230)),
+        nyc_portal.ScreenText("Address (Enter an Address, Intersection or Common Place Name)",
+                              (40, 250, 420, 268)),
+        nyc_portal.ScreenText("Terms of Use:", (40, 326, 120, 342)),
+    ]
+    with_placeholder = static_only + [
+        nyc_portal.ScreenText("Enter an address", (45, 290, 250, 310)),
+    ]
+    q.extend([
+        [nyc_portal.ScreenText("Select", (40, 200, 120, 230))],
+        [nyc_portal.ScreenText("Address", (40, 230, 120, 250))],
+        static_only,      # 1-я проверка поля Address: карта серая, плейсхолдера нет -> ждём повтор!
+        with_placeholder, # 2-я проверка: виджет догрузился
+        [nyc_portal.ScreenText("18 Princewood Avenue, Staten Island, NY, USA", (45, 320, 420, 340))],
+        _optimal_card(),
+        _optimal_card(),
+    ])
+    cap = nyc_portal._drive_portal("18 Princewood Avenue", tmp_path / "map.png")
+    assert cap.block == "5712"
+    assert not q
+    assert len(captures) == 7  # добавилась 1 честная проверка догрузки виджета
+
+
+def test_drive_portal_reloads_stuck_tab_once_on_input_failure(tmp_path, monkeypatch):
+    """Если все стратегии _type_into_address провалились на зависшей вкладке, портал 1 раз перезагружается."""
+    q, clicks, keys, waits, captures, scans = _optimal_setup(monkeypatch, tmp_path)
+    ctrl_l_calls = []
+    typed_urls = []
+    monkeypatch.setattr(nyc_portal.browser_save, "press_ctrl_l", lambda: ctrl_l_calls.append(True) or True)
+    monkeypatch.setattr(nyc_portal.browser_save, "press_ctrl_a", lambda: True)
+    monkeypatch.setattr(nyc_portal.browser_save, "type_text", lambda text: typed_urls.append(text) or True)
+
+    input_attempts = {"n": 0}
+
+    def flaky_type(handle, address, rows, *_rest):
+        input_attempts["n"] += 1
+        if input_attempts["n"] == 1:
+            raise nyc_portal.PortalLookupError("Не удалось ввести адрес: текст не появился")
+        clicks.append((address, rows[0].box))
+        return "label"
+
+    monkeypatch.setattr(nyc_portal, "_type_into_address", flaky_type)
+    label_screen = [nyc_portal.ScreenText("Address (Enter an Address, Intersection or Common Place Name)",
+                                          (40, 250, 420, 268))]
+    q.extend([
+        label_screen,  # начальный снимок: уже на форме Address
+        [nyc_portal.ScreenText("Select", (40, 200, 120, 230))],  # после перезагрузки
+        [nyc_portal.ScreenText("Address", (40, 230, 120, 250))],
+        label_screen,
+        [nyc_portal.ScreenText("18 Princewood Avenue, Staten Island, NY, USA", (45, 320, 420, 340))],
+        _optimal_card(),
+        _optimal_card(),
+    ])
+    logs = []
+    cap = nyc_portal._drive_portal("18 Princewood Avenue", tmp_path / "map.png", logs.append)
+    assert cap.block == "5712"
+    assert input_attempts["n"] == 2
+    assert ctrl_l_calls == [True]
+    assert typed_urls == [nyc_portal.PORTAL_URL]
+    assert any("перезагружаю портал" in line for line in logs)
 
 

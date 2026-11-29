@@ -246,6 +246,181 @@ def _screen_ocr_region(image_path: str | Path, region: tuple[float, float, float
             for row in rows]
 
 
+_THREAD_STATE = threading.local()
+
+
+def _find_address_label_and_terms(
+    rows: Sequence[ScreenText],
+) -> tuple[ScreenText | None, ScreenText | None, int, list[ScreenText]]:
+    label = next((row for row in rows if "commonplace" in _normalise(row.text)), None)
+    placeholder = next(
+        (row for row in rows if row is not label and "enteranaddress" in _normalise(row.text)),
+        None,
+    )
+    if label is None:
+        return None, placeholder, 0, []
+    label_bottom = label.box[3]
+    terms_row = next(
+        (row for row in rows
+         if _normalise(row.text).startswith("termsofuse") and row.box[1] >= label_bottom),
+        None,
+    )
+    terms_top = terms_row.box[1] if terms_row is not None else label_bottom + 181
+    below = [
+        row for row in rows
+        if row is not label and row is not placeholder
+        and label_bottom <= row.box[1] < min(label_bottom + 180, terms_top)
+        and row.box[0] <= label.box[2]
+        and "notfound" not in _normalise(row.text)
+        and not _normalise(row.text).startswith("termsofuse")
+    ]
+    return label, placeholder, terms_top, below
+
+
+def _address_input_markers_present(rows: Sequence[ScreenText]) -> bool:
+    """True when OCR sees an actual input control/text rather than just the static label."""
+    label, placeholder, _terms_top, below = _find_address_label_and_terms(rows)
+    if placeholder is not None or _search_button_row(rows) is not None:
+        return True
+    if label is not None and below:
+        return True
+    return False
+
+
+def _map_pane_looks_blank(image_path: str | Path | None) -> bool:
+    """True when the right-side Esri map pane is still a uniform light-grey placeholder."""
+    if not image_path:
+        return False
+    path = Path(image_path)
+    if not path.is_file():
+        return False
+    try:
+        from PIL import Image
+
+        with Image.open(path) as source:
+            image = source.convert("RGB")
+        width, height = image.size
+        if width < 400 or height < 300:
+            return False
+        x0 = max(width // 2 + 20, round(width * 0.52))
+        x1 = width - 16
+        y0 = round(height * 0.16)
+        y1 = round(height * 0.92)
+        if x1 <= x0 + 40 or y1 <= y0 + 40:
+            return False
+        step = max(4, min((x1 - x0) // 40, (y1 - y0) // 40))
+        px = image.load()
+        gray = 0
+        total = 0
+        for y in range(y0, y1, step):
+            for x in range(x0, x1, step):
+                r, g, b = px[x, y]
+                total += 1
+                if 185 <= r <= 238 and abs(r - g) <= 6 and abs(g - b) <= 6:
+                    gray += 1
+        return total > 0 and (gray / total) >= 0.92
+    except Exception:  # noqa: BLE001 - visual hint must never break lookup
+        return False
+
+
+def _detect_horizontal_input_bands(
+    image_path: str | Path | None,
+    label_box: tuple[int, int, int, int],
+    terms_top: int,
+) -> list[tuple[int, int]]:
+    """
+    Находит по горизонтальным линиям на снимке окна реальные полосы под подписью Address.
+
+    Возвращает полосы ``(top_y, bottom_y)`` в порядке приоритета (сначала
+    основная рамка между линиями, затем зазор сразу под подписью).
+    """
+    if not image_path:
+        return []
+    path = Path(image_path)
+    if not path.is_file():
+        return []
+    try:
+        from PIL import Image
+
+        with Image.open(path) as source:
+            image = source.convert("RGB")
+        width, height = image.size
+        if width < 400 or height < 300:
+            return []
+        y_start = max(0, int(label_box[3]) + 2)
+        y_end = min(height - 1, int(terms_top) - 4, int(label_box[3]) + 150)
+        x_start = max(0, int(label_box[0]))
+        x_end = min(width - 20, max(int(label_box[2]), x_start + 350))
+        span_x = x_end - x_start
+        if y_end - y_start < 12 or span_x < 120:
+            return []
+        px = image.load()
+        step_x = max(2, span_x // 120)
+        sample_xs = range(x_start, x_end, step_x)
+        sample_count = len(sample_xs)
+        line_rows: list[int] = []
+        for y in range(y_start, y_end + 1):
+            neutral_dark = 0
+            for x in sample_xs:
+                r, g, b = px[x, y]
+                if min(r, g, b) < 240 and (max(r, g, b) - min(r, g, b)) <= 25:
+                    neutral_dark += 1
+            if sample_count > 0 and (neutral_dark / sample_count) >= 0.55:
+                line_rows.append(y)
+        if not line_rows:
+            return []
+        groups: list[tuple[int, int]] = []
+        g_start = g_end = line_rows[0]
+        for y in line_rows[1:]:
+            if y <= g_end + 2:
+                g_end = y
+            else:
+                if g_end - g_start <= 6:
+                    groups.append((g_start, g_end))
+                g_start = g_end = y
+        if g_end - g_start <= 6:
+            groups.append((g_start, g_end))
+        if not groups:
+            return []
+        bands: list[tuple[int, int]] = []
+        if len(groups) >= 2:
+            between_top = groups[0][1] + 1
+            between_bot = groups[1][0] - 1
+            if between_bot - between_top >= 12:
+                bands.append((between_top, between_bot))
+        above_top = label_box[3] + 2
+        above_bot = groups[0][0] - 1
+        if above_bot - above_top >= 10:
+            bands.append((above_top, above_bot))
+        if len(groups) == 1:
+            below_top = groups[0][1] + 1
+            below_bot = min(y_end, groups[0][1] + 28)
+            if below_bot - below_top >= 12:
+                bands.append((below_top, below_bot))
+        return bands
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _record_capture_context(handle: int, image_path: Path, rows: Sequence[ScreenText]) -> None:
+    """Сохраняет метаданные последнего снимка окна (для точности клика без доп. снимков)."""
+    try:
+        blank_map = _map_pane_looks_blank(image_path)
+        label, _placeholder, terms_top, _below = _find_address_label_and_terms(rows)
+        bands: list[tuple[int, int]] = []
+        if label is not None:
+            bands = _detect_horizontal_input_bands(image_path, label.box, terms_top)
+        _THREAD_STATE.last_capture_meta = {
+            "handle": int(handle),
+            "blank_map": blank_map,
+            "has_markers": _address_input_markers_present(rows),
+            "label_box": label.box if label is not None else None,
+            "input_bands": bands,
+        }
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _reject_challenge(rows: Sequence[ScreenText]) -> None:
     if _challenge_visible(rows):
         raise PortalLookupError("На портале обнаружена проверка человека/CAPTCHA; работа остановлена.")
@@ -259,16 +434,19 @@ def _initial_screen(handle: int, *, address_region: tuple[float, float, float, f
         rows = _screen_ocr_top_left_quarter(path)
         _reject_challenge(rows)
         if any(_contains(rows, marker) for marker in ("Select", "Find Another Property", "Enter an Address")):
+            _record_capture_context(handle, path, rows)
             return rows
         if address_region is not None:
             rows = _screen_ocr_region(path, address_region)
             _reject_challenge(rows)
             # Из узкой области можно подтвердить только саму метку адреса.
             if _contains(rows, "Enter an Address"):
+                _record_capture_context(handle, path, rows)
                 return rows
         rows = _screen_ocr(path)
         _reject_challenge(rows)
         if any(_contains(rows, marker) for marker in ("Select", "Find Another Property", "Enter an Address")):
+            _record_capture_context(handle, path, rows)
             return rows
     raise _InitialScreenNotFound("Не удалось подтвердить страницу NYC Portal и найти форму поиска.")
 
@@ -472,12 +650,24 @@ def _wait_screen(
                 latest = _screen_ocr_region(path, region) if region else _screen_ocr(path)
                 previous_hash = digest
             _reject_challenge(latest)
-            if predicate(latest):
+            _THREAD_STATE.last_capture_path = path
+            try:
+                matched = predicate(latest)
+            finally:
+                _THREAD_STATE.last_capture_path = None
+            if matched:
+                _record_capture_context(handle, path, latest)
                 return latest
             if attempt == 1 and region:
                 latest = _screen_ocr(path)  # тот же снимок; на случай сместившейся формы
                 _reject_challenge(latest)
-                if predicate(latest):
+                _THREAD_STATE.last_capture_path = path
+                try:
+                    matched = predicate(latest)
+                finally:
+                    _THREAD_STATE.last_capture_path = None
+                if matched:
+                    _record_capture_context(handle, path, latest)
                     if on_region_fallback is not None:
                         on_region_fallback()
                     return latest
@@ -514,12 +704,35 @@ def _typed_address_visible(handle: int, address: str) -> bool:
             rows = _screen_ocr_region(path, _FORM_REGION)
     except Exception:  # noqa: BLE001 - проверка не должна быть хуже самого ввода
         return True
+    _label, _ph, _terms_top, below_now = _find_address_label_and_terms(rows)
+    _THREAD_STATE.last_typed_below_nonempty = bool(below_now)
     texts = [_normalise(row.text) for row in rows]
     if number and not any(number in text for text in texts):
         return False
     if word and not any(word in text for text in texts):
         return False
+    has_prefix = False
+    if number and below_now:
+        for row in below_now:
+            norm = _normalise(row.text)
+            if number in norm and (not word or word in norm):
+                pos = norm.find(number)
+                if pos > 0:
+                    prefix = norm[:pos]
+                    if len(prefix) >= 4 or any(ch.isdigit() for ch in prefix):
+                        has_prefix = True
+                break
+    _THREAD_STATE.last_typed_has_prefix = has_prefix
     return bool(number or word)
+
+
+def _cached_input_bands(handle: int, label_box: tuple[int, int, int, int]) -> list[tuple[int, int]]:
+    meta = getattr(_THREAD_STATE, "last_capture_meta", None)
+    if not isinstance(meta, dict) or meta.get("handle") != int(handle):
+        return []
+    if meta.get("label_box") != tuple(label_box):
+        return []
+    return list(meta.get("input_bands") or ())
 
 
 def _type_into_address(handle: int, address: str, rows: Sequence[ScreenText],
@@ -534,16 +747,20 @@ def _type_into_address(handle: int, address: str, rows: Sequence[ScreenText],
     самой подписи, печать в текущий фокус (после выбора режима клавишей
     Tab фокус часто уже стоит в поле). Проверка —
     ``_typed_address_visible``: номер дома и слово улицы видны в форме.
+
+    Важно: в пустое поле ``Ctrl+A`` НЕ отправляется — иначе любой промах
+    клика красит всю страницу синим выделением и мешает дальнейшему OCR.
+    ``Ctrl+A`` используется только тогда, когда в области поля действительно
+    есть старый или частичный текст.
     """
     # Поле ищем устойчиво к OCR: подпись над полем содержит «…Common Place
     # Name)», а плейсхолдер «Enter an address» стоит прямо внутри поля.
     # Дословная строка «enter an address» в одной OCR-строке не обязана
     # совпасть (живой сбой 3876: режим переключён, а поле «не найдено»).
-    label = next(
-        (row for row in rows if "commonplace" in _normalise(row.text)), None)
-    placeholder = next(
-        (row for row in rows
-         if row is not label and "enteranaddress" in _normalise(row.text)), None)
+    label, placeholder, terms_top, below = _find_address_label_and_terms(rows)
+    if label is None:
+        placeholder = next(
+            (row for row in rows if "enteranaddress" in _normalise(row.text)), None)
     anchors: list[tuple[str, ScreenText]] = []
     if label is not None:
         anchors.append(("label", label))
@@ -556,21 +773,6 @@ def _type_into_address(handle: int, address: str, rows: Sequence[ScreenText],
         # 24.11.2026) смещения от высоты подписи уводят клик мимо поля,
         # а клик по самому содержимому попадает всегда. Плашку ошибки и
         # заголовок условий не предлагаем: они тоже «под подписью».
-        label_bottom = label.box[3]
-        terms_row = next(
-            (row for row in rows
-             if _normalise(row.text).startswith("termsofuse") and row.box[1] >= label_bottom),
-            None,
-        )
-        terms_top = terms_row.box[1] if terms_row is not None else label_bottom + 181
-        below = [
-            row for row in rows
-            if row is not label and row is not placeholder
-            and label_bottom <= row.box[1] < min(label_bottom + 180, terms_top)
-            and row.box[0] <= label.box[2]
-            and "notfound" not in _normalise(row.text)
-            and not _normalise(row.text).startswith("termsofuse")
-        ]
         if below:
             anchors.append(("field_text", min(below, key=lambda row: (row.box[1], row.box[0]))))
         anchors.append(("label_low", label))
@@ -582,6 +784,17 @@ def _type_into_address(handle: int, address: str, rows: Sequence[ScreenText],
     if bounds is None:
         raise PortalLookupError("Окно портала изменилось, не могу определить поле адреса.")
     x0, y0, _x1, _y1 = bounds
+    bands = _cached_input_bands(handle, label.box) if label is not None else []
+    field_might_have_text = bool(below)
+    used_ctrl_a = False
+
+    def clear_and_type() -> bool:
+        nonlocal used_ctrl_a
+        if field_might_have_text:
+            used_ctrl_a = True
+            return bool(browser_save.press_ctrl_a() and browser_save.type_text(address))
+        return bool(browser_save.type_text(address))
+
     for attempt_no, (kind, anchor) in enumerate(anchors):
         x_left, y_top, x_right, y_bottom = anchor.box
         if kind in {"placeholder", "field_text", "label_self"}:
@@ -590,17 +803,29 @@ def _type_into_address(handle: int, address: str, rows: Sequence[ScreenText],
             click_x = x0 + (x_left + x_right) // 2
             click_y = y0 + (y_top + y_bottom) // 2
         elif kind == "label_low":
-            # Поле оказалось ниже, чем ждали от подписи (высокая строка формы).
             click_x = x0 + x_left + min(120, max(35, (x_right - x_left) // 3))
-            click_y = y0 + y_bottom + max(44, (y_bottom - y_top) * 3)
+            if len(bands) >= 2:
+                click_y = y0 + (bands[1][0] + bands[1][1]) // 2
+            else:
+                primary_y = (
+                    (bands[0][0] + bands[0][1]) // 2
+                    if bands else min(terms_top - 8, y_bottom + max(24, (y_bottom - y_top) * 2))
+                )
+                candidate_low = min(terms_top - 6, y_bottom + max(44, (y_bottom - y_top) * 3))
+                if abs(candidate_low - primary_y) < 8:
+                    # Между подписью и Terms тесно: пробуем зазор сразу под подписью.
+                    candidate_low = min(terms_top - 6, y_bottom + max(10, (y_bottom - y_top) // 2 + 2))
+                click_y = y0 + candidate_low
         else:
-            # Подпись над полем: поле ввода — сразу под ней.
+            # Подпись над полем: поле ввода — сразу под ней (либо точный центр рамки).
             click_x = x0 + x_left + min(120, max(35, (x_right - x_left) // 3))
-            click_y = y0 + y_bottom + max(24, (y_bottom - y_top) * 2)
-        if attempt_no:
-            # Прошлый промах оставил выделение всей страницы (Ctrl+A мимо
-            # поля красит панель синим) — снимаем его, чтобы следующий
-            # клик/ввод начинался с чистого состояния.
+            if bands:
+                click_y = y0 + (bands[0][0] + bands[0][1]) // 2
+            else:
+                cap = terms_top - 8 if terms_top > y_bottom + 12 else y_bottom + 180
+                click_y = y0 + min(cap, y_bottom + max(24, (y_bottom - y_top) * 2))
+        if attempt_no and used_ctrl_a:
+            # Прошлый промах с Ctrl+A мог выделить текст — пробуем сбросить Escape.
             try:
                 _key(handle, browser_save.VK_ESCAPE)
             except Exception:  # noqa: BLE001 - снятие выделения необязательно
@@ -615,26 +840,41 @@ def _type_into_address(handle: int, address: str, rows: Sequence[ScreenText],
                          "не состоялся, пробую дальше")
             continue
         time.sleep(0.06)
-        if not browser_save.press_ctrl_a() or not browser_save.type_text(address):
+        if not clear_and_type():
             raise PortalLookupError("Не удалось ввести адрес в NYC Portal.")
         time.sleep(0.5)
+        _THREAD_STATE.last_typed_below_nonempty = False
+        _THREAD_STATE.last_typed_has_prefix = False
         if _typed_address_visible(handle, address):
+            if not field_might_have_text and getattr(_THREAD_STATE, "last_typed_has_prefix", False):
+                # В пустом на вид поле оставался старый префикс: фокус точно внутри <input>,
+                # поэтому сейчас безопасно выделить и перезаписать только содержимое поля.
+                _focus(handle)
+                if browser_save.press_ctrl_a() and browser_save.type_text(address):
+                    time.sleep(0.3)
             return kind
+        if getattr(_THREAD_STATE, "last_typed_below_nonempty", False):
+            field_might_have_text = True
         if progress:
             progress(f"ввод адреса: стратегия «{kind}» (клик {click_x}, {click_y}) — "
                      "текст в поле не появился, пробую дальше")
-        # Клик прошёл мимо поля: Ctrl+A выделил текст страницы, ввод ушёл
-        # в никуда (живой скриншот 24.11.2026). Пробуем следующую стратегию.
+        # Клик прошёл мимо поля: пробуем следующую стратегию.
     # Последняя стратегия: печать без клика — фокус после Tab может уже
     # стоять в поле, а клики по OCR-координатам упорно уходят мимо.
-    try:
-        _key(handle, browser_save.VK_ESCAPE)
-    except Exception:  # noqa: BLE001
-        pass
+    if used_ctrl_a:
+        try:
+            _key(handle, browser_save.VK_ESCAPE)
+        except Exception:  # noqa: BLE001
+            pass
     _focus(handle)
-    if browser_save.press_ctrl_a() and browser_save.type_text(address):
+    if clear_and_type():
         time.sleep(0.5)
+        _THREAD_STATE.last_typed_has_prefix = False
         if _typed_address_visible(handle, address):
+            if not field_might_have_text and getattr(_THREAD_STATE, "last_typed_has_prefix", False):
+                _focus(handle)
+                if browser_save.press_ctrl_a() and browser_save.type_text(address):
+                    time.sleep(0.3)
             return "focus"
     raise PortalLookupError(
         "Не удалось ввести адрес: текст не появился в поле Address "
@@ -868,14 +1108,18 @@ def _drive_portal(
     if progress:
         progress("заранее готовлю локальный OCR параллельно с открытием портала")
     window = _portal_window()
+    portal_state: dict[str, Any] = {"reached_form": False}
     try:
         return _drive_portal_rest(
             address, map_path, progress, window=window, warmup=warmup,
             fast_mode=fast_mode, fast_pause_sec=fast_pause_sec,
             optimal_mode=optimal_mode, details_vision=details_vision,
+            portal_state=portal_state,
         )
     except (PortalLookupError, _ScreenNotFound) as exc:
         if ui_doctor is not None and not getattr(exc, "skip_failure_shot", False):
+            reached_form_before_fail = bool(portal_state.get("reached_form"))
+
             def verify_portal():
                 _focus(window.handle)
                 with tempfile.TemporaryDirectory(prefix="tsai_pip_doc_") as directory:
@@ -886,7 +1130,12 @@ def _drive_portal(
                     return None
                 if _contains(rows_now, "Find Another Property"):
                     return ("card", rows_now)
-                if _contains(rows_now, "Enter an Address") or _contains(rows_now, "Select"):
+                # Если сбой произошёл уже на форме (ввод адреса, подсказки, Select),
+                # старая/неисправная форма НЕ является целью: иначе run_ui_doctor
+                # вернёт resolved=True до первого снимка и ни разу не вызовет ИИ!
+                if not reached_form_before_fail and (
+                    _contains(rows_now, "Enter an Address") or _contains(rows_now, "Select")
+                ):
                     return ("form", rows_now)
                 return None
 
@@ -898,7 +1147,12 @@ def _drive_portal(
                     folder=map_path.parent,
                     goal=(
                         f"В NYC Property Information Portal найти адрес {address!r} и открыть "
-                        "карточку объекта (Find Another Property, Borough, Block, Lot, карта)."
+                        "карточку объекта (Find Another Property, Borough, Block, Lot, карта). "
+                        "Если страница зависла или недогружена (справа пустая серая карта, под "
+                        "подписью Address нет поля ввода или текст выделен синим Ctrl+A), обнови "
+                        "страницу клавишей F5 (или Ctrl+L → https://propertyinformationportal.nyc.gov/ "
+                        "+ Enter) и подожди 4–5 с, либо выбери Address в Select, кликни в поле "
+                        f"ввода под подписью и введи {address!r} (clear_first=false если поле пустое)."
                     ),
                     symptom=str(exc),
                     verify_fn=verify_portal,
@@ -918,15 +1172,25 @@ def _drive_portal(
                         return _capture_card_and_crop(
                             window, verified[1], map_path, progress, details_vision=details_vision,
                         )
-                    if getattr(doc_res, "acted", False) or (
-                        getattr(doc_res, "resolved", False) and isinstance(verified, tuple) and verified[0] == "form"
+                    if not getattr(doc_res, "gave_up", False) and (
+                        getattr(doc_res, "acted", False)
+                        or (
+                            getattr(doc_res, "resolved", False)
+                            and isinstance(verified, tuple)
+                            and verified[0] == "form"
+                        )
                     ):
                         if progress:
-                            progress("ИИ-доктор поправил окно портала — повторяю поиск адреса")
+                            progress(
+                                "ИИ-доктор выполнил действия в окне портала — повторяю поиск адреса"
+                                if getattr(doc_res, "acted", False)
+                                else "ИИ-доктор открыл форму портала — повторяю поиск адреса"
+                            )
                         return _drive_portal_rest(
                             address, map_path, progress, window=window, warmup=warmup,
                             fast_mode=fast_mode, fast_pause_sec=fast_pause_sec,
                             optimal_mode=optimal_mode, details_vision=details_vision,
+                            portal_state=portal_state,
                         )
                 except (PortalLookupError, _ScreenNotFound) as retry_exc:
                     exc = retry_exc
@@ -942,8 +1206,10 @@ def _drive_portal_rest(
     fast_mode: bool = False, fast_pause_sec: float = FAST_SCREEN_CHECK_PAUSE_SEC,
     optimal_mode: bool = False,
     details_vision: Callable[[Path], tuple[str, str, str]] | None = None,
+    portal_state: dict[str, Any] | None = None,
 ) -> PortalCapture:
     """Вторая половина ``_drive_portal``: окно выбрано, дальше — действия на портале."""
+    state = portal_state if portal_state is not None else {}
 
     def wait(handle: int, predicate: Callable[[Sequence[ScreenText]], bool], *,
              delay: float, description: str, region: tuple[float, float, float, float] | None = _FORM_REGION,
@@ -990,6 +1256,36 @@ def _drive_portal_rest(
             use_optimal = False
             if progress:
                 progress("сохранённая область формы не подошла — оставшиеся действия выполняю по надёжному сценарию")
+
+    def _reload_portal_page(log_msg: str = "") -> list[ScreenText] | None:
+        _focus(window.handle)
+        reloaded = False
+        if (
+            browser_save.press_ctrl_l()
+            and browser_save.press_ctrl_a()
+            and browser_save.type_text(PORTAL_URL)
+        ):
+            _key(window.handle, browser_save.VK_DELETE)
+            _key(window.handle, browser_save.VK_RETURN)
+            reloaded = True
+        elif browser_save.press_named_key("F5"):
+            reloaded = True
+        if not reloaded:
+            return None
+        if progress and log_msg:
+            progress(log_msg)
+        portal_pred = (
+            lambda screen: _contains(screen, "Select")
+            or _contains(screen, "Find Another Property")
+            or _contains(screen, "Property Information")
+        )
+        return wait(
+            window.handle, portal_pred,
+            delay=RELIABLE_PORTAL_DELAY,
+            description="перезагруженную страницу NYC Property Information Portal",
+        )
+
+    reloaded_for_input = False
 
     if not any(mark in window.title.lower() for mark in PORTAL_URL_MARKS):
         if progress:
@@ -1078,78 +1374,121 @@ def _drive_portal_rest(
                 raise
             time.sleep(RELIABLE_RETRY_DELAY)
             _focus(window.handle)
-            rows = _initial_screen(window.handle)
+            try:
+                rows = _initial_screen(window.handle)
+            except _InitialScreenNotFound:
+                fresh_rows = _reload_portal_page(
+                    "открытая вкладка портала не отвечает — перезагружаю страницу портала"
+                )
+                if fresh_rows is None:
+                    raise
+                reloaded_for_input = True
+                rows = fresh_rows
 
-    if _contains(rows, "Find Another Property"):
-        check_layout_size()
-        _click_text(window.handle, rows, "Find Another Property")
-        rows = wait(
-            window.handle, lambda screen: _contains(screen, "Select"),
-            delay=RELIABLE_FORM_DELAY, description="форму поиска адреса",
-        )
+    if any(_contains(rows, marker) for marker in ("Select", "Find Another Property", "Enter an Address")):
+        state["reached_form"] = True
 
-    if not _contains(rows, "Enter an Address"):
-        # If the user left the Select menu open, do not toggle it closed. Address is
-        # reached after 3 Down presses from the default selection (confirmed in the
-        # field — the list has one more leading entry than it visually appears to).
-        if not _has_exact_text(rows, "Address"):
+    def _ensure_address_form(current_rows: list[ScreenText]) -> list[ScreenText]:
+        if _contains(current_rows, "Find Another Property"):
             check_layout_size()
-            _click_text(window.handle, rows, "Select")
-            # The click opens the dropdown asynchronously (render/animation, listener
-            # attachment). Sending arrow keys before it is actually open is exactly
-            # how the menu was observed opening and instantly doing nothing: the
-            # Down/Down/Down/Enter presses landed before anything was listening for them.
-            # В обычном режиме ждём пункт списка; в быстром пользователь выбрал
-            # риск и фиксированную паузу вместо промежуточной проверки.
+            _click_text(window.handle, current_rows, "Find Another Property")
+            current_rows = wait(
+                window.handle, lambda screen: _contains(screen, "Select"),
+                delay=RELIABLE_FORM_DELAY, description="форму поиска адреса",
+            )
+            state["reached_form"] = True
+
+        if not _contains(current_rows, "Enter an Address"):
+            # If the user left the Select menu open, do not toggle it closed. Address is
+            # reached after 3 Down presses from the default selection (confirmed in the
+            # field — the list has one more leading entry than it visually appears to).
+            if not _has_exact_text(current_rows, "Address"):
+                check_layout_size()
+                _click_text(window.handle, current_rows, "Select")
+                # The click opens the dropdown asynchronously (render/animation, listener
+                # attachment). Sending arrow keys before it is actually open is exactly
+                # how the menu was observed opening and instantly doing nothing: the
+                # Down/Down/Down/Enter presses landed before anything was listening for them.
+                # В обычном режиме ждём пункт списка; в быстром пользователь выбрал
+                # риск и фиксированную паузу вместо промежуточной проверки.
+                if fast_mode:
+                    _fast_wait(window.handle, fast_pause_sec)
+                elif use_optimal:
+                    # Координаты не являются доказательством открытого меню: после выбора
+                    # обязательно проверяем появление метки поля до ввода адреса.
+                    _fast_wait(window.handle, OPTIMAL_MENU_DELAY)
+                    check_layout_size()
+                else:
+                    current_rows = wait(
+                        window.handle, lambda screen: _has_exact_text(screen, "Address"),
+                        delay=RELIABLE_MENU_DELAY, description="открывшийся список Select",
+                    )
+            _key(window.handle, browser_save.VK_DOWN)
+            time.sleep(FAST_KEY_DELAY_SEC if fast_mode else 0.2)
+            _key(window.handle, browser_save.VK_DOWN)
+            time.sleep(FAST_KEY_DELAY_SEC if fast_mode else 0.2)
+            _key(window.handle, browser_save.VK_DOWN)
+            time.sleep(FAST_KEY_DELAY_SEC if fast_mode else 0.2)
+            _key(window.handle, browser_save.VK_RETURN)
             if fast_mode:
                 _fast_wait(window.handle, fast_pause_sec)
-            elif use_optimal:
-                # Координаты не являются доказательством открытого меню: после выбора
-                # обязательно проверяем появление метки поля до ввода адреса.
-                _fast_wait(window.handle, OPTIMAL_MENU_DELAY)
-                check_layout_size()
             else:
-                rows = wait(
-                    window.handle, lambda screen: _has_exact_text(screen, "Address"),
-                    delay=RELIABLE_MENU_DELAY, description="открывшийся список Select",
-                )
-        _key(window.handle, browser_save.VK_DOWN)
-        time.sleep(FAST_KEY_DELAY_SEC if fast_mode else 0.2)
-        _key(window.handle, browser_save.VK_DOWN)
-        time.sleep(FAST_KEY_DELAY_SEC if fast_mode else 0.2)
-        _key(window.handle, browser_save.VK_DOWN)
-        time.sleep(FAST_KEY_DELAY_SEC if fast_mode else 0.2)
-        _key(window.handle, browser_save.VK_RETURN)
-        if fast_mode:
-            _fast_wait(window.handle, fast_pause_sec)
-        else:
-            rows = wait(
-                window.handle, lambda screen: _contains(screen, "Enter an Address"),
-                delay=OPTIMAL_ADDRESS_DELAY if use_optimal else RELIABLE_ADDRESS_DELAY, description="поля Address",
-                region=portal_layout_cache.label_region(layout, size) if use_optimal else _FORM_REGION,
-                on_region_fallback=fall_back_to_reliable if use_optimal else None,
-            )
-        # Confirming "Address" with the keyboard (not a mouse click) leaves DOM
-        # focus sitting on the <select> itself even though the page has already
-        # swapped to the address-entry view (confirmed by OCR in normal mode). A
-        # click computed from the OCR'd label position was landing outside the
-        # input — the swap can still be settling at that instant — so advance
-        # focus the same way a user tabbing through the form would: Tab moves
-        # off the Select and onto the address input field right next to it.
-        _key(window.handle, browser_save.VK_TAB)
-        time.sleep(FAST_KEY_DELAY_SEC if fast_mode else 0.2)
+                addr_attempts = {"n": 0}
 
+                def address_form_ready(screen: Sequence[ScreenText]) -> bool:
+                    if not _contains(screen, "Enter an Address"):
+                        return False
+                    addr_attempts["n"] += 1
+                    if addr_attempts["n"] >= 2 or use_optimal or _address_input_markers_present(screen):
+                        return True
+                    # Подпись «Address (Enter an Address, ...)» появляется раньше самого
+                    # Esri-виджета ввода: если справа карта всё ещё серая и ни плейсхолдера,
+                    # ни кнопки Search не видно, на 1-й проверке ждём догрузки страницы.
+                    return not _map_pane_looks_blank(getattr(_THREAD_STATE, "last_capture_path", None))
+
+                current_rows = wait(
+                    window.handle, address_form_ready,
+                    delay=OPTIMAL_ADDRESS_DELAY if use_optimal else RELIABLE_ADDRESS_DELAY, description="поля Address",
+                    region=portal_layout_cache.label_region(layout, size) if use_optimal else _FORM_REGION,
+                    on_region_fallback=fall_back_to_reliable if use_optimal else None,
+                )
+                state["reached_form"] = True
+            # Confirming "Address" with the keyboard (not a mouse click) leaves DOM
+            # focus sitting on the <select> itself even though the page has already
+            # swapped to the address-entry view (confirmed by OCR in normal mode). A
+            # click computed from the OCR'd label position was landing outside the
+            # input — the swap can still be settling at that instant — so advance
+            # focus the same way a user tabbing through the form would: Tab moves
+            # off the Select and onto the address input field right next to it.
+            _key(window.handle, browser_save.VK_TAB)
+            time.sleep(FAST_KEY_DELAY_SEC if fast_mode else 0.2)
+        return current_rows
+
+    rows = _ensure_address_form(rows)
     check_layout_size()
-    address_label = next((row for row in rows if "enter an address" in row.text.lower()), None)
     if progress:
         progress("ввожу адрес: первая подсказка не проверяется" if fast_mode else
                  "ввожу адрес в NYC Portal и жду совпадающую подсказку")
     if fast_mode and not _contains(rows, "Enter an Address"):
         _type_focused_address(window.handle, address)
     else:
-        strategy = _type_into_address(window.handle, address, rows, progress)
+        try:
+            strategy = _type_into_address(window.handle, address, rows, progress)
+        except PortalLookupError as type_err:
+            if fast_mode or reloaded_for_input or "не удалось ввести адрес" not in str(type_err).lower():
+                raise
+            fresh_rows = _reload_portal_page(
+                "поле адреса не приняло ввод (возможно, страница недогрузилась) — перезагружаю портал и пробую снова"
+            )
+            if fresh_rows is None:
+                raise
+            reloaded_for_input = True
+            rows = _ensure_address_form(fresh_rows)
+            check_layout_size()
+            strategy = _type_into_address(window.handle, address, rows, progress)
         if progress and strategy not in {"label", "placeholder"}:
             progress(f"адрес введён стратегией «{strategy}» (первые способы не сработали)")
+    address_label = next((row for row in rows if "enter an address" in row.text.lower()), None)
     if fast_mode:
         _fast_wait(window.handle, fast_pause_sec)
     else:

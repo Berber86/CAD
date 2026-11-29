@@ -788,3 +788,117 @@ def test_gui_checkbox_persists_setting_and_attaches_doctor_only_in_autoflow(gui,
     )
     assert intake_seen[0] is None
     assert isinstance(intake_seen[1], ui_doctor.UiDoctorSession)
+
+
+def test_nyc_portal_form_failure_invokes_real_ui_doctor_instead_of_preempting_on_form(tmp_path, monkeypatch):
+    """Регрессия бага: при сбое на форме verify_portal не должен возвращать ('form', ...)
+    до первого снимка — иначе run_ui_doctor выходит за 0 раундов, не вызывая модель."""
+    win = _browser_win(35, title="Property Information Portal — Яндекс Браузер")
+    monkeypatch.setattr(browser_save, "available", lambda: True)
+    monkeypatch.setattr(ocr_pages, "available", lambda: True)
+    monkeypatch.setattr(ocr_pages, "_engine_or_raise", lambda: object())
+    monkeypatch.setattr(nyc_portal, "_portal_window", lambda: win)
+    monkeypatch.setattr(nyc_portal, "_focus", lambda _h: None)
+    monkeypatch.setattr(browser_save, "maximize_browser_window", lambda _h: True)
+    monkeypatch.setattr(browser_save, "window_bounds", lambda _h: (0, 0, 1600, 900))
+    monkeypatch.setattr(nyc_portal, "_zoom_out_map_pane", lambda _h, *_a: None)
+    monkeypatch.setattr(nyc_portal.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(browser_save, "press_ctrl_l", lambda: False)
+    monkeypatch.setattr(browser_save, "press_named_key", lambda _k: False)
+    monkeypatch.setattr(nyc_portal, "_save_window_capture", lambda _h, p: _write_png(p, (1600, 900)))
+
+    stuck_form = [
+        nyc_portal.ScreenText("Select", (40, 200, 120, 230)),
+        nyc_portal.ScreenText("Address (Enter an Address, Intersection or Common Place Name)", (40, 250, 420, 268)),
+    ]
+    card_screen = [
+        nyc_portal.ScreenText("Find Another Property", (20, 40, 200, 60)),
+        nyc_portal.ScreenText("Borough: STATEN ISLAND", (20, 100, 260, 120)),
+        nyc_portal.ScreenText("Block: 6323", (20, 140, 160, 160)),
+        nyc_portal.ScreenText("Lot: 32", (20, 180, 160, 200)),
+    ]
+    doctor_fixed = {"ok": False}
+
+    def ocr_screen(_path):
+        return card_screen if doctor_fixed["ok"] else stuck_form
+
+    monkeypatch.setattr(nyc_portal, "_screen_ocr_top_left_quarter", ocr_screen)
+    monkeypatch.setattr(nyc_portal, "_screen_ocr_region", ocr_screen)
+    monkeypatch.setattr(nyc_portal, "_screen_ocr", ocr_screen)
+    monkeypatch.setattr(
+        nyc_portal, "_type_into_address",
+        lambda *_a: (_ for _ in ()).throw(nyc_portal.PortalLookupError("Не удалось ввести адрес")),
+    )
+
+    ask_calls = []
+
+    def fake_ask(*, image_path, user_text, cfg, api_key, key_secret, on_usage):
+        ask_calls.append(user_text)
+        doctor_fixed["ok"] = True
+        return {
+            "status": "act",
+            "diagnosis": "Карта не прогрузилась, поле адреса не смонтировано.",
+            "plan_idea": "Обновить зависшую страницу F5.",
+            "actions": [{"cmd": "key", "key": "F5", "pause": 0.2, "note": "обновить"}],
+        }, None
+
+    def real_doctor_adapter(*, stage, item_id, hwnd, folder, goal, symptom, verify_fn, **_kw):
+        return ui_doctor.run_ui_doctor(
+            stage=stage,
+            item_id=item_id,
+            hwnd=hwnd,
+            folder=folder,
+            goal=goal,
+            symptom=symptom,
+            cfg={"api": {}},
+            explicit_provider="hydra",
+            explicit_api_key="test-key",
+            verify_fn=verify_fn,
+            progress=logs.append,
+            ask_fn=fake_ask,
+            windows_fn=lambda: [win],
+            active_handle_fn=lambda: 35,
+            bounds_fn=lambda _h: (0, 0, 1600, 900),
+            focus_fn=lambda _h: True,
+            grab_fn=lambda _h, p: _write_png(p, (1600, 900)),
+            key_fn=lambda _k: True,
+            sleep_fn=lambda _s: None,
+        )
+
+    logs = []
+    cap = nyc_portal._drive_portal(
+        "18 Princewood Avenue, Staten Island",
+        tmp_path / "map.jpg",
+        progress=logs.append,
+        ui_doctor=real_doctor_adapter,
+    )
+    assert len(ask_calls) == 1
+    assert "F5" in ask_calls[0] and "clear_first=false" in ask_calls[0]
+    assert cap.block == "6323" and cap.lot == "32" and cap.borough == "Staten Island"
+    assert any("подключаюсь к сбою" in line for line in logs)
+    assert any("сбой успешно устранён" in line for line in logs)
+
+
+def test_nyc_portal_does_not_repeat_rest_or_lie_when_doctor_did_not_act(tmp_path, monkeypatch):
+    win = _browser_win(36, title="Property Information Portal — Chrome")
+    monkeypatch.setattr(browser_save, "available", lambda: True)
+    monkeypatch.setattr(ocr_pages, "available", lambda: True)
+    monkeypatch.setattr(nyc_portal, "_portal_window", lambda: win)
+    monkeypatch.setattr(nyc_portal, "_save_window_capture", lambda _h, p: _write_png(p, (1200, 800)))
+
+    attempts = {"n": 0}
+
+    def always_fail(*_a, **_kw):
+        attempts["n"] += 1
+        raise nyc_portal.PortalLookupError("Не удалось ввести адрес")
+
+    monkeypatch.setattr(nyc_portal, "_drive_portal_rest", always_fail)
+    logs = []
+    with pytest.raises(nyc_portal.PortalLookupError, match="Не удалось ввести адрес"):
+        nyc_portal._drive_portal(
+            "18 Princewood Avenue", tmp_path / "map.jpg",
+            progress=logs.append,
+            ui_doctor=lambda **_kw: ui_doctor.DoctorOutcome(resolved=False, acted=False, gave_up=True),
+        )
+    assert attempts["n"] == 1
+    assert not any("поправил" in line for line in logs)

@@ -1568,36 +1568,231 @@ def _expand_polyline_bulges(
     return result
 
 
+def _pump_com_messages() -> None:
+    """Обработать накопившиеся COM/Windows-сообщения текущего STA-потока при ожидании."""
+    try:
+        import pythoncom
+
+        pythoncom.PumpWaitingMessages()
+    except Exception:  # noqa: BLE001 - вне Windows или без pywin32
+        pass
+
+
+def _com_error_class() -> type[BaseException] | tuple[type[BaseException], ...]:
+    try:
+        import pywintypes
+
+        return pywintypes.com_error
+    except ImportError:  # не Windows — вызов всё равно упадёт, но код импортируем
+        return ()
+
+
+def _signed_hresult(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return ((value + (1 << 31)) % (1 << 32)) - (1 << 31)
+
+
+_COM_BUSY_HRESULTS = frozenset({
+    -2147418111,  # 0x80010001 RPC_E_CALL_REJECTED
+    -2147417846,  # 0x8001010A RPC_E_SERVERCALL_RETRYLATER
+    -2147418110,  # 0x80010002 RPC_E_CALL_CANCELED
+})
+
+
+def _is_com_busy_error(exc: BaseException) -> bool:
+    """True, когда COM-ошибка явно означает занятость AutoCAD, а не «объект не найден»."""
+    for candidate in (getattr(exc, "hresult", None), *(getattr(exc, "args", ()) or ())[:1]):
+        code = _signed_hresult(candidate)
+        if code in _COM_BUSY_HRESULTS:
+            return True
+    msg = str(exc).lower()
+    return any(marker in msg for marker in (
+        "-2147418111",
+        "-2147417846",
+        "rpc_e_call_rejected",
+        "servercall_retrylater",
+        "call was rejected",
+        "вызов был отклонен",
+        "вызов был отклонён",
+        "application is busy",
+        "retry later",
+        "can not be set",
+        "cannot be set",
+    ))
+
+
+def _is_transient_com_error(exc: BaseException) -> bool:
+    """True при любой COM-ошибке (или pywin32 `Property ... can not be set`), подлежащей повтору."""
+    com_error = _com_error_class()
+    if com_error and isinstance(exc, com_error):  # type: ignore[arg-type]
+        return True
+    if isinstance(exc, AttributeError):
+        msg = str(exc).lower()
+        if "can not be set" in msg or "cannot be set" in msg:
+            return True
+    return _is_com_busy_error(exc)
+
+
 def _com_retry(
     func: Callable[..., Any],
     *args: Any,
-    attempts: int = 6,
+    attempts: int = 10,
     delay: float = 0.7,
     **kwargs: Any,
 ) -> Any:
     """
-    Повтор вызова при RPC_E_CALL_REJECTED: AutoCAD часто «занят»
-    в момент, когда пользователь что-то делает в чертеже.
+    Повтор вызова при RPC_E_CALL_REJECTED и транзиентных COM-отказах AutoCAD
+    (включая `Property 'AddLine.Layer' can not be set.` от win32com при
+    отложенной/занятой инициализации свежего документа).
     """
-    try:
-        import pywintypes
-
-        com_error: type[BaseException] | tuple[type[BaseException], ...] = (
-            pywintypes.com_error
-        )
-    except ImportError:  # не Windows — вызов всё равно упадёт, но код импортируем
-        com_error = ()
-
     last_error: BaseException | None = None
-    for attempt in range(max(1, attempts)):
+    total = max(1, int(attempts))
+    for attempt in range(total):
         try:
             return func(*args, **kwargs)
-        except com_error as exc:  # type: ignore[misc]
+        except Exception as exc:  # noqa: BLE001
+            if not _is_transient_com_error(exc):
+                raise
             last_error = exc
-            if attempt == attempts - 1:
+            if attempt == total - 1:
                 break
-            time.sleep(delay)
+            _pump_com_messages()
+            time.sleep(max(0.0, float(delay)) * min(1.5, 0.35 + 0.2 * attempt))
     raise AcadDrawError(f"AutoCAD не принял команду: {last_error}") from last_error
+
+
+def _com_getattr(obj: Any, attr: str, *, attempts: int = 10, delay: float = 0.7) -> Any:
+    return _com_retry(getattr, obj, attr, attempts=attempts, delay=delay)
+
+
+def _com_setattr(
+    obj: Any, attr: str, value: Any, *, attempts: int = 10, delay: float = 0.7
+) -> None:
+    _com_retry(setattr, obj, attr, value, attempts=attempts, delay=delay)
+
+
+def _com_collection_item(
+    doc: Any,
+    collection_attr: str,
+    name: Any,
+    *,
+    attempts: int = 10,
+    delay: float = 0.7,
+) -> tuple[Any, Any | None]:
+    """Безопасно получить коллекцию (Layers/TextStyles/Linetypes) и найти элемент ``name``.
+
+    Различает честное «элемента нет» (возвращает ``(coll, None)``) и временную
+    занятость AutoCAD (повторяет попытки, не создавая дубль и не падая с
+    ``-2147418111``).
+    """
+    total = max(1, int(attempts))
+    coll = _com_getattr(doc, collection_attr, attempts=total, delay=delay)
+    last_busy: BaseException | None = None
+    for attempt in range(total):
+        try:
+            return coll, coll.Item(name)
+        except Exception as exc:  # noqa: BLE001
+            if _is_com_busy_error(exc):
+                last_busy = exc
+                if attempt == total - 1:
+                    break
+                _pump_com_messages()
+                time.sleep(max(0.0, float(delay)) * min(1.5, 0.35 + 0.2 * attempt))
+                try:
+                    coll = _com_getattr(doc, collection_attr, attempts=2, delay=delay * 0.5)
+                except Exception:  # noqa: BLE001
+                    pass
+                continue
+            return coll, None
+    raise AcadDrawError(
+        f"AutoCAD занят при обращении к {collection_attr}.Item({name!r}): {last_busy}"
+    ) from last_busy
+
+
+def _com_collection_add(
+    doc: Any,
+    collection_attr: str,
+    name: str,
+    *,
+    collection: Any | None = None,
+    attempts: int = 10,
+    delay: float = 0.7,
+) -> tuple[Any, bool]:
+    """Добавить элемент ``name`` в коллекцию; при гонке/повторе вернуть уже созданный."""
+    coll = collection if collection is not None else _com_getattr(
+        doc, collection_attr, attempts=attempts, delay=delay
+    )
+    total = max(1, int(attempts))
+    last_error: BaseException | None = None
+    for attempt in range(total):
+        try:
+            return coll.Add(name), True
+        except Exception as exc:  # noqa: BLE001
+            # Возможно, на предыдущей оборвавшейся попытке элемент уже успел создаться.
+            try:
+                existing = coll.Item(name)
+                if existing is not None:
+                    return existing, False
+            except Exception:  # noqa: BLE001
+                pass
+            if not _is_transient_com_error(exc):
+                raise
+            last_error = exc
+            if attempt == total - 1:
+                break
+            _pump_com_messages()
+            time.sleep(max(0.0, float(delay)) * min(1.5, 0.35 + 0.2 * attempt))
+            if collection is None:
+                try:
+                    coll = _com_getattr(doc, collection_attr, attempts=2, delay=delay * 0.5)
+                except Exception:  # noqa: BLE001
+                    pass
+    raise AcadDrawError(f"AutoCAD не создал {name!r} в {collection_attr}: {last_error}") from last_error
+
+
+def wait_document_ready(
+    doc: Any,
+    *,
+    attempts: int = 12,
+    delay: float = 0.5,
+    sleep: Callable[[float], None] = time.sleep,
+) -> None:
+    """Дождаться, пока только что созданный COM-документ AutoCAD начнёт отвечать.
+
+    Для простых тестовых заглушек без COM-коллекций выходит сразу.
+    """
+    if doc is None or isinstance(doc, (str, bytes, int, float, bool)):
+        return
+    total = max(1, int(attempts))
+    for attempt in range(total):
+        try:
+            ms = getattr(doc, "ModelSpace")
+            layers = getattr(doc, "Layers")
+            styles = getattr(doc, "TextStyles")
+            if ms is None or layers is None or styles is None:
+                raise RuntimeError("AutoCAD document objects are not initialized yet")
+            for coll in (layers, styles):
+                try:
+                    count = getattr(coll, "Count")
+                except AttributeError as exc:
+                    if _is_transient_com_error(exc):
+                        raise
+                else:
+                    int(count)
+            return
+        except AttributeError as exc:
+            if not _is_transient_com_error(exc):
+                return
+            if attempt >= total - 1:
+                return
+            _pump_com_messages()
+            sleep(max(0.0, float(delay)))
+        except Exception:  # noqa: BLE001
+            if attempt >= total - 1:
+                return
+            _pump_com_messages()
+            sleep(max(0.0, float(delay)))
 
 
 def add_new_document(
@@ -1620,10 +1815,13 @@ def add_new_document(
     last_error: Exception | None = None
     for attempt in range(max(1, int(attempts))):
         try:
-            return app.Documents.Add()
+            doc = app.Documents.Add()
+            wait_document_ready(doc, sleep=sleep)
+            return doc
         except Exception as exc:  # noqa: BLE001 - занятость AutoCAD временна
             last_error = exc
             if attempt < max(1, int(attempts)) - 1:
+                _pump_com_messages()
                 sleep(max(0.0, float(delay)))
     raise last_error  # type: ignore[misc]
 
@@ -2943,6 +3141,8 @@ class AcadBuilder:
         if self._hold_connection:
             raise AcadConnectionError("сеанс AutoCAD уже открыт")
         app, doc = self.connect(active_document_wait=active_document_wait)
+        if active_document_wait > 0:
+            wait_document_ready(doc)
         self._hold_connection = True
         try:
             yield app, doc
@@ -2959,7 +3159,7 @@ class AcadBuilder:
         self._unit_warning = None
         self._unit_code = None
         try:
-            insunits = int(doc.GetVariable("INSUNITS"))
+            insunits = int(_com_retry(doc.GetVariable, "INSUNITS"))
         except Exception:  # noqa: BLE001
             return
         self._unit_code = insunits
@@ -2974,22 +3174,21 @@ class AcadBuilder:
     def _ensure_layer(self, doc: Any, name: str, color: int) -> str:
         layer = None
         try:
-            layer = doc.Layers.Item(name)
+            layers, layer = _com_collection_item(doc, "Layers", name)
+            if layer is None:
+                layer, _ = _com_collection_add(doc, "Layers", name, collection=layers)
         except Exception:  # noqa: BLE001
             try:
-                layer = _com_retry(doc.Layers.Add, name)
+                _, layer = _com_collection_item(doc, "Layers", name, attempts=3, delay=0.4)
             except Exception:  # noqa: BLE001
-                try:
-                    layer = doc.Layers.Item(name)
-                except Exception:  # noqa: BLE001
-                    return "0"
+                return "0"
         if layer is None:
             return "0"
         try:
-            layer.LayerOn = True
-            layer.Freeze = False
-            layer.Lock = False
-            layer.color = color
+            _com_setattr(layer, "LayerOn", True, attempts=3, delay=0.3)
+            _com_setattr(layer, "Freeze", False, attempts=3, delay=0.3)
+            _com_setattr(layer, "Lock", False, attempts=3, delay=0.3)
+            _com_setattr(layer, "color", color, attempts=3, delay=0.3)
         except Exception:  # noqa: BLE001 - часть свойств может быть недоступна
             pass
         return name
@@ -3003,33 +3202,31 @@ class AcadBuilder:
         Для новых слоёв задаём тип, не меняя тип существующих слоёв DWG.
         """
         try:
-            layer = doc.Layers.Item(name)
-            created = False
-        except Exception:  # noqa: BLE001
-            try:
-                layer = _com_retry(doc.Layers.Add, name)
-                created = True
-            except Exception as exc:  # noqa: BLE001
-                raise AcadDrawError(f"Не удалось создать слой {name}: {exc}") from exc
+            layers, layer = _com_collection_item(doc, "Layers", name)
+            if layer is not None:
+                created = False
+            else:
+                layer, created = _com_collection_add(doc, "Layers", name, collection=layers)
+        except Exception as exc:  # noqa: BLE001
+            raise AcadDrawError(f"Не удалось создать слой {name}: {exc}") from exc
         try:
-            layer.LayerOn = True
-            layer.Freeze = False
-            layer.Lock = False
+            _com_setattr(layer, "LayerOn", True, attempts=4, delay=0.4)
+            _com_setattr(layer, "Freeze", False, attempts=4, delay=0.4)
+            _com_setattr(layer, "Lock", False, attempts=4, delay=0.4)
         except Exception:  # noqa: BLE001
             pass
         if created:
             try:
-                layer.color = color
+                _com_setattr(layer, "color", color)
             except Exception as exc:  # noqa: BLE001
                 warnings.append(f"Не удалось задать цвет нового слоя {name}: {exc}")
             if linetype:
                 try:
                     if linetype.lower() != "continuous":
-                        try:
-                            doc.Linetypes.Item(linetype)
-                        except Exception:  # noqa: BLE001
-                            _com_retry(doc.Linetypes.Load, linetype, "acadiso.lin")
-                    layer.Linetype = linetype
+                        linetypes, existing_lt = _com_collection_item(doc, "Linetypes", linetype)
+                        if existing_lt is None:
+                            _com_retry(linetypes.Load, linetype, "acadiso.lin")
+                    _com_setattr(layer, "Linetype", linetype)
                 except Exception as exc:  # noqa: BLE001
                     warnings.append(
                         f"Не удалось задать тип линии {linetype} для нового слоя {name}: {exc}. "
@@ -3047,54 +3244,46 @@ class AcadBuilder:
         отклонил присваивание (живой случай 25.11.2026 — только что созданный
         очередью документ: ``AddLine.Color can not be set`` на первой же
         линии основного плана), отрезок уже создан, и удалять его вместе со
-        всем планом нельзя. Один короткий повтор, дальше — линия остаётся
-        как есть, а в результат уходит предупреждение проверить её вид.
+        всем планом нельзя. Транзиентные COM-отказы пережидаются через
+        ``_com_setattr``; при постоянном отказе линия остаётся, а в результат
+        уходит предупреждение проверить её вид.
         """
         entity = self._add_line(model_space, item, layer)
-        failure: Exception | None = None
-        for attempt in range(2):
-            try:
-                entity.Color = color
-                entity.Linetype = linetype
-                failure = None
-                break
-            except Exception as exc:  # noqa: BLE001 - оформление не губит геометрию
-                failure = exc
-                if attempt == 0:
-                    time.sleep(0.5)
-        if failure is not None and warnings is not None:
-            warnings.append(
-                f"не удалось задать цвет/тип линии отрезка в слое {layer}: {failure}; "
-                "линия оставлена как есть — проверьте её в AutoCAD"
-            )
+        try:
+            _com_setattr(entity, "Color", color)
+            _com_setattr(entity, "Linetype", linetype)
+        except Exception as exc:  # noqa: BLE001 - оформление не губит геометрию
+            if warnings is not None:
+                warnings.append(
+                    f"не удалось задать цвет/тип линии отрезка в слое {layer}: {exc}; "
+                    "линия оставлена как есть — проверьте её в AutoCAD"
+                )
         return entity
 
     def _ensure_text_style(self, doc: Any) -> str:
         style_name = str(self.drawing_cfg.get("text_style") or "BOUNDARY")
         try:
-            styles = doc.TextStyles
-            try:
-                styles.Item(style_name)
+            styles, existing = _com_collection_item(doc, "TextStyles", style_name)
+            if existing is not None:
                 # Стиль уже есть в чертеже (например, ROMANS заказчика) — берём как есть, не меняя его.
                 return style_name
-            except Exception:  # noqa: BLE001
-                style_obj = _com_retry(styles.Add, style_name)
+            style_obj, _ = _com_collection_add(doc, "TextStyles", style_name, collection=styles)
             # В AutoCAD ActiveX SHX-шрифт задаётся свойством fontFile (SetFont — только для TrueType).
             try:
-                style_obj.fontFile = "romans.shx"
+                _com_setattr(style_obj, "fontFile", "romans.shx")
                 try:
-                    style_obj.BigFontFile = ""
+                    _com_setattr(style_obj, "BigFontFile", "")
                 except Exception:  # noqa: BLE001
                     pass
             except Exception:  # noqa: BLE001
                 try:
-                    style_obj.SetFont("romans.shx", False, False, 0, 0)
+                    _com_retry(style_obj.SetFont, "romans.shx", False, False, 0, 0)
                 except Exception:  # noqa: BLE001
                     pass
             try:
                 # Сбрасываем фиксированную высоту стиля в 0.0, чтобы работала высота из AddText.
-                style_obj.Height = 0.0
-                style_obj.Width = 1.0
+                _com_setattr(style_obj, "Height", 0.0)
+                _com_setattr(style_obj, "Width", 1.0)
             except Exception:  # noqa: BLE001
                 pass
             return style_name
@@ -3109,16 +3298,17 @@ class AcadBuilder:
         """
         name = "LETTER"
         try:
-            styles = doc.TextStyles
-            try:
-                style = styles.Item(name)
+            styles, style = _com_collection_item(doc, "TextStyles", name)
+            if style is not None:
                 self._set_style_oblique(style, STREET_TEXT_OBLIQUE_DEG, name, warnings)
                 return name
-            except Exception:  # noqa: BLE001
-                style = _com_retry(styles.Add, name)
+            style, created = _com_collection_add(doc, "TextStyles", name, collection=styles)
+            if not created:
+                self._set_style_oblique(style, STREET_TEXT_OBLIQUE_DEG, name, warnings)
+                return name
             try:
-                style.fontFile = "romans.shx"
-                style.Height = 0.0
+                _com_setattr(style, "fontFile", "romans.shx")
+                _com_setattr(style, "Height", 0.0)
             except Exception as exc:  # noqa: BLE001
                 warnings.append(f"Создан стиль LETTER, но шрифт/высоту не удалось настроить: {exc}; проверьте стиль в AutoCAD")
             else:
@@ -3133,7 +3323,7 @@ class AcadBuilder:
                            warnings: list[str]) -> None:
         """Задать углу наклона стиля заданное значение; не вышло — предупреждение."""
         try:
-            style.ObliqueAngle = math.radians(float(oblique_deg))
+            _com_setattr(style, "ObliqueAngle", math.radians(float(oblique_deg)))
         except Exception as exc:  # noqa: BLE001
             warnings.append(
                 f"не удалось задать угол наклона {oblique_deg:g}° стиля {name}: {exc}")
@@ -3141,21 +3331,30 @@ class AcadBuilder:
     @staticmethod
     def _find_text_style(styles: Any, name: str) -> Any | None:
         """Найти стиль по имени без учёта регистра (в шаблоне заказчика ROMANS)."""
+        for attempt in range(8):
+            try:
+                return styles.Item(name)
+            except Exception as exc:  # noqa: BLE001
+                if _is_com_busy_error(exc) and attempt < 7:
+                    _pump_com_messages()
+                    time.sleep(0.35 * (attempt + 1))
+                    continue
+                break
         try:
-            return styles.Item(name)
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            count = int(styles.Count)
+            count = int(_com_getattr(styles, "Count"))
         except Exception:  # noqa: BLE001 - коллекция без Count (или тестовая)
             return None
         target = name.casefold()
         for index in range(count):
             try:
-                style = styles.Item(index)
+                style = _com_retry(styles.Item, index, attempts=4, delay=0.4)
             except Exception:  # noqa: BLE001
                 continue
-            if str(getattr(style, "Name", "")).casefold() == target:
+            try:
+                style_name = _com_getattr(style, "Name", attempts=3, delay=0.3)
+            except Exception:  # noqa: BLE001
+                style_name = getattr(style, "Name", "")
+            if str(style_name).casefold() == target:
                 return style
         return None
 
@@ -3176,13 +3375,25 @@ class AcadBuilder:
         ``oblique_deg`` — требуемый угол наклона стиля (задаётся и существующему).
         """
         try:
-            styles = doc.TextStyles
+            styles = _com_getattr(doc, "TextStyles")
             existing = self._find_text_style(styles, name)
             if existing is not None:
                 if oblique_deg is not None:
                     self._set_style_oblique(existing, oblique_deg, name, warnings)
-                return str(getattr(existing, "Name", name) or name)
-            style = _com_retry(styles.Add, name)
+                try:
+                    resolved = _com_getattr(existing, "Name", attempts=3, delay=0.3)
+                except Exception:  # noqa: BLE001
+                    resolved = name
+                return str(resolved or name)
+            style, created = _com_collection_add(doc, "TextStyles", name, collection=styles)
+            if not created:
+                if oblique_deg is not None:
+                    self._set_style_oblique(style, oblique_deg, name, warnings)
+                try:
+                    resolved = _com_getattr(style, "Name", attempts=3, delay=0.3)
+                except Exception:  # noqa: BLE001
+                    resolved = name
+                return str(resolved or name)
         except Exception as exc:  # noqa: BLE001
             raise AcadDrawError(f"Не удалось получить или создать стиль {name}: {exc}") from exc
         if oblique_deg is not None:
@@ -3193,25 +3404,25 @@ class AcadBuilder:
         used_font = ""
         try:
             if typeface:
-                style.SetFont(typeface, False, False, 0, 0)
+                _com_retry(style.SetFont, typeface, False, False, 0, 0)
                 configured = True
                 used_font = typeface
             elif font_file:
-                style.fontFile = font_file
+                _com_setattr(style, "fontFile", font_file)
                 configured = True
                 used_font = font_file
         except Exception as exc:  # noqa: BLE001
             font_error = str(exc)
             if typeface and font_file:
                 try:
-                    style.fontFile = font_file
+                    _com_setattr(style, "fontFile", font_file)
                     configured = True
                     used_font = font_file
                 except Exception:  # noqa: BLE001
                     pass
         try:
-            style.Height = 0.0
-            style.Width = 1.0
+            _com_setattr(style, "Height", 0.0)
+            _com_setattr(style, "Width", 1.0)
         except Exception:  # noqa: BLE001
             pass
         if configured:
@@ -3238,8 +3449,15 @@ class AcadBuilder:
         closed: bool = True,
     ) -> Any:
         polyline = _com_retry(model_space.AddLightWeightPolyline, _variant_points(points))
-        polyline.Layer = layer
-        polyline.Closed = bool(closed)
+        try:
+            _com_setattr(polyline, "Layer", layer)
+            _com_setattr(polyline, "Closed", bool(closed))
+        except Exception:
+            try:
+                polyline.Delete()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
         return polyline
 
     def _add_line(
@@ -3250,7 +3468,14 @@ class AcadBuilder:
             _variant_point(item.start),
             _variant_point(item.end),
         )
-        line_obj.Layer = layer
+        try:
+            _com_setattr(line_obj, "Layer", layer)
+        except Exception:
+            try:
+                line_obj.Delete()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
         return line_obj
 
     def _add_arc(
@@ -3263,7 +3488,14 @@ class AcadBuilder:
             float(item.start_angle),
             float(item.end_angle),
         )
-        arc_obj.Layer = layer
+        try:
+            _com_setattr(arc_obj, "Layer", layer)
+        except Exception:
+            try:
+                arc_obj.Delete()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
         return arc_obj
 
     def _add_text(
@@ -3282,18 +3514,24 @@ class AcadBuilder:
         )
         try:
             try:
-                text.StyleName = style
+                _com_setattr(text, "StyleName", style)
             except Exception:  # noqa: BLE001
                 if strict_style:
                     raise
             if strict_style:
                 # Назначение стиля в AutoCAD может сбрасывать высоту объекта.
-                text.Height = height
-                if str(text.StyleName).casefold() != style.casefold() or abs(float(text.Height) - height) > 1e-6:
+                _com_setattr(text, "Height", height)
+                actual_style = _com_getattr(text, "StyleName")
+                actual_height = float(_com_getattr(text, "Height"))
+                if str(actual_style).casefold() != style.casefold() or abs(actual_height - height) > 1e-6:
                     raise ValueError("AutoCAD не сохранил стиль или высоту")
-            text.Layer = layer
-            if strict_style and str(text.Layer).casefold() != layer.casefold():
+            _com_setattr(text, "Layer", layer)
+            if strict_style and str(_com_getattr(text, "Layer")).casefold() != layer.casefold():
                 raise ValueError("AutoCAD не сохранил слой текста")
+            # Сначала выравнивание, затем точка выравнивания — иначе ACAD сбросит её.
+            _com_setattr(text, "Alignment", AC_ALIGNMENT_MIDDLE_CENTER)
+            _com_setattr(text, "TextAlignmentPoint", _variant_point(item.point))
+            _com_setattr(text, "Rotation", item.rotation)
         except Exception:  # noqa: BLE001
             if strict_style:
                 try:
@@ -3301,10 +3539,6 @@ class AcadBuilder:
                 except Exception:  # noqa: BLE001
                     pass
             raise
-        # Сначала выравнивание, затем точка выравнивания — иначе ACAD сбросит её.
-        text.Alignment = AC_ALIGNMENT_MIDDLE_CENTER
-        text.TextAlignmentPoint = _variant_point(item.point)
-        text.Rotation = item.rotation
         return text
 
     def _add_corrected_street_text(
@@ -3328,13 +3562,13 @@ class AcadBuilder:
             runs.append(" {\\C1;[-" + escape(item.correction_deleted) + "]}")
         entity = _com_retry(model_space.AddMText, _variant_point(item.point), 0.0, ''.join(runs))
         try:
-            entity.StyleName = style
-            entity.Height = float(item.height if item.height is not None else default_height)
-            entity.Layer = layer
-            entity.AttachmentPoint = 5  # acAttachmentPointMiddleCenter
-            entity.InsertionPoint = _variant_point(item.point)
-            entity.Rotation = item.rotation
-            if str(entity.Layer).casefold() != layer.casefold():
+            _com_setattr(entity, "StyleName", style)
+            _com_setattr(entity, "Height", float(item.height if item.height is not None else default_height))
+            _com_setattr(entity, "Layer", layer)
+            _com_setattr(entity, "AttachmentPoint", 5)  # acAttachmentPointMiddleCenter
+            _com_setattr(entity, "InsertionPoint", _variant_point(item.point))
+            _com_setattr(entity, "Rotation", item.rotation)
+            if str(_com_getattr(entity, "Layer")).casefold() != layer.casefold():
                 raise ValueError("AutoCAD не сохранил слой текста")
         except Exception:
             try:
@@ -3479,8 +3713,21 @@ class AcadBuilder:
             # Если в AutoCAD открыта вкладка листа (PaperSpace, ActiveSpace == 0),
             # переключаемся в ModelSpace (1), чтобы ZoomExtents показал нарисованный контур.
             try:
-                if getattr(doc, "ActiveSpace", 1) == 0 and not getattr(doc, "MSpace", False):
-                    doc.ActiveSpace = 1
+                try:
+                    active_space = _com_getattr(doc, "ActiveSpace", attempts=4, delay=0.4)
+                except AttributeError as exc:
+                    if _is_transient_com_error(exc):
+                        raise
+                    active_space = 1
+                if active_space == 0:
+                    try:
+                        mspace = _com_getattr(doc, "MSpace", attempts=3, delay=0.3)
+                    except AttributeError as exc:
+                        if _is_transient_com_error(exc):
+                            raise
+                        mspace = False
+                    if not mspace:
+                        _com_setattr(doc, "ActiveSpace", 1, attempts=4, delay=0.4)
             except Exception:  # noqa: BLE001
                 warnings.append(
                     "активен лист PaperSpace — переключитесь на вкладку Model в AutoCAD"
@@ -3502,8 +3749,10 @@ class AcadBuilder:
             draft_text_style = None
             if geo.print_draft:
                 try:
-                    doc.Layers.Item(PRINT_STREET_LAYER)
-                except Exception:  # noqa: BLE001 - слоя нет, создадим ниже
+                    _, existing_letter = _com_collection_item(doc, "Layers", PRINT_STREET_LAYER)
+                except Exception:  # noqa: BLE001
+                    existing_letter = None
+                if existing_letter is None:
                     warnings.append(
                         f"Слой {PRINT_STREET_LAYER} отсутствовал и создан для названий улиц черновика; "
                         "проверьте его цвет по шаблону заказчика"
@@ -3615,6 +3864,7 @@ class AcadBuilder:
                     line_ent = self._add_survey_line(
                         model_space, b_line, layer, color,
                         linetype="ByLayer" if on_street else "Continuous",
+                        warnings=warnings,
                     )
                     created_boundary_lines += 1
                     if primary_entity is None:
@@ -3679,7 +3929,7 @@ class AcadBuilder:
                         # 24.11.2026): цвет слоя в шаблоне может быть красным.
                         # В исправленных MTEXT красные вставки \C1 не трогаем.
                         try:
-                            entity.Color = STREET_NAME_TEXT_COLOR
+                            _com_setattr(entity, "Color", STREET_NAME_TEXT_COLOR)
                         except Exception:  # noqa: BLE001
                             warnings.append(
                                 f"не удалось задать белый цвет названия улицы «{item.text}»")
@@ -3715,13 +3965,13 @@ class AcadBuilder:
                         leader = None
                         try:
                             mtext = _com_retry(model_space.AddMText, _variant_point(note.text_point), 0.0, note.text)
-                            mtext.Layer = warning_layer
-                            mtext.Color = 7
-                            mtext.Height = note.height
-                            mtext.AttachmentPoint = note.attachment
-                            mtext.InsertionPoint = _variant_point(note.text_point)
+                            _com_setattr(mtext, "Layer", warning_layer)
+                            _com_setattr(mtext, "Color", 7)
+                            _com_setattr(mtext, "Height", note.height)
+                            _com_setattr(mtext, "AttachmentPoint", note.attachment)
+                            _com_setattr(mtext, "InsertionPoint", _variant_point(note.text_point))
                             try:
-                                mtext.StyleName = style
+                                _com_setattr(mtext, "StyleName", style)
                             except Exception:  # noqa: BLE001 - остаётся стиль AutoCAD
                                 pass
                             spec = FeatureLabelItem(
@@ -3730,7 +3980,7 @@ class AcadBuilder:
                                 leader_points=[note.tip, note.text_point],
                             )
                             leader, warning, _attached = self._add_leader(model_space, spec, mtext, warning_layer)
-                            leader.Color = 7
+                            _com_setattr(leader, "Color", 7)
                             callout_count += 1
                             if warning:
                                 warnings.append(f"пометка стороны #{note.side_index + 1}: {warning}")
@@ -3752,7 +4002,7 @@ class AcadBuilder:
                     zoomed = True
                 except Exception:  # noqa: BLE001 - зум не критичен
                     try:
-                        doc.SendCommand("_.ZOOM\n_E\n")
+                        _com_retry(doc.SendCommand, "_.ZOOM\n_E\n")
                         zoomed = True
                     except Exception:  # noqa: BLE001
                         warnings.append("не удалось выполнить Zoom Extents")
@@ -3769,7 +4019,7 @@ class AcadBuilder:
             handle: str | None = None
             try:
                 if primary_entity is not None:
-                    handle = str(primary_entity.Handle)
+                    handle = str(_com_getattr(primary_entity, "Handle"))
             except Exception:  # noqa: BLE001
                 pass
 
@@ -4405,15 +4655,15 @@ class AcadBuilder:
         point = _variant_point(item.point)
         mtext = _com_retry(model_space.AddMText, point, 0.0, item.mtext_string)
         try:
-            mtext.StyleName = style
+            _com_setattr(mtext, "StyleName", style)
         except Exception:  # noqa: BLE001
             pass
-        mtext.Height = float(item.height)
+        _com_setattr(mtext, "Height", float(item.height))
         # Сначала точка привязки, затем точка вставки: смена привязки сдвигает вставку.
-        mtext.AttachmentPoint = int(item.attachment)
-        mtext.InsertionPoint = _variant_point(item.point)
-        mtext.Rotation = float(item.rotation)
-        mtext.Layer = layer
+        _com_setattr(mtext, "AttachmentPoint", int(item.attachment))
+        _com_setattr(mtext, "InsertionPoint", _variant_point(item.point))
+        _com_setattr(mtext, "Rotation", float(item.rotation))
+        _com_setattr(mtext, "Layer", layer)
         return mtext
 
     def _feature_label_text_mode(
@@ -4577,9 +4827,9 @@ class AcadBuilder:
                         leader.ArrowheadSize = first / arrows / scale
                 except Exception:  # noqa: BLE001 - свойства недоступны
                     pass
-            leader.Layer = layer
+            _com_setattr(leader, "Layer", layer)
             try:
-                leader.Update()
+                _com_retry(leader.Update, attempts=3, delay=0.3)
             except Exception:  # noqa: BLE001
                 pass
             if attach and not attached:
@@ -4619,7 +4869,7 @@ class AcadBuilder:
                 polyline.SetBulge(index, value)
         except Exception:  # noqa: BLE001
             pass
-        polyline.Layer = layer
+        _com_setattr(polyline, "Layer", layer)
         if use_leader:
             warning = (
                 "AutoCAD не создал объект Leader (AddLeader) — выноска начерчена "

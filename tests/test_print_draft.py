@@ -983,3 +983,138 @@ def test_print_draft_shift_is_informational_note_and_summary_reports_draft_heigh
     summary = result.summary()
     assert "высота текста 2.000 (улицы 4.0, примечания 1.6)" in summary
     assert "• Черновик на +1000 по X" in summary
+
+
+def test_draw_plan_retries_addline_layer_and_busy_layers_and_textstyles(fake_autocad, monkeypatch):
+    """Живой сбой 383 Ridgewood (v5.57):
+    1) Property 'AddLine.Layer' can not be set. на свежесозданной линии;
+    2) (-2147418111, 'Вызов был отклонен.') на doc.Layers и doc.Layers.Item;
+    3) (-2147418111, 'Вызов был отклонен.') на doc.TextStyles / TextStyles.Item('LETTER').
+    Все три транзиентных отказа должны пережидаться и не срывать чертёж.
+    """
+    monkeypatch.setattr(module.time, "sleep", lambda _s: None)
+    plan = _plan("lot72_render_e600.txt")
+    builder, doc = fake_autocad(plan)
+    orig_add_line = doc.ModelSpace.AddLine
+
+    class _FlakyLayerLine:
+        def __init__(self, inner):
+            self._inner = inner
+            self._layer_failures = 2
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def __setattr__(self, name, value):
+            if name in ("_inner", "_layer_failures"):
+                object.__setattr__(self, name, value)
+                return
+            if name == "Layer" and self._layer_failures > 0:
+                self._layer_failures -= 1
+                raise AttributeError("Property 'AddLine.Layer' can not be set.")
+            setattr(self._inner, name, value)
+
+    def add_line_with_flaky_first(*args):
+        ent = orig_add_line(*args)
+        return _FlakyLayerLine(ent)
+
+    doc.ModelSpace.AddLine = add_line_with_flaky_first
+
+    class _BusyDoc:
+        def __init__(self, real):
+            self._real = real
+            self._layers_reject = 2
+            self._styles_reject = 2
+            self._letter_reject = 1
+
+        @property
+        def Layers(self):
+            if self._layers_reject > 0:
+                self._layers_reject -= 1
+                raise RuntimeError("(-2147418111, 'Вызов был отклонен.', None, None)")
+            real_layers = self._real.Layers
+            orig_item = real_layers.Item
+
+            class _BusyLayers:
+                def __init__(self, outer):
+                    self._outer = outer
+
+                def Item(self, key):
+                    if self._outer._letter_reject > 0 and key == "PL":
+                        self._outer._letter_reject -= 1
+                        raise RuntimeError("(-2147418111, 'Вызов был отклонен.', None, None)")
+                    return orig_item(key)
+
+                def __getattr__(self, attr):
+                    return getattr(real_layers, attr)
+
+            return _BusyLayers(self)
+
+        @property
+        def TextStyles(self):
+            if self._styles_reject > 0:
+                self._styles_reject -= 1
+                raise RuntimeError("(-2147418111, 'Вызов был отклонен.', None, None)")
+            return self._real.TextStyles
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    builder._doc = _BusyDoc(doc)
+    result = builder.draw_plan(plan)
+    assert result.boundary_line_count == len(plan.boundary_lines)
+    assert result.layers["property_line"] == "PL"
+    assert all(line.Layer in ("PL", "M-ROW-LINE") for line in doc.ModelSpace.lines)
+
+
+def test_failed_addline_layer_deletes_unlayered_orphan(fake_autocad, monkeypatch):
+    """Если .Layer так и не удалось выставить после всех повторов, бесслойный отрезок удаляется."""
+    monkeypatch.setattr(module.time, "sleep", lambda _s: None)
+    plan = _plan("lot72_render_e600.txt")
+    builder, doc = fake_autocad(plan)
+    deleted = []
+
+    class _DeadLine:
+        Layer = "0"
+        def __setattr__(self, name, value):
+            if name == "Layer":
+                raise AttributeError("Property 'AddLine.Layer' can not be set.")
+            object.__setattr__(self, name, value)
+
+        def Delete(self):
+            deleted.append(True)
+
+    doc.ModelSpace.AddLine = lambda *args: _DeadLine()
+    with pytest.raises(module.AcadDrawError, match="AddLine.Layer"):
+        builder._add_line(doc.ModelSpace, plan.boundary_lines[0], "PL")
+    assert deleted == [True]
+
+
+def test_wait_document_ready_polls_until_new_doc_collections_respond():
+    class _WarmingDoc:
+        def __init__(self):
+            self.calls = 0
+
+        @property
+        def ModelSpace(self):
+            self.calls += 1
+            if self.calls < 3:
+                raise RuntimeError("(-2147418111, 'Вызов был отклонен.', None, None)")
+            return object()
+
+        @property
+        def Layers(self):
+            class _C:
+                Count = 2
+            return _C()
+
+        @property
+        def TextStyles(self):
+            class _C:
+                Count = 1
+            return _C()
+
+    doc = _WarmingDoc()
+    module.wait_document_ready(doc, attempts=5, delay=0.01, sleep=lambda _s: None)
+    assert doc.calls == 3
+

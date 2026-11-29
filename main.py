@@ -3873,19 +3873,21 @@ class SurveyApp(ctk.CTk):
 
         Открытый DWG не требуется: чистый AutoCAD без документов — обычное
         состояние перед заданием, новый документ создаётся в нём самом.
-        Создание — с повтором при занятости (add_new_document): между
-        заданиями AutoCAD ещё закрывает предыдущий документ и отклоняет
-        вызовы, а мгновенный отказ губил всё задание (ночь 24–25.11.2026).
+        Создание — с повтором при занятости (add_new_document) и ожиданием
+        готовности документа (ModelSpace/Layers/TextStyles): между заданиями и
+        в первые секунды после Documents.Add() AutoCAD отклоняет вызовы (-2147418111).
         """
+        from acad_builder import _com_retry, _com_setattr, wait_document_ready
         builder = AcadBuilder(self.config_data)
         app = builder.connect_app()
         doc = add_new_document(app)
+        wait_document_ready(doc)
         try:
-            doc.SetVariable("INSUNITS", 2)  # футы, как ждут координаты схемы
+            _com_retry(doc.SetVariable, "INSUNITS", 2)  # футы, как ждут координаты схемы
         except Exception:  # noqa: BLE001
             pass
         try:
-            app.ActiveDocument = doc
+            _com_setattr(app, "ActiveDocument", doc)
         except Exception:  # noqa: BLE001 - Add обычно и так активирует документ
             pass
         return doc

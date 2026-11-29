@@ -44,3 +44,35 @@ def describe_failure(kind: str) -> str:
             'provider_refusal': 'отказ модели', 'empty_response': 'пустой ответ модели',
             'invalid_provider_response': 'неверный формат ответа провайдера',
             'other': 'причину определить не удалось'}.get(kind, 'причину определить не удалось')
+
+
+_KNOWN_CODE_LABELS: dict[str, str] = {
+    'api_key_missing': 'не найден или не разблокирован ключ API',
+    'provider_key_unavailable': 'не найден или не разблокирован ключ провайдера',
+    'invalid_provider_endpoint': 'некорректный адрес провайдера',
+    'provider_or_model_unavailable': 'не выбран провайдер или модель',
+    'unsupported_provider': 'неподдерживаемый провайдер',
+    'model_missing': 'не выбрана модель',
+    'invalid_vision_reserve': 'некорректные настройки резервной Vision-модели',
+    'invalid_image_limit': 'некорректный лимит изображений модели',
+    'offline_cache_unavailable': 'подходящий офлайн-кэш не найден',
+    'multiple_description_disabled': 'многодокументный режим отключён',
+}
+
+
+def safe_exception_reason(exc: BaseException) -> str:
+    """Short, secret-free diagnostic label for logs/UI (never exception text or HTTP bodies)."""
+    kind = classify_exception(exc)
+    if kind != 'other':
+        return describe_failure(kind)
+    raw = exc.args[0] if len(exc.args) == 1 and isinstance(exc.args[0], str) else ''
+    if raw in _KNOWN_CODE_LABELS:
+        return _KNOWN_CODE_LABELS[raw]
+    if isinstance(exc, FileNotFoundError):
+        return 'файл не найден'
+    if isinstance(exc, PermissionError):
+        return 'нет доступа к файлу'
+    if isinstance(exc, OSError):
+        return f'ошибка файла ({type(exc).__name__})'
+    return type(exc).__name__
+

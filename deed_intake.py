@@ -160,6 +160,7 @@ def make_downloader(
     should_stop: StopCheck | None = None,
     watch_timeout: float | None = None,
     fail_dir: str | Path | None = None,
+    ui_doctor=None,
 ):
     """
     Загрузчик по лестнице; при поддержке Windows безопасно нажимает Ctrl+S в
@@ -182,11 +183,22 @@ def make_downloader(
             options["auto_save"] = auto_save
         if watch_timeout is not None:
             options["watch_timeout"] = float(watch_timeout)  # «долгая капча»: 300 вместо 45
+        if ui_doctor is not None:
+            options["ui_doctor"] = ui_doctor
         shot_dir = Path(fail_dir) if fail_dir is not None else Path(destination).parent
         options["fail_dir"] = shot_dir
 
         def doctor(endorsement_id: int | str) -> None:
-            rcclerk.browser_doctor(endorsement_id, folder=shot_dir, emit=progress)
+            pinned = None
+            handle_fn = getattr(auto_save, "window_handle", None)
+            if callable(handle_fn):
+                try:
+                    pinned = handle_fn(endorsement_id)
+                except Exception:  # noqa: BLE001
+                    pinned = None
+            rcclerk.browser_doctor(
+                endorsement_id, folder=shot_dir, emit=progress, target_handle=pinned,
+            )
 
         options["prompt_operator"] = doctor
         return rcclerk.download_with_fallback(row.endorsement_id, destination, **options)
@@ -203,6 +215,8 @@ def make_acris_downloader(
     warmup_url: str | None = None,
     crfn_opener=None,
     download_wait_sec: float | None = None,
+    fail_dir: str | Path | None = None,
+    ui_doctor=None,
 ):
     """
     Загрузчик ACRIS: читалка в настоящем браузере (дискета Save → OK),
@@ -229,6 +243,10 @@ def make_acris_downloader(
             options["warmup_url"] = warmup_url
         if download_wait_sec is not None:
             options["download_wait_sec"] = float(download_wait_sec)  # «долгая капча»: 300 вместо 45
+        if fail_dir is not None:
+            options["fail_dir"] = fail_dir
+        if ui_doctor is not None:
+            options["ui_doctor"] = ui_doctor
         endorsement = str(row.endorsement_id or "").strip()
         if endorsement.isdigit() and len(endorsement) == 16:
             return download_it(
@@ -308,6 +326,7 @@ def collect_deeds(
     on_record: Callable[[deed_store.StoredDeed], None] | None = None,
     pdf_wait_sec: float | None = None,
     include_our: bool = True,
+    ui_doctor=None,
 ) -> IntakeOutcome:
     """
     Собирает описания нашего участка и соседей в ``folder`` (по умолчанию
@@ -348,6 +367,7 @@ def collect_deeds(
             ocr_dpi=ocr_dpi, downloads_dir=downloads_dir, page_finder=page_finder,
             search_pages=search_pages, progress=progress, should_stop=should_stop,
             on_record=on_record, pdf_wait_sec=pdf_wait_sec, include_our=include_our,
+            ui_doctor=ui_doctor,
         )
     code = acris_borough_code(borough)
     if code is None:
@@ -364,6 +384,7 @@ def collect_deeds(
         ocr_dpi=ocr_dpi, page_finder=page_finder,
         search_pages=search_pages, progress=progress, should_stop=should_stop,
         on_record=on_record, pdf_wait_sec=pdf_wait_sec, include_our=include_our,
+        ui_doctor=ui_doctor,
     )
 
 
@@ -389,6 +410,7 @@ def _collect_deeds_richmond(
     on_record: Callable[[deed_store.StoredDeed], None] | None = None,
     pdf_wait_sec: float | None = None,
     include_our: bool = True,
+    ui_doctor=None,
 ) -> IntakeOutcome:
     """Проход по Richmond County Clerk (Staten Island) — первый настроенный вариант."""
     neighbour_lots = parse_lot_list(neighbours)
@@ -399,7 +421,7 @@ def _collect_deeds_richmond(
     download = downloader or make_downloader(
         auto_save=auto_save, downloads_dir=downloads_dir, base_url=base_url,
         progress=progress, should_stop=should_stop, watch_timeout=pdf_wait_sec,
-        fail_dir=target_dir,
+        fail_dir=target_dir, ui_doctor=ui_doctor,
     )
     find_pages = page_finder or (
         lambda pdf: _default_page_finder(pdf, dpi=ocr_dpi, progress=progress)
@@ -552,6 +574,7 @@ def _collect_deeds_acris(
     on_record: Callable[[deed_store.StoredDeed], None] | None = None,
     pdf_wait_sec: float | None = None,
     include_our: bool = True,
+    ui_doctor=None,
 ) -> IntakeOutcome:
     """
     Проход по ACRIS (Manhattan, Bronx, Brooklyn, Queens).
@@ -638,6 +661,7 @@ def _collect_deeds_acris(
             acris_browser.open_document_image(
                 crfn, code, block_no, lot_value,
                 progress=progress, should_stop=should_stop, fail_dir=target_dir,
+                **({"ui_doctor": ui_doctor} if ui_doctor is not None else {}),
             )
             return acris_viewer.download_pdf_via_viewer(
                 acris.search_page_url(), destination, already_open=True, **options,
@@ -647,6 +671,7 @@ def _collect_deeds_acris(
             downloads_dir=downloads_dir, progress=progress, should_stop=should_stop,
             warmup_url=acris.search_form_url(code, block_no, lot_value),
             crfn_opener=crfn_opener, download_wait_sec=pdf_wait_sec,
+            fail_dir=target_dir, ui_doctor=ui_doctor,
         )
         for clerk_row, tag in chosen:
             check_stop()

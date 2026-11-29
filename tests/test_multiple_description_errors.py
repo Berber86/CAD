@@ -3,7 +3,9 @@ import httpx
 import openai
 import pytest
 
-from multiple_description_errors import ProviderResponseError, classify_exception, describe_failure
+from multiple_description_errors import (
+    ProviderResponseError, classify_exception, describe_failure, safe_exception_reason,
+)
 
 
 class Status(Exception):
@@ -29,3 +31,14 @@ def test_classify_is_explicit_and_never_reveals_raw_content(exc, kind):
 def test_unknown_diagnostic_cannot_be_rendered_as_user_text():
     assert 'SECRET' not in describe_failure('SECRET')
     assert describe_failure('http_401') == 'HTTP 401'
+
+
+def test_safe_exception_reason_never_leaks_secret_messages():
+    assert safe_exception_reason(Status(502)) == 'HTTP 502'
+    assert safe_exception_reason(TimeoutError('SECRET token')) == 'тайм-аут'
+    assert safe_exception_reason(ValueError('SECRET key=xyz')) == 'ValueError'
+    assert 'SECRET' not in safe_exception_reason(OSError('SECRET path/to/secret'))
+    assert 'не найден или не разблокирован ключ провайдера' in safe_exception_reason(
+        RuntimeError('provider_key_unavailable')
+    )
+

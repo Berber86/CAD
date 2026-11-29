@@ -19,15 +19,21 @@ from typing import Callable, Optional, Sequence
 
 PENDING_PREFIX = "tsai_step0_"
 VK_CONTROL = 0x11
+VK_MENU = 0x12
 VK_S = 0x53
 VK_RETURN = 0x0D
 VK_ESCAPE = 0x1B
+VK_BACK = 0x08
 VK_TAB = 0x09
+VK_HOME = 0x24
+VK_LEFT = 0x25
+VK_UP = 0x26
 VK_DOWN = 0x28
 VK_A = 0x41
 VK_T = 0x54
 VK_L = 0x4C
 VK_DELETE = 0x2E
+VK_F5 = 0x74
 KEYEVENTF_KEYUP = 0x0002
 MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
@@ -1265,6 +1271,56 @@ def press_ctrl_a() -> bool:
     return _press_ctrl_combo(VK_A)
 
 
+def double_click_browser_window(
+    handle: int, x: int, y: int, *, verify_active_after: bool = True,
+) -> bool:
+    """Double-click inside the currently foreground supported browser window."""
+    if not click_browser_window(handle, x, y, verify_active_after=verify_active_after):
+        return False
+    time.sleep(0.06)
+    return click_browser_window(handle, x, y, verify_active_after=verify_active_after)
+
+
+def _press_alt_combo(vk: int) -> bool:
+    if _user32() is None:
+        return False
+    try:
+        _key(VK_MENU, up=False)
+        time.sleep(0.015)
+        _key(int(vk), up=False)
+        time.sleep(0.015)
+        _key(int(vk), up=True)
+        time.sleep(0.015)
+        _key(VK_MENU, up=True)
+        time.sleep(0.025)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def press_named_key(name: str) -> bool:
+    """Нажимает одну разрешённую безопасную клавишу/комбинацию (для ИИ-доктора)."""
+    canonical = str(name or "").strip().lower()
+    mapping = {
+        "enter": press_enter,
+        "escape": press_escape,
+        "tab": lambda: press_key(VK_TAB),
+        "f5": lambda: press_key(VK_F5),
+        "backspace": lambda: press_key(VK_BACK),
+        "down": lambda: press_key(VK_DOWN),
+        "up": lambda: press_key(VK_UP),
+        "home": lambda: press_key(VK_HOME),
+        "delete": lambda: press_key(VK_DELETE),
+        "ctrl+s": press_ctrl_s,
+        "ctrl+a": press_ctrl_a,
+        "ctrl+l": press_ctrl_l,
+        "ctrl+t": press_ctrl_t,
+        "alt+left": lambda: _press_alt_combo(VK_LEFT),
+    }
+    fn = mapping.get(canonical)
+    return bool(fn()) if fn is not None else False
+
+
 def type_text(text: str) -> bool:
     """Посимвольный ввод Unicode-текста (keybd_event для <=0xFF, SendInput для >0xFF).
 
@@ -2311,7 +2367,20 @@ def auto_save_hook(
     def note(endorsement_id: int | str) -> str:
         return state.get(str(endorsement_id), "состояние не записано")
 
+    def window_handle(endorsement_id: int | str) -> Optional[int]:
+        handle = target_handles.get(str(endorsement_id))
+        return int(handle) if handle is not None else None
+
+    def reset_retry(endorsement_id: int | str) -> None:
+        """Сбрасывает флаг попытки Ctrl+S перед второй волной после ИИ-доктора."""
+        key = str(endorsement_id)
+        attempted_pdf.discard(key)
+        attempted_blind.discard(key)
+        ready_since.pop(key, None)
+
     attempt.before_open = before_open  # type: ignore[attr-defined]
     attempt.cleanup = cleanup  # type: ignore[attr-defined]
     attempt.state = note  # type: ignore[attr-defined]
+    attempt.window_handle = window_handle  # type: ignore[attr-defined]
+    attempt.reset_retry = reset_retry  # type: ignore[attr-defined]
     return attempt

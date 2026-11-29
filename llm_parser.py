@@ -472,6 +472,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "deed_intake": {
         "preferred_browser": "auto",
+        "ai_doctor_enabled": True,
     },
 }
 

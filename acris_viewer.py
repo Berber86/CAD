@@ -324,6 +324,8 @@ def download_pdf_via_viewer(
     progress: Progress | None = None,
     should_stop: StopCheck | None = None,
     shot_fn: Optional[Callable[[int, Path], str]] = None,
+    fail_dir: str | Path | None = None,
+    ui_doctor: Optional[Callable[..., Any]] = None,
 ) -> tuple[Path, str]:
     """
     Скачивает PDF одного документа читалкой: дискета → OK → «Загрузки».
@@ -348,6 +350,7 @@ def download_pdf_via_viewer(
     target = Path(destination)
     target.parent.mkdir(parents=True, exist_ok=True)
     folder = Path(downloads_dir) if downloads_dir is not None else rcclerk.default_downloads_dir()
+    artifact_dir = Path(fail_dir) if fail_dir is not None else target.parent
 
     def say(message: str) -> None:
         if progress is not None:
@@ -463,6 +466,53 @@ def download_pdf_via_viewer(
         except _ViewerUnavailable:
             return False
 
+    def call_ui_doctor(symptom: str, *, goal: str, verify_fn):
+        if ui_doctor is None:
+            return None
+        hwnd = window.handle if window is not None else None
+        if hwnd is None:
+            picked = _pick_window(windows_fn, active_fn)
+            if picked is not None:
+                hwnd = picked.handle
+        try:
+            return ui_doctor(
+                stage="acris_viewer",
+                item_id=Path(url).name or "acris",
+                hwnd=hwnd,
+                folder=artifact_dir,
+                goal=goal,
+                symptom=symptom,
+                verify_fn=verify_fn,
+            )
+        except rcclerk.DownloadStopped:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if "DoctorStopped" in type(exc).__name__:
+                raise rcclerk.DownloadStopped(str(exc) or "остановлено пользователем") from exc
+            return None
+
+    def pdf_or_save_dialog():
+        found_pdf = find_pdf_fn(folder, since=since)
+        if found_pdf is not None:
+            return ("pdf", Path(found_pdf))
+        if window is not None and browser_save.available():
+            try:
+                browser_save.confirm_open_save_dialog(window.handle)
+            except Exception:  # noqa: BLE001
+                pass
+            found_pdf = find_pdf_fn(folder, since=since)
+            if found_pdf is not None:
+                return ("pdf", Path(found_pdf))
+        if window is not None:
+            try:
+                current = capture_rows(window.handle)
+                ok_row_now = ok_button(current)
+                if ok_row_now is not None:
+                    return ("ok", ok_row_now)
+            except _ViewerUnavailable:
+                pass
+        return None
+
     if already_open:
         say("читалка уже открыта кликом из результатов — жду живую страницу документа…")
         rows = wait_healthy()
@@ -480,6 +530,23 @@ def download_pdf_via_viewer(
             pass
         wait_for(screen_has_rows, 25.0)
         rows = open_and_wait(url)
+    if (not rows or window is None) and ui_doctor is not None:
+        doc_res = call_ui_doctor(
+            symptom=(
+                f"читалка показала ошибку ({probe_state['last_error']})"
+                if probe_state["last_error"]
+                else "читалка ACRIS не загрузилась за отведённое время"
+            ),
+            goal=(
+                "Открыть живую читалку ACRIS в окне браузера (должны отображаться DOCUMENT ID, "
+                "масштаб документа и дискета Save, без баннеров или HTTP-ошибок)."
+            ),
+            verify_fn=probe_viewer,
+        )
+        if doc_res is not None and getattr(doc_res, "resolved", False) and getattr(doc_res, "verify_result", None):
+            rows = doc_res.verify_result
+        elif doc_res is not None and getattr(doc_res, "acted", False):
+            rows = wait_for(probe_viewer, 10.0) or rows
     if not rows or window is None:
         if probe_state["last_error"]:
             raise manual_http_error(str(probe_state["last_error"]))
@@ -488,10 +555,35 @@ def download_pdf_via_viewer(
 
     bounds = bounds_fn(window.handle)
     point = save_button_point(rows)
-    if bounds is None or point is None:
-        raise manual("не нашёл на экране тулбар читалки с дискетой.")
-    if not click(window.handle, bounds[0] + point[0], bounds[1] + point[1]):
-        raise manual("не удалось нажать дискету в окне браузера.")
+    clicked_save = bool(bounds is not None and point is not None and click(window.handle, bounds[0] + point[0], bounds[1] + point[1]))
+    fast_ok_deadline: Optional[float] = None
+    skip_save_dialog = False
+    if not clicked_save:
+        if ui_doctor is not None:
+            doc_res = call_ui_doctor(
+                symptom=(
+                    "не нашёл на экране тулбар читалки с дискетой."
+                    if (bounds is None or point is None)
+                    else "не удалось нажать дискету в окне браузера."
+                ),
+                goal="Нажать кнопку дискеты (Save) в читалке ACRIS и подтвердить сохранение (OK), чтобы скачать PDF в «Загрузки».",
+                verify_fn=pdf_or_save_dialog,
+            )
+            verified = getattr(doc_res, "verify_result", None) if doc_res is not None else None
+            if getattr(doc_res, "resolved", False) and isinstance(verified, tuple):
+                if verified[0] == "pdf":
+                    shutil.copyfile(verified[1], target)
+                    say(f"файл взят из загрузок (после ИИ-доктора): {Path(verified[1]).name}")
+                    return target, "browser"
+                if verified[0] == "ok":
+                    clicked_save = True
+                    skip_save_dialog = False
+            elif doc_res is not None and getattr(doc_res, "acted", False):
+                clicked_save = True
+        if not clicked_save:
+            if bounds is None or point is None:
+                raise manual("не нашёл на экране тулбар читалки с дискетой.")
+            raise manual("не удалось нажать дискету в окне браузера.")
 
     def dialog_ok() -> Optional[ScreenText]:
         try:
@@ -503,9 +595,8 @@ def download_pdf_via_viewer(
     # Быстрый путь после первого документа: место OK уже вычислено по первому
     # проходу. Не делаем снимок и OCR между дискетой и OK — просто выдерживаем
     # секунду, как предложил пользователь, и нажимаем запомненную точку.
-    fast_ok_deadline: Optional[float] = None
-    if _cached_ok_point(window, bounds, point) is not None:
-        say("диалог Save уже калиброван — через секунду нажму OK без промежуточного снимка")
+    if bounds is not None and point is not None and _cached_ok_point(window, bounds, point) is not None:
+        say("диалог Save уже калиброван — через секунду нажимаю OK без промежуточного снимка")
         check_stop()
         sleep(max(0.0, float(fast_ok_delay_sec)))
         check_stop()
@@ -519,16 +610,35 @@ def download_pdf_via_viewer(
 
     if fast_ok_deadline is None:
         ok_row = wait_for(dialog_ok, dialog_wait_sec)
-        if ok_row is None:
+        if ok_row is None and ui_doctor is not None:
+            doc_res = call_ui_doctor(
+                symptom="диалог Save после нажатия дискеты не появился.",
+                goal="Сохранить документ из читалки ACRIS (нажать Save/дискету и подтвердить OK), чтобы PDF попал в «Загрузки».",
+                verify_fn=pdf_or_save_dialog,
+            )
+            verified = getattr(doc_res, "verify_result", None) if doc_res is not None else None
+            if getattr(doc_res, "resolved", False) and isinstance(verified, tuple):
+                if verified[0] == "pdf":
+                    shutil.copyfile(verified[1], target)
+                    say(f"файл взят из загрузок (после ИИ-доктора): {Path(verified[1]).name}")
+                    return target, "browser"
+                if verified[0] == "ok":
+                    ok_row = verified[1]
+            elif doc_res is not None and getattr(doc_res, "acted", False):
+                # Доктор уже нажал OK / запустил скачивание — пропускаем ошибку диалога и идём ждать PDF
+                skip_save_dialog = True
+        if ok_row is None and not skip_save_dialog:
             raise manual("диалог Save после дискеты не появился.")
-        say("диалог Save на месте — нажимаю OK (All уже выбрано)")
-        ok_bounds = bounds_fn(window.handle)
-        if ok_bounds is None:
-            raise manual("окно браузера изменилось перед нажатием OK.")
-        _remember_ok_point(window, ok_bounds, point, ok_row.center)
-        ocx, ocy = ok_row.center
-        if not click(window.handle, ok_bounds[0] + ocx, ok_bounds[1] + ocy):
-            raise manual("не удалось нажать OK в диалоге Save.")
+        if ok_row is not None:
+            say("диалог Save на месте — нажимаю OK (All уже выбрано)")
+            ok_bounds = bounds_fn(window.handle)
+            if ok_bounds is None:
+                raise manual("окно браузера изменилось перед нажатием OK.")
+            if point is not None:
+                _remember_ok_point(window, ok_bounds, point, ok_row.center)
+            ocx, ocy = ok_row.center
+            if not click(window.handle, ok_bounds[0] + ocx, ok_bounds[1] + ocy):
+                raise manual("не удалось нажать OK в диалоге Save.")
     # Отсечка для «Загрузок» ставится после OK, а не до открытия читалки:
     # PDF предыдущего документа, оставшийся в папке, не должен приниматься
     # за результат этого клика. Секундный запас — на расхождение часов ФС.
@@ -594,13 +704,26 @@ def download_pdf_via_viewer(
         # Папка загрузок проверяется чаще, чем экран: это дешёвая файловая
         # проверка, а снимок+OCR здесь не нужны.
         sleep(max(0.05, min(float(poll_sec), 0.25)))
+    if found is None and ui_doctor is not None:
+        doc_res = call_ui_doctor(
+            symptom=f"после нажатия OK PDF не появился в «{folder}» за {int(download_wait_sec)} с.",
+            goal=(
+                "Довести сохранение PDF документа ACRIS до скачивания в «Загрузки» "
+                "(подтвердить диалог сохранения, нажать OK или разрешить загрузку)."
+            ),
+            verify_fn=lambda: find_pdf_fn(folder, since=since),
+        )
+        if doc_res is not None and getattr(doc_res, "resolved", False) and getattr(doc_res, "verify_result", None):
+            found = Path(doc_res.verify_result)
+        elif doc_res is not None and getattr(doc_res, "acted", False):
+            found = wait_for(lambda: find_pdf_fn(folder, since=since), 8.0)
     if found is None:
         # Аварийный снимок окна читалки в папку задания — почему PDF нет,
         # из одного текста не понять (см. CLERK_FAIL у Клерка).
         shot = ""
         if window is not None:
             try:
-                shot = (shot_fn or _default_timeout_shot)(window.handle, target.parent)
+                shot = (shot_fn or _default_timeout_shot)(window.handle, artifact_dir)
             except Exception:  # noqa: BLE001 - диагностика не ломает остановку
                 shot = ""
         if windows_fn is browser_save.list_windows and browser_save.available():

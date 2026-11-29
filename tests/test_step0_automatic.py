@@ -574,7 +574,57 @@ def test_two_phase_autoflow_never_logs_false_missing_our_or_mode_prompt(
 def test_autoflow_logs_stopped_when_multi_pdf_scene_fails(gui, tmp_path, monkeypatch):
     app, _calls = setup_app(gui, monkeypatch, tmp_path)
     app._step0_auto_stage = "parse"
-    app._handle_multi_pdf_done(None, app._source_signature(mode="📄 PDF"))
-    assert any("обработка PDF остановилась" in text for _lvl, text in app._step0_lines)
+    app._handle_multi_pdf_done(None, app._source_signature(mode="📄 PDF"), "Не удалось выполнить разбор (HTTP 502).")
+    assert any("обработка PDF остановилась" in text and "HTTP 502" in text for _lvl, text in app._step0_lines)
+
+
+def test_auto_2ft_threshold_triggers_our_old_and_restores_backup_if_our_old_gives_no_contour(
+        gui, tmp_path, monkeypatch):
+    """2.3: При невязке OUR NEW > 2.0 ft запускается OUR OLD; если OUR OLD пустой — возвращается исходный контур, а при <= 2.0 ft OUR OLD не нужен."""
+    from test_multiple_description_parse import answer
+    from test_multiple_description_runtime import described
+
+    def gap_item(lot, gap_ft):
+        raw = described(lot, 55.42)
+        raw['data']['segments'][-1]['distance_ft'] = round(
+            raw['data']['segments'][-1]['distance_ft'] + gap_ft, 3
+        )
+        return raw
+
+    # Case 1: OUR NEW gap = 1.5 ft <= 2.0 ft -> OUR OLD fallback MUST NOT run.
+    app1, _ = setup_app(gui, monkeypatch, tmp_path / "case1",
+                        parse=lambda imgs, ctx: answer([gap_item(ctx.get("filename_lot") or "30", 1.5)]))
+    app1.step0_address_var.set("Staten Island test address")
+    app1.step0_folder_var.set(str(tmp_path / "case1" / "docs"))
+    fake_portal(app1, monkeypatch)
+    _collect_spy(gui, monkeypatch, tmp_path / "case1", [])
+    app1._start_step0_auto()
+    app1._finish_step0_portal_lookup("ok", parcel(gui))
+    wait_all(app1)
+    assert not app1._step0_our_old_tried
+    assert {item.path.name for item in app1.pdf_set} == {"OUR LOT 32 NEW.pdf", "LOT 30 NEW.pdf"}
+
+    # Case 2: OUR NEW gap = 2.5 ft > 2.0 ft AND OUR OLD returns empty -> OUR NEW contour is preserved!
+    parse_calls = []
+    def parse_gap_then_empty(imgs, ctx):
+        parse_calls.append(ctx.get("filename_lot"))
+        if len(parse_calls) == 1:
+            return answer([gap_item("32", 2.5)], complete=True)
+        if len(parse_calls) == 2:
+            return answer([described("30", 55.42)], complete=True)
+        return answer([], complete=True)  # OUR OLD has no descriptions!
+
+    app2, _ = setup_app(gui, monkeypatch, tmp_path / "case2", parse=parse_gap_then_empty)
+    app2.step0_address_var.set("Staten Island test address")
+    app2.step0_folder_var.set(str(tmp_path / "case2" / "docs"))
+    fake_portal(app2, monkeypatch)
+    _collect_spy(gui, monkeypatch, tmp_path / "case2", [])
+    app2._start_step0_auto()
+    app2._finish_step0_portal_lookup("ok", parcel(gui))
+    wait_all(app2)
+    assert app2._step0_our_old_tried
+    assert len(app2._scene_plans()) == 2
+    assert any("OUR OLD не дал контура" in text for _lvl, text in app2._step0_lines)
+
 
 

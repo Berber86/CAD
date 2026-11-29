@@ -5,18 +5,22 @@ resolves the provider. This module does not run requests on import.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dc_replace
+import math
 from pathlib import Path
+import re
 from typing import Any, Callable, Mapping, Sequence
 
 import file_metadata
 import legal_page_search
+import llm_parser as lp
 import lot_identity
+import street_names
 from multiple_description_cancel import check
 from multiple_description_progress import emit, page_list
 import multiple_description_cache as cache
 from llm_parser import render_pdf_pages_base64
-from multiple_description_parse import MAX_IMAGES, Attempt, PageImage, ParseDisabled, ParseResult, parse_pages
+from multiple_description_parse import DescriptionItem, MAX_IMAGES, Attempt, PageImage, ParseDisabled, ParseResult, parse_pages
 
 
 class VisionUnavailable(RuntimeError):
@@ -124,16 +128,269 @@ def _candidate_windows(candidates: Sequence[int], limit: int, *, max_windows: in
     return windows
 
 
-def _item_dedup_key(item: DescriptionItem) -> tuple[Any, ...]:
-    desc = item.data
-    lot = lot_identity.canonical(getattr(desc, 'lot_number', '') or '')
-    segs = tuple(
-        (round(float(s.vector[0]), 2), round(float(s.vector[1]), 2), round(float(s.distance_ft), 2))
-        for s in (getattr(desc, 'segments', None) or ())
+def _norm_street(value: Any) -> str:
+    return ' '.join(str(value or '').upper().split())
+
+
+def _streets_compatible(first: str | None, second: str | None, *, require_nonempty: bool) -> bool:
+    a, b = _norm_street(first), _norm_street(second)
+    if not a or not b:
+        return not require_nonempty
+    return a == b or street_names.scene_street_match(a, b)
+
+
+def _segments_match(a: DescriptionItem, b: DescriptionItem, *, same_lot: bool) -> bool:
+    segs_a = getattr(a.data, 'segments', None) or ()
+    segs_b = getattr(b.data, 'segments', None) or ()
+    if not segs_a or not segs_b:
+        return False
+    if len(segs_a) != len(segs_b):
+        shorter, longer = (a, b) if len(segs_a) < len(segs_b) else (b, a)
+        shorter_segs = getattr(shorter.data, 'segments', None) or ()
+        longer_segs = getattr(longer.data, 'segments', None) or ()
+        min_prefix = 1 if same_lot else 2
+        if shorter.complete or len(shorter_segs) < min_prefix:
+            return False
+        segs_a, segs_b = shorter_segs, longer_segs[:len(shorter_segs)]
+    return all(
+        math.hypot(float(sa.vector[0]) - float(sb.vector[0]), float(sa.vector[1]) - float(sb.vector[1])) <= 0.05
+        and abs(float(sa.distance_ft) - float(sb.distance_ft)) <= 0.05
+        for sa, sb in zip(segs_a, segs_b)
     )
-    dist = round(float(getattr(desc, 'distance_to_corner_ft', 0.0) or 0.0), 2)
-    street = ' '.join(str(getattr(desc, 'main_street', '') or '').upper().split())
-    return (lot, street, dist, segs)
+
+
+def _same_description_in_pdf(a: DescriptionItem, b: DescriptionItem) -> bool:
+    """True when two descriptions in the same PDF represent the same parcel."""
+    lot_a = lot_identity.canonical(getattr(a.data, 'lot_number', '') or '')
+    lot_b = lot_identity.canonical(getattr(b.data, 'lot_number', '') or '')
+    if lot_a and lot_b and lot_a != lot_b:
+        return False
+    same_lot = bool(lot_a and lot_a == lot_b)
+    if not _segments_match(a, b, same_lot=same_lot):
+        return False
+    min_segs = min(len(getattr(a.data, 'segments', None) or ()),
+                   len(getattr(b.data, 'segments', None) or ()))
+    if not _streets_compatible(getattr(a.data, 'main_street', None),
+                               getattr(b.data, 'main_street', None),
+                               require_nonempty=not (same_lot or min_segs >= 3)):
+        return False
+    cross_a = _norm_street(getattr(a.data, 'cross_street', None))
+    cross_b = _norm_street(getattr(b.data, 'cross_street', None))
+    if (cross_a and cross_b and not same_lot and cross_a != cross_b
+            and not street_names.scene_street_match(cross_a, cross_b)):
+        return False
+    dist_a = float(getattr(a.data, 'distance_to_corner_ft', 0.0) or 0.0)
+    dist_b = float(getattr(b.data, 'distance_to_corner_ft', 0.0) or 0.0)
+    if abs(dist_a - dist_b) <= 0.05:
+        return True
+    return same_lot and min(dist_a, dist_b) <= 1e-6
+
+
+def _closure_gap(item: DescriptionItem) -> float:
+    segs = getattr(item.data, 'segments', None) or ()
+    dx = sum(float(s.vector[0]) for s in segs)
+    dy = sum(float(s.vector[1]) for s in segs)
+    return math.hypot(dx, dy)
+
+
+def _item_richness(item: DescriptionItem) -> tuple[Any, ...]:
+    d = item.data
+    return (
+        1 if item.complete else 0,
+        len(getattr(d, 'segments', None) or ()),
+        1 if getattr(d, 'corner_to_pob_bearing', None) is not None else 0,
+        1 if getattr(d, 'lot_number', None) else 0,
+        1 if getattr(d, 'cross_street', None) else 0,
+        1 if getattr(d, 'main_street', None) else 0,
+        1 if getattr(d, 'main_street_note', None) else 0,
+        1 if getattr(d, 'front_segment_index', None) is not None else 0,
+        1 if float(getattr(d, 'distance_to_corner_ft', 0.0) or 0.0) > 1e-6 else 0,
+        -_closure_gap(item),
+    )
+
+
+def deduplicate_items(items: Sequence[DescriptionItem]) -> tuple[DescriptionItem, ...]:
+    """Collapse repeated descriptions of the same parcel within a single PDF."""
+    deduped: list[DescriptionItem] = []
+    for item in items:
+        match_idx = next(
+            (idx for idx, existing in enumerate(deduped) if _same_description_in_pdf(existing, item)),
+            None,
+        )
+        if match_idx is None:
+            deduped.append(item)
+        elif _item_richness(item) > _item_richness(deduped[match_idx]):
+            deduped[match_idx] = item
+    return tuple(deduped)
+
+
+def deduplicate_parse_result(result: ParseResult) -> ParseResult:
+    if len(result.items) <= 1:
+        return result
+    deduped = deduplicate_items(result.items)
+    if len(deduped) == len(result.items) and all(a is b for a, b in zip(deduped, result.items)):
+        return result
+    return dc_replace(result, items=deduped)
+
+
+_POB_BLOCK_RE = re.compile(r'(?i)(?=\b(?:BEGINNING|COMMENCING)\s+(?:at|on)\b)')
+
+
+def _safe_local_pdf_text(path: str | Path, pages: Sequence[int] | None = None, *, max_chars: int = 120_000) -> str:
+    """Best-effort local text layer read for post-parse tie/width hints; never sent to any LLM."""
+    try:
+        import pymupdf
+
+        target = Path(path)
+        if not target.is_file():
+            return ''
+        parts: list[str] = []
+        total = 0
+        with pymupdf.open(target) as doc:
+            if doc.needs_pass:
+                return ''
+            indices = [p - 1 for p in pages if isinstance(p, int) and 1 <= p <= len(doc)] if pages else list(range(len(doc)))
+            for idx in indices:
+                txt = str(doc[idx].get_text('text') or '')
+                if txt.strip():
+                    parts.append(txt)
+                    total += len(txt)
+                    if total >= max_chars:
+                        break
+        return '\n'.join(parts)[:max_chars]
+    except Exception:  # noqa: BLE001
+        return ''
+
+
+def matching_lot_pob_hint(desc: Any, source_text: str) -> tuple[str | None, Any]:
+    """Safely match local PDF text for one parcel's corner->POB direction / explicit tie."""
+    dist = float(getattr(desc, 'distance_to_corner_ft', 0.0) or 0.0)
+    if dist <= 1e-6 or not source_text or not source_text.strip():
+        return None, None
+    try:
+        blocks = [b.strip() for b in _POB_BLOCK_RE.split(source_text) if b and b.strip()]
+        if not blocks:
+            blocks = [source_text]
+        street_tokens = [
+            tok for tok in re.findall(r'[A-Z0-9]+', str(getattr(desc, 'main_street', '') or '').upper())
+            if len(tok) >= 3 and tok not in {'AVE', 'AVENUE', 'ST', 'STREET', 'RD', 'ROAD', 'BLVD', 'LN', 'LANE', 'DR', 'DRIVE', 'PL', 'PLACE', 'CT', 'COURT'}
+        ]
+        dist_tol = max(0.5, 0.02 * dist)
+        found: list[tuple[str | None, Any]] = []
+        for block in blocks:
+            if street_tokens and not any(tok in block.upper() for tok in street_tokens):
+                continue
+            preamble, lot_body = lp._split_preamble_and_body(block)
+            nums = [float(m.replace(',', '')) for m in re.findall(r'\b(\d[\d,]*(?:\.\d+)?)\s*(?:feet|ft|\')\b', f'{preamble} {lot_body[:500]}', re.IGNORECASE)]
+            if len(blocks) > 1 and not any(abs(val - dist) <= dist_tol for val in nums):
+                continue
+            pob_dir, explicit_tie = lp._extract_pob_tie_hint(
+                preamble=preamble, lot_body=lot_body, distance_to_corner=dist,
+            )
+            if pob_dir is not None or explicit_tie is not None:
+                found.append((pob_dir, explicit_tie))
+        if not found:
+            return None, None
+        dirs = {d for d, _ in found if d is not None}
+        ties = [t for _, t in found if t is not None]
+        if len(dirs) > 1:
+            return None, None
+        chosen_dir = next(iter(dirs), None)
+        chosen_tie = ties[0] if len(ties) == 1 else None
+        return chosen_dir, chosen_tie
+    except Exception:  # noqa: BLE001
+        return None, None
+
+
+def repair_description_item(item: DescriptionItem, *, source_text: str = '') -> tuple[DescriptionItem, list[str]]:
+    """Apply safe, deterministic geometry & street repairs without altering printed numbers arbitrarily.
+
+    Keeps ``corner_to_pob_bearing=None`` untouched when absent in the parse so
+    downstream anchor logic never mistakes an inferred tie for a confirmed tie.
+    """
+    notes: list[str] = []
+    model = item.data.model_copy(deep=True)
+    updates: dict[str, Any] = {}
+
+    segs = list(getattr(model, 'segments', ()) or ())
+    f_idx = getattr(model, 'front_segment_index', None)
+    if f_idx is not None and 0 <= f_idx < len(segs):
+        c_note = str(getattr(segs[f_idx], 'course_note', '') or '').upper()
+        if 'PARALLEL WITH' in c_note or 'AT RIGHT ANGLES' in c_note:
+            updates['front_segment_index'] = None
+            notes.append('индекс фасада указывал на относительную тыльную/боковую границу — пересчитан по геометрии')
+
+    if (getattr(model, 'cross_street_side_index', None) is not None
+            and float(getattr(model, 'distance_to_corner_ft', 0.0) or 0.0) > 0.5):
+        updates['cross_street_side_index'] = None
+
+    eff_front = updates.get('front_segment_index', model.front_segment_index)
+    eff_cross = updates.get('cross_street_side_index', model.cross_street_side_index)
+    if item.complete and len(segs) >= 3:
+        repaired_segs, old_to_new, typo_notes = lp._detect_and_repair_obvious_typos(
+            segs,
+            front_segment_index=eff_front,
+            cross_street_side_index=eff_cross,
+            from_vision=True,
+            auto_apply=False,
+            unanimous_llm_passes=0,
+        )
+        if typo_notes:
+            updates['segments'] = repaired_segs
+            if old_to_new is not None:
+                if eff_front is not None and eff_front in old_to_new:
+                    updates['front_segment_index'] = old_to_new[eff_front]
+                if eff_cross is not None and eff_cross in old_to_new:
+                    updates['cross_street_side_index'] = old_to_new[eff_cross]
+            notes.extend(typo_notes)
+
+    if updates:
+        model = model.model_copy(update=updates)
+
+    if source_text and source_text.strip():
+        try:
+            model = lp._ensure_street_width(model, source_text)
+        except Exception:  # noqa: BLE001
+            pass
+
+    if model.corner_to_pob_bearing is not None and float(model.distance_to_corner_ft or 0.0) > 1e-6 and model.segments:
+        try:
+            pob_dir, explicit_tie = matching_lot_pob_hint(model, source_text)
+            expected_tie = lp.infer_corner_to_pob_bearing(
+                model.segments,
+                distance_to_corner_ft=model.distance_to_corner_ft,
+                front_segment_index=model.front_segment_index,
+                front_side=model.front_side,
+                pob_direction=pob_dir,
+                explicit_tie_segment=explicit_tie,
+            )
+            if expected_tie is not None:
+                cur_tie = model.corner_to_pob_bearing
+                if ('segments' in updates or 'front_segment_index' in updates
+                        or ((pob_dir is not None or explicit_tie is not None)
+                            and lp._angle_diff_deg(cur_tie.azimuth_deg, expected_tie.azimuth_deg) > 120.0)):
+                    model = model.model_copy(update={'corner_to_pob_bearing': expected_tie})
+                    if not ('segments' in updates or 'front_segment_index' in updates):
+                        notes.append('развёрнут румб привязки corner_to_pob_bearing по направлению от угла к POB')
+            model, tie_note = lp.align_corner_tie_to_street(model)
+            if tie_note:
+                notes.append(tie_note)
+        except Exception:  # noqa: BLE001
+            pass
+
+    return DescriptionItem(model, item.complete), notes
+
+
+def repair_parse_result(result: ParseResult, *, source_text: str = '') -> tuple[ParseResult, list[str]]:
+    if not result.items:
+        return result, []
+    repaired_items: list[DescriptionItem] = []
+    all_notes: list[str] = []
+    for item in result.items:
+        repaired_item, item_notes = repair_description_item(item, source_text=source_text)
+        repaired_items.append(repaired_item)
+        all_notes.extend(item_notes)
+    return dc_replace(result, items=tuple(repaired_items)), all_notes
 
 
 def _merge_window_results(
@@ -142,18 +399,7 @@ def _merge_window_results(
     coverage_complete: bool,
     render_errors: Sequence[int],
 ) -> ParseResult:
-    deduped: list[DescriptionItem] = []
-    seen_pos: dict[tuple[Any, ...], int] = {}
-    for w_res in window_results:
-        for item in w_res.items:
-            key = _item_dedup_key(item)
-            if key in seen_pos:
-                idx = seen_pos[key]
-                if item.complete and not deduped[idx].complete:
-                    deduped[idx] = item
-            else:
-                seen_pos[key] = len(deduped)
-                deduped.append(item)
+    deduped = deduplicate_items([item for w_res in window_results for item in w_res.items])
     parsed_pages = tuple(sorted({p for r in window_results for p in r.pages}))
     unparsed_pages = tuple(n for n in candidates if n not in parsed_pages)
     attempts = tuple(a for r in window_results for a in r.attempts)
@@ -168,7 +414,7 @@ def _merge_window_results(
     )
     errors = [r.error for r in window_results if r.error]
     return ParseResult(
-        items=tuple(deduped),
+        items=deduped,
         pages=parsed_pages,
         unparsed_pages=unparsed_pages,
         complete=all_complete,
@@ -293,8 +539,9 @@ def parse_pdf(
                             or data[0].startswith('data:image/jpeg;base64,'))):
                 raise ValueError('invalid page image')
             rendered_by_num[n] = PageImage(n, data[0])
-        except Exception:
+        except Exception as exc:
             errors.append(n)
+            emit(progress, f"Разбор: страница {n} не подготовлена ({type(exc).__name__}).")
     check(current)
     if file_metadata._digest(path) != search['pdf_sha256']:
         raise cache.CacheError('PDF changed while rendering; parse not started.')
@@ -302,6 +549,7 @@ def parse_pdf(
         cache.record_failure(path, search['pdf_sha256'], reason='images_unavailable', pages=candidates)
         return PipelineResult(search, None, 'images_unavailable', False, None, portal_lot, tuple(errors))
 
+    local_text = _safe_local_pdf_text(path, target_numbers)
     settings = {'format': fmt, 'dpi': render_dpi, 'max_side_px': render_max_side,
                 'rotation_deg': 0, 'enhance_scan': bool(enhance_scan), 'render_strategy': 'one-page-v1'}
 
@@ -319,16 +567,30 @@ def parse_pdf(
         if saved is not None:
             emit(progress, "Разбор: использован сохранённый результат, новый запрос не отправлялся.")
             result, original_portal_lot = saved
+            result = deduplicate_parse_result(result)
+            result, repair_notes = repair_parse_result(result, source_text=local_text)
+            for note in repair_notes:
+                emit(progress, f"Разбор: {note}.")
             return PipelineResult(search, result, 'parsed', True, original_portal_lot, portal_lot, tuple(errors))
-        result = parse_pages(config, pages, candidate_pages=candidates, image_limit=image_limit,
-                             filename_lot=lot_identity.lot_from_filename(path), portal_lot=portal_lot,
-                             search_complete=complete, send=send, choose=choose, current_job=current, progress=progress)
+        raw_result = parse_pages(config, pages, candidate_pages=candidates, image_limit=image_limit,
+                                 filename_lot=lot_identity.lot_from_filename(path), portal_lot=portal_lot,
+                                 search_complete=complete, send=send, choose=choose, current_job=current, progress=progress)
         check(current)
+        result = deduplicate_parse_result(raw_result)
+        if len(result.items) < len(raw_result.items):
+            emit(progress, f"Разбор: удалены дубликаты одного участка в PDF ({len(raw_result.items)} → {len(result.items)}).")
+        result, repair_notes = repair_parse_result(result, source_text=local_text)
+        for note in repair_notes:
+            emit(progress, f"Разбор: {note}.")
         cache.save_result(path, context, result, portal_lot=portal_lot)
         if not result.items and not force_parse:
             fallback = cache.load_latest_complete(path)
             if fallback is not None:
                 restored, original_portal_lot = fallback
+                restored = deduplicate_parse_result(restored)
+                restored, repair_notes = repair_parse_result(restored, source_text=local_text)
+                for note in repair_notes:
+                    emit(progress, f"Разбор: {note}.")
                 emit(progress, "Разбор: свежий запрос не удался — использовано ранее сохранённое "
                                "полное описание этого PDF; сверьте его перед использованием.")
                 return PipelineResult(search, restored, 'parsed', True, original_portal_lot,
@@ -369,10 +631,17 @@ def parse_pdf(
             cache.save_result(path, win_context, w_res, portal_lot=portal_lot)
         window_results.append(w_res)
     merged = _merge_window_results(candidates, window_results, bool(search['coverage_complete']), errors)
+    merged, repair_notes = repair_parse_result(merged, source_text=local_text)
+    for note in repair_notes:
+        emit(progress, f"Разбор: {note}.")
     if not merged.items and not force_parse:
         fallback = cache.load_latest_complete(path)
         if fallback is not None:
             restored, original_portal_lot = fallback
+            restored = deduplicate_parse_result(restored)
+            restored, repair_notes = repair_parse_result(restored, source_text=local_text)
+            for note in repair_notes:
+                emit(progress, f"Разбор: {note}.")
             emit(progress, "Разбор: свежий запрос не удался — использовано ранее сохранённое "
                            "полное описание этого PDF; сверьте его перед использованием.")
             return PipelineResult(search, restored, 'parsed', True, original_portal_lot,

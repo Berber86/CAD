@@ -1037,7 +1037,8 @@
   },
   "deed_intake": {
     "preferred_browser": "auto",
-    "comment": "Шаг 0: preferred_browser ('auto', 'chrome', 'edge', 'yandex', 'firefox', 'brave', 'opera') задаёт приоритетный браузер для NYC Portal, ACRIS и Клерка; в Windows Ctrl+S отправляется однократно только окну поддерживаемого браузера после загрузки PDF, не во время Cloudflare"
+    "ai_doctor_enabled": true,
+    "comment": "Шаг 0: preferred_browser ('auto', 'chrome', 'edge', 'yandex', 'firefox', 'brave', 'opera') задаёт приоритетный браузер для NYC Portal, ACRIS и Клерка; ai_doctor_enabled включает ИИ-доктора браузера (Hydra gpt-6-luna, reasoning medium, до 2 раундов) в автопотоке"
   },
   "telemetry": {
     "enabled": true,

@@ -24,6 +24,7 @@ import multiple_description_pipeline as pipeline
 import multiple_description_transport as transport
 import multiple_description_drawing as drawing
 import multiple_description_cache as cache
+import multiple_description_errors as md_errors
 import file_metadata
 from multiple_description_cancel import Cancelled, check
 from multiple_description_progress import emit
@@ -359,6 +360,7 @@ def _process_batch_file(job: FileJob, index: int, total: int | None, cfg: Mappin
                         send: Callable[..., Any], choose: Callable[..., Any] | None,
                         search_send: Callable[..., Any] | None,
                         search_base_url: str, force_parse: bool,
+                        key_secret: str = '',
                         current: Callable[[], bool],
                         detail: Callable[[str], None] | None) -> tuple[FileResult, list[drawing.DescriptionSource], list[bool]]:
     if not current():
@@ -382,7 +384,7 @@ def _process_batch_file(job: FileJob, index: int, total: int | None, cfg: Mappin
         hydra_url = target.base_url or hydra_url
     else:
         try:
-            h_target = provider_target(cfg, 'hydra', legal_page_search.HYDRA_FALLBACK_MODEL)
+            h_target = provider_target(cfg, 'hydra', legal_page_search.HYDRA_FALLBACK_MODEL, key_secret=key_secret)
             hydra_key = h_target.api_key
             hydra_url = h_target.base_url or hydra_url
         except RuntimeUnavailable:
@@ -404,8 +406,9 @@ def _process_batch_file(job: FileJob, index: int, total: int | None, cfg: Mappin
                                     force_parse=force_parse, current=current, progress=detail)
     except Cancelled as exc:
         raise _BatchCancelled from exc
-    except Exception:
-        emit(detail, "Файл: обработка не завершена; подробности ответа не записываются.")
+    except Exception as exc:
+        reason = md_errors.safe_exception_reason(exc)
+        emit(detail, f"Файл {job.path.name}: обработка не завершена ({reason}); подробности ответа не записываются.")
         # Never persist raw provider errors or sensitive text in diagnostics.
         try:
             cache.record_failure(job.path, file_metadata._digest(job.path), reason='processing_failed', pages=[])
@@ -417,7 +420,10 @@ def _process_batch_file(job: FileJob, index: int, total: int | None, cfg: Mappin
     status_text = {'parsed': 'разбор выполнен', 'no_candidates': 'описания поиском не найдены',
                    'search_incomplete': 'поиск неполный', 'images_unavailable': 'страницы недоступны',
                    'parse_failed': 'разбор не выполнен'}
-    emit(detail, f"Файл: {status_text.get(result.status, 'неизвестное состояние')}, "
+    err_note = ''
+    if result.status != 'parsed' and result.parse is not None and result.parse.error:
+        err_note = f" ({md_errors.describe_failure(result.parse.error)})"
+    emit(detail, f"Файл: {status_text.get(result.status, 'неизвестное состояние')}{err_note}, "
                  f"описаний {len(result.parse.items) if result.parse else 0}.")
     file_result = FileResult(job, result, result.status)
     if result.parse is None:
@@ -451,6 +457,9 @@ def _finish_batch(files: list[FileResult], sources: list[drawing.DescriptionSour
     emit(detail, f"Подготовка схемы: описаний {len(sources)}.")
     scene, paired = _plan_with_auto_rows(AcadBuilder(dict(cfg)), sources, eligible=source_complete, scale=scale)
     emit(detail, f"Схема подготовлена: контуров {len(scene.plans)}, ошибок построения {len(scene.failures)}.")
+    for failure in scene.failures:
+        emit(detail, f"План #{failure.description_index + 1} ({Path(failure.source).name}): "
+                     f"не удалось построить контур ({failure.reason}).")
     if paired:
         emit(detail, f"Геометрически сопоставлено пар участков: {paired}.")
     unlocated = sum(not entry.placement_known for entry in scene.plans)
@@ -492,6 +501,7 @@ def _run_batch_jobs(jobs: Iterable[FileJob], total: int | None, cfg: Mapping[str
                     search_send: Callable[..., Any] | None = None,
                     search_base_url: str = legal_page_search.BASE_URL, scale: float = 16.0,
                     force_parse: bool = False,
+                    key_secret: str = '',
                     current: Callable[[], bool] = lambda: True,
                     progress: Callable[[int, int], None] | None = None,
                     detail: Callable[[str], None] | None = None) -> BatchResult:
@@ -508,7 +518,7 @@ def _run_batch_jobs(jobs: Iterable[FileJob], total: int | None, cfg: Mapping[str
                 job, index, total, cfg, target=target, search_api_key=search_api_key,
                 send=send, choose=choose, search_send=search_send,
                 search_base_url=search_base_url, force_parse=force_parse,
-                current=current, detail=detail)
+                key_secret=key_secret, current=current, detail=detail)
             files.append(file_result)
             sources.extend(file_sources)
             source_complete.extend(file_complete)
@@ -523,6 +533,7 @@ def run_batch(jobs: Sequence[FileJob], cfg: Mapping[str, Any], *, target: Resolv
               search_send: Callable[..., Any] | None = None,
               search_base_url: str = legal_page_search.BASE_URL, scale: float = 16.0,
               force_parse: bool = False,
+              key_secret: str = '',
               current: Callable[[], bool] = lambda: True,
               progress: Callable[[int, int], None] | None = None,
               detail: Callable[[str], None] | None = None) -> BatchResult:
@@ -530,8 +541,8 @@ def run_batch(jobs: Sequence[FileJob], cfg: Mapping[str, Any], *, target: Resolv
     return _run_batch_jobs(jobs, len(jobs), cfg, target=target, search_api_key=search_api_key,
                            send=send, choose=choose, search_send=search_send,
                            search_base_url=search_base_url, scale=scale,
-                           force_parse=force_parse, current=current,
-                           progress=progress, detail=detail)
+                           force_parse=force_parse, key_secret=key_secret,
+                           current=current, progress=progress, detail=detail)
 
 
 def run_batch_streaming(jobs: Iterable[FileJob], cfg: Mapping[str, Any], *, target: ResolvedTarget,
@@ -539,6 +550,7 @@ def run_batch_streaming(jobs: Iterable[FileJob], cfg: Mapping[str, Any], *, targ
                         search_send: Callable[..., Any] | None = None,
                         search_base_url: str = legal_page_search.BASE_URL, scale: float = 16.0,
                         force_parse: bool = False,
+                        key_secret: str = '',
                         current: Callable[[], bool] = lambda: True,
                         detail: Callable[[str], None] | None = None) -> BatchResult:
     """Process jobs as an iterator yields them; plan the scene after it ends.
@@ -550,7 +562,8 @@ def run_batch_streaming(jobs: Iterable[FileJob], cfg: Mapping[str, Any], *, targ
     return _run_batch_jobs(jobs, None, cfg, target=target, search_api_key=search_api_key,
                            send=send, choose=choose, search_send=search_send,
                            search_base_url=search_base_url, scale=scale,
-                           force_parse=force_parse, current=current, detail=detail)
+                           force_parse=force_parse, key_secret=key_secret,
+                           current=current, detail=detail)
 
 
 def _make_callbacks(target: ResolvedTarget, cfg: Mapping[str, Any], client: Any,
@@ -631,6 +644,8 @@ def restore_cached_batch(job: FileJob, cfg: Mapping[str, Any], *, scale: float =
     if loaded is None:
         raise RuntimeUnavailable('offline_cache_unavailable')
     parsed, context = loaded
+    parsed = pipeline.deduplicate_parse_result(parsed)
+    parsed, _ = pipeline.repair_parse_result(parsed, source_text=pipeline._safe_local_pdf_text(job.path))
     sources = [drawing.DescriptionSource(job.path, job.is_main, item, anchor_for(job.path, item))
                for item in parsed.items]
     scene, _ = _plan_with_auto_rows(AcadBuilder(dict(cfg)), sources, scale=scale)

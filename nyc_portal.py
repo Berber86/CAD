@@ -793,10 +793,56 @@ def _crop_tax_map(source: str | Path, rows: Sequence[ScreenText], destination: s
     return target
 
 
+def _capture_card_and_crop(
+    window: browser_save.BrowserWindow,
+    rows: Sequence[ScreenText],
+    map_path: Path,
+    progress: Progress | None,
+    *,
+    details_vision: Callable[[Path], tuple[str, str, str]] | None,
+) -> PortalCapture:
+    """Финальный шаг карточки: зум карты, обрезка правой части и чтение BBL."""
+    _zoom_out_map_pane(window.handle)
+    details_source = "ocr"
+    with tempfile.TemporaryDirectory(prefix="tsai_pip_final_") as directory:
+        full_capture = Path(directory) / "portal_full.png"
+        left_capture = Path(directory) / "card_left.png"
+        _save_window_capture(window.handle, full_capture)
+        _crop_tax_map(full_capture, rows, map_path, min_left_fraction=0.5)
+        from PIL import Image  # noqa: PLC0415
+        with Image.open(full_capture) as image:
+            width, height = image.size
+            image.crop((0, 0, width // 2, height)).convert("RGB").save(left_capture, format="PNG")
+        try:
+            details_rows = _screen_ocr(left_capture)
+        except Exception as exc:  # noqa: BLE001 - локальный OCR сломался; допустим один Vision fallback
+            details_rows = None
+            ocr_error = str(exc)
+        else:
+            _reject_challenge(details_rows)
+            ocr_error = ""
+        try:
+            if details_rows is None:
+                raise PortalLookupError(f"Локальный OCR не смог прочитать карточку: {ocr_error}")
+            block, lot, borough = _extract_portal_details(details_rows)
+            if borough not in BOROUGH_NAMES:
+                raise PortalLookupError("Локальный OCR не смог уверенно прочитать Borough на карточке.")
+        except PortalLookupError as exc:
+            if details_vision is None:
+                raise PortalLookupError(f"{exc} Не настроена помощь Vision для карточки.") from exc
+            _focus(window.handle)  # не отправлять карточку при обнаруженной CAPTCHA
+            if progress:
+                progress("локальный OCR не прочитал карточку: один запрос Vision с левой половиной снимка (возможны персональные данные)")
+            block, lot, borough = details_vision(left_capture)
+            details_source = "vision"
+    return PortalCapture(block, lot, borough, map_path, details_source)
+
+
 def _drive_portal(
     address: str, map_path: Path, progress: Progress | None = None, *, fast_mode: bool = False,
     fast_pause_sec: float = FAST_SCREEN_CHECK_PAUSE_SEC, optimal_mode: bool = False,
     details_vision: Callable[[Path], tuple[str, str, str]] | None = None,
+    ui_doctor: Callable[..., Any] | None = None,
 ) -> PortalCapture:
     """
     Use the current browser window to select an address and retain a map-only crop.
@@ -829,6 +875,61 @@ def _drive_portal(
             optimal_mode=optimal_mode, details_vision=details_vision,
         )
     except (PortalLookupError, _ScreenNotFound) as exc:
+        if ui_doctor is not None and not getattr(exc, "skip_failure_shot", False):
+            def verify_portal():
+                _focus(window.handle)
+                with tempfile.TemporaryDirectory(prefix="tsai_pip_doc_") as directory:
+                    shot_p = Path(directory) / "screen.png"
+                    _save_window_capture(window.handle, shot_p)
+                    rows_now = _screen_ocr(shot_p)
+                if _challenge_visible(rows_now):
+                    return None
+                if _contains(rows_now, "Find Another Property"):
+                    return ("card", rows_now)
+                if _contains(rows_now, "Enter an Address") or _contains(rows_now, "Select"):
+                    return ("form", rows_now)
+                return None
+
+            try:
+                doc_res = ui_doctor(
+                    stage="nyc_portal",
+                    item_id=address,
+                    hwnd=window.handle,
+                    folder=map_path.parent,
+                    goal=(
+                        f"В NYC Property Information Portal найти адрес {address!r} и открыть "
+                        "карточку объекта (Find Another Property, Borough, Block, Lot, карта)."
+                    ),
+                    symptom=str(exc),
+                    verify_fn=verify_portal,
+                )
+            except Exception as doc_exc:  # noqa: BLE001
+                if "DoctorStopped" in type(doc_exc).__name__:
+                    err = PortalLookupError("Поиск остановлен пользователем.")
+                    err.skip_failure_shot = True  # type: ignore[attr-defined]
+                    raise err from doc_exc
+                doc_res = None
+            if doc_res is not None:
+                verified = getattr(doc_res, "verify_result", None)
+                try:
+                    if getattr(doc_res, "resolved", False) and isinstance(verified, tuple) and verified[0] == "card":
+                        if progress:
+                            progress("ИИ-доктор довёл портал до карточки объекта — снимаю карту и BBL")
+                        return _capture_card_and_crop(
+                            window, verified[1], map_path, progress, details_vision=details_vision,
+                        )
+                    if getattr(doc_res, "acted", False) or (
+                        getattr(doc_res, "resolved", False) and isinstance(verified, tuple) and verified[0] == "form"
+                    ):
+                        if progress:
+                            progress("ИИ-доктор поправил окно портала — повторяю поиск адреса")
+                        return _drive_portal_rest(
+                            address, map_path, progress, window=window, warmup=warmup,
+                            fast_mode=fast_mode, fast_pause_sec=fast_pause_sec,
+                            optimal_mode=optimal_mode, details_vision=details_vision,
+                        )
+                except (PortalLookupError, _ScreenNotFound) as retry_exc:
+                    exc = retry_exc
         # «Чёрный ящик»: любой сбой портала оставляет снимок экрана в папке
         # задания и человеческий текст вместо технического _ScreenNotFound.
         shot = "" if getattr(exc, "skip_failure_shot", False) else (
@@ -1444,6 +1545,7 @@ def lookup_parcel(
     fast_pause_sec: float = FAST_SCREEN_CHECK_PAUSE_SEC,
     optimal_mode: bool = False,
     on_identified: Callable[[PortalCapture], None] | None = None,
+    ui_doctor: Callable[..., Any] | None = None,
 ) -> ParcelLookup:
     """Read BBL locally (or one card Vision fallback), then ask Vision about map neighbours.
 
@@ -1480,6 +1582,8 @@ def lookup_parcel(
         driver_options["optimal_mode"] = True
     if not fast_mode:
         driver_options["details_vision"] = read_details_vision
+    if ui_doctor is not None:
+        driver_options["ui_doctor"] = ui_doctor
     capture = _drive_portal(clean_address, map_path, progress, **driver_options)
     if on_identified is not None:
         # BBL уже известен: вызывающий может качать наш участок, пока

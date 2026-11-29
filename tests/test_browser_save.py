@@ -1493,7 +1493,56 @@ def test_hook_does_not_blind_save_while_vscms_viewer_url_still_loading(tmp_path,
     assert actions == [("viewer — Яндекс\xa0Браузер", True)]
 
 
+def test_pick_browser_window_and_maximize_ignore_save_dialogs(monkeypatch):
+    """Регрессия 3890#: диалог 'Сохранение' процесса msedge.exe не выбирается окном браузера и не разворачивается."""
+    save_dlg = BrowserWindow(20, "Сохранение", "msedge.exe", r"C:\Edge\msedge.exe")
+    edge_tab = BrowserWindow(10, "New Tab - Microsoft Edge", "msedge.exe", r"C:\Edge\msedge.exe")
+
+    picked = browser_save.pick_browser_window(
+        [save_dlg, edge_tab], active_handle=20, preferred="edge",
+    )
+    assert picked == edge_tab
+    assert browser_save.pick_browser_window([save_dlg], active_handle=20, preferred="edge") is None
+    assert browser_save.find_pdf_browser_window([save_dlg], require_title=False) is None
+
+    monkeypatch.setattr(browser_save, "list_windows", lambda: [save_dlg, edge_tab])
+    shown: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        browser_save,
+        "_user32",
+        lambda: type("U", (), {
+            "ShowWindow": staticmethod(lambda h, c: shown.append((h, c)) or True),
+            "GetForegroundWindow": staticmethod(lambda: 10),
+        })(),
+    )
+    assert browser_save.maximize_browser_window(20) is False
+    assert shown == []
 
 
+def test_dismiss_stale_save_dialogs_sends_second_escape_when_dialog_lingers():
+    """Если первый Esc закрыл только выпадающий список в 'Сохранение', второй Esc закрывает сам диалог."""
+    save_dlg = BrowserWindow(20, "Сохранение", "msedge.exe", r"C:\Edge\msedge.exe")
+    edge_tab = BrowserWindow(10, "New Tab - Microsoft Edge", "msedge.exe", r"C:\Edge\msedge.exe")
+    state = {"open": True, "esc_calls": 0}
+
+    def list_fn():
+        return [save_dlg, edge_tab] if state["open"] else [edge_tab]
+
+    def esc():
+        state["esc_calls"] += 1
+        if state["esc_calls"] >= 2:
+            state["open"] = False
+        return True
+
+    closed = browser_save.dismiss_stale_save_dialogs(
+        preferred="edge",
+        windows_fn=list_fn,
+        foreground_fn=lambda h: h == 20,
+        press_escape_fn=esc,
+        sleep=lambda _s: None,
+    )
+    assert closed == 1
+    assert state["esc_calls"] == 2
+    assert state["open"] is False
 
 

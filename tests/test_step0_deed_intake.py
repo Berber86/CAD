@@ -1038,3 +1038,31 @@ def test_download_with_fallback_calls_auto_save_cleanup_after_failure_shot(tmp_p
         ("cleanup", "2559052"),
     ]
 
+
+def test_download_with_fallback_calls_cleanup_on_browser_success(tmp_path):
+    """После скачивания PDF из браузера закрываем возможный запоздавший диалог 'Сохранение (1)'."""
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    timeline: list[str] = []
+
+    def hook(_eid):
+        return None
+
+    hook.before_open = lambda eid: timeline.append(f"before:{eid}")
+    hook.cleanup = lambda eid: timeline.append(f"cleanup:{eid}")
+
+    def open_and_download(_url):
+        (downloads / "RCC-229472-287469-15613.pdf").write_bytes(b"%PDF-1.7 rcc")
+
+    out, rung = rcclerk.download_with_fallback(
+        "287469", tmp_path / "out.pdf",
+        opener=lambda request, timeout=0: _Response(b"<html>Just a moment...</html>", "text/html"),
+        open_browser=open_and_download,
+        downloads_dir=downloads, watch_timeout=0.5, poll=0.02,
+        auto_save=hook,
+    )
+    assert rung == "browser"
+    assert out.read_bytes() == b"%PDF-1.7 rcc"
+    assert timeline == ["before:287469", "cleanup:287469"]
+
+

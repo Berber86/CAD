@@ -452,16 +452,24 @@ def _initial_screen(handle: int, *, address_region: tuple[float, float, float, f
 
 
 def _portal_window() -> browser_save.BrowserWindow:
+    preferred = browser_save.get_preferred_browser()
+    if browser_save.available():
+        dismiss = getattr(browser_save, "dismiss_stale_save_dialogs", None)
+        if callable(dismiss):
+            try:
+                dismiss(preferred=preferred)
+            except Exception:  # noqa: BLE001
+                pass
     windows = [
         window for window in browser_save.list_windows()
         if browser_save.is_supported_browser(window.executable, window.image_path)
+        and not browser_save.looks_like_save_dialog(window.title)
     ]
     if not windows:
         raise PortalLookupError(
             "Не найдено видимое окно поддерживаемого браузера. Откройте Chrome/Edge и повторите поиск."
         )
     active = browser_save.active_window_handle()
-    preferred = browser_save.get_preferred_browser()
     picked = browser_save.pick_browser_window(
         windows, active, preferred=preferred, title_marks=PORTAL_URL_MARKS, remember=True,
     )
@@ -573,8 +581,13 @@ def _challenge_visible(rows: Sequence[ScreenText]) -> bool:
 
 
 def _focus(handle: int) -> None:
-    window = next((w for w in browser_save.list_windows() if w.handle == handle), None)
-    if window is None or not browser_save.is_supported_browser(window.executable, window.image_path):
+    windows = browser_save.list_windows()
+    window = next((w for w in windows if w.handle == handle), None)
+    if (
+        window is None
+        or not browser_save.is_supported_browser(window.executable, window.image_path)
+        or browser_save.looks_like_save_dialog(window.title)
+    ):
         raise PortalLookupError(
             "Фокус больше не на выбранном поддерживаемом браузере; клавиатуру не трогаю."
         )
@@ -583,8 +596,24 @@ def _focus(handle: int) -> None:
     # foreground_is_acceptable() also allows an open <select> dropdown/autocomplete
     # popup owned by the same browser process to stay focused: forcing the parent
     # tab back to the foreground here would close that popup immediately.
-    if not browser_save.foreground(handle) or not browser_save.foreground_is_acceptable(handle):
-        raise PortalLookupError("Не удалось безопасно активировать окно NYC Portal.")
+    if browser_save.foreground(handle) and browser_save.foreground_is_acceptable(handle):
+        return
+    # Если активации помешал запоздавший модальный диалог «Сохранение» того же браузера,
+    # аккуратно закрываем его и повторяем попытку активации.
+    if browser_save.available() and any(
+        browser_save.looks_like_save_dialog(w.title)
+        and browser_save.is_supported_browser(w.executable, w.image_path)
+        for w in windows
+    ):
+        dismiss = getattr(browser_save, "dismiss_stale_save_dialogs", None)
+        if callable(dismiss):
+            try:
+                if dismiss(preferred=browser_save.get_preferred_browser()):
+                    if browser_save.foreground(handle) and browser_save.foreground_is_acceptable(handle):
+                        return
+            except Exception:  # noqa: BLE001
+                pass
+    raise PortalLookupError("Не удалось безопасно активировать окно NYC Portal.")
 
 
 def _click_row(handle: int, row: ScreenText) -> ScreenText:
@@ -1108,10 +1137,11 @@ def _drive_portal(
     if progress:
         progress("заранее готовлю локальный OCR параллельно с открытием портала")
     window = _portal_window()
+    active_window = window
     portal_state: dict[str, Any] = {"reached_form": False}
     try:
         return _drive_portal_rest(
-            address, map_path, progress, window=window, warmup=warmup,
+            address, map_path, progress, window=active_window, warmup=warmup,
             fast_mode=fast_mode, fast_pause_sec=fast_pause_sec,
             optimal_mode=optimal_mode, details_vision=details_vision,
             portal_state=portal_state,
@@ -1121,10 +1151,15 @@ def _drive_portal(
             reached_form_before_fail = bool(portal_state.get("reached_form"))
 
             def verify_portal():
-                _focus(window.handle)
+                nonlocal active_window
+                try:
+                    _focus(active_window.handle)
+                except PortalLookupError:
+                    active_window = _portal_window()
+                    _focus(active_window.handle)
                 with tempfile.TemporaryDirectory(prefix="tsai_pip_doc_") as directory:
                     shot_p = Path(directory) / "screen.png"
-                    _save_window_capture(window.handle, shot_p)
+                    _save_window_capture(active_window.handle, shot_p)
                     rows_now = _screen_ocr(shot_p)
                 if _challenge_visible(rows_now):
                     return None
@@ -1143,7 +1178,7 @@ def _drive_portal(
                 doc_res = ui_doctor(
                     stage="nyc_portal",
                     item_id=address,
-                    hwnd=window.handle,
+                    hwnd=active_window.handle,
                     folder=map_path.parent,
                     goal=(
                         f"В NYC Property Information Portal найти адрес {address!r} и открыть "
@@ -1170,7 +1205,7 @@ def _drive_portal(
                         if progress:
                             progress("ИИ-доктор довёл портал до карточки объекта — снимаю карту и BBL")
                         return _capture_card_and_crop(
-                            window, verified[1], map_path, progress, details_vision=details_vision,
+                            active_window, verified[1], map_path, progress, details_vision=details_vision,
                         )
                     if not getattr(doc_res, "gave_up", False) and (
                         getattr(doc_res, "acted", False)
@@ -1186,8 +1221,9 @@ def _drive_portal(
                                 if getattr(doc_res, "acted", False)
                                 else "ИИ-доктор открыл форму портала — повторяю поиск адреса"
                             )
+                        active_window = _portal_window()
                         return _drive_portal_rest(
-                            address, map_path, progress, window=window, warmup=warmup,
+                            address, map_path, progress, window=active_window, warmup=warmup,
                             fast_mode=fast_mode, fast_pause_sec=fast_pause_sec,
                             optimal_mode=optimal_mode, details_vision=details_vision,
                             portal_state=portal_state,
@@ -1197,7 +1233,7 @@ def _drive_portal(
         # «Чёрный ящик»: любой сбой портала оставляет снимок экрана в папке
         # задания и человеческий текст вместо технического _ScreenNotFound.
         shot = "" if getattr(exc, "skip_failure_shot", False) else (
-            _save_failure_shot(window.handle, map_path.parent))
+            _save_failure_shot(active_window.handle, map_path.parent))
         raise PortalLookupError(f"{exc}{shot}") from exc
 
 

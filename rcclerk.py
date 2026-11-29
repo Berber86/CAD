@@ -895,6 +895,7 @@ def download_with_fallback(
             if found is not None:
                 shutil.copyfile(found, target)
                 _drop_our_pending(found, folder)
+                _cleanup_save()
                 step(f"файл взят из загрузок: {found.name}")
                 return target, "browser"
             if auto_save is not None:
@@ -906,6 +907,7 @@ def download_with_fallback(
                 if saved is not None and Path(saved).is_file():
                     shutil.copyfile(saved, target)
                     _drop_our_pending(Path(saved), folder)
+                    _cleanup_save()
                     step("PDF сохранён через Ctrl+S в окне браузера")
                     return target, "browser"
             if time.monotonic() >= deadline:
@@ -1049,6 +1051,7 @@ def download_with_fallback(
                             saved_src = Path(verified_path)
                             shutil.copyfile(saved_src, target)
                             _drop_our_pending(saved_src, folder)
+                            _cleanup_save()
                             step("ИИ-доктор помог получить PDF документа")
                             return target, "browser"
                     if getattr(doc_res, "acted", False) and auto_save is not None:

@@ -489,6 +489,7 @@ def pick_browser_window(
     supported = [
         window for window in windows
         if is_supported_browser(window.executable, window.image_path)
+        and not looks_like_save_dialog(window.title)
     ]
     if not supported:
         return None
@@ -923,6 +924,8 @@ def find_pdf_browser_window(windows: Optional[list[BrowserWindow]] = None, *,
     for window in candidates:
         if not is_supported_browser(window.executable, window.image_path):
             continue
+        if looks_like_save_dialog(window.title):
+            continue
         if pref != "auto" and not matches_browser(window, pref):
             continue
         if require_title and not looks_like_loaded_pdf(window.title):
@@ -1067,6 +1070,7 @@ def maximize_browser_window(handle: int) -> bool:
     if not any(
         window.handle == int(handle)
         and is_supported_browser(window.executable, window.image_path)
+        and not looks_like_save_dialog(window.title)
         for window in list_windows()
     ):
         return False
@@ -1965,8 +1969,9 @@ def dismiss_stale_save_dialogs(
     sleep: Callable[[float], None] = time.sleep,
 ) -> int:
     """Close lingering browser-owned Save As dialogs so they cannot block later docs."""
+    list_fn = windows_fn or list_windows
     try:
-        windows = (windows_fn or list_windows)()
+        windows = list_fn()
     except Exception:  # noqa: BLE001
         return 0
     pref = normalize_preferred_browser(
@@ -1985,6 +1990,16 @@ def dismiss_stale_save_dialogs(
         if bring(window.handle) and esc():
             closed += 1
             sleep(0.15)
+            # В Windows-диалоге «Сохранение» первый Escape закрывает только
+            # раскрытый автодополнением список «Имя файла»; при необходимости
+            # нажимаем второй Escape чтобы закрыть само окно.
+            try:
+                still_open = any(w.handle == window.handle for w in list_fn())
+            except Exception:  # noqa: BLE001
+                still_open = False
+            if still_open and bring(window.handle):
+                esc()
+                sleep(0.15)
     return closed
 
 

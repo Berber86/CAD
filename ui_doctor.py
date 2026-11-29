@@ -552,6 +552,18 @@ def _focus_ok_for_action(
     windows_fn: Callable[[], Sequence[browser_save.BrowserWindow]],
 ) -> bool:
     """Активирует окно перед действием и проверяет, что фокус не ушёл в чужую программу."""
+    active_pre = int(active_handle_fn() or 0)
+    if active_pre and active_pre != int(hwnd):
+        try:
+            for win in windows_fn():
+                if (
+                    int(win.handle) == active_pre
+                    and browser_save.is_supported_browser(win.executable, win.image_path)
+                    and browser_save.looks_like_save_dialog(win.title)
+                ):
+                    return True
+        except Exception:  # noqa: BLE001
+            pass
     if not focus_fn(hwnd):
         return False
     active = int(active_handle_fn() or 0)
@@ -629,7 +641,11 @@ def run_ui_doctor(
     get_bounds_fn = bounds_fn or browser_save.window_bounds
     bring_focus_fn = focus_fn or browser_save.foreground
     save_shot_fn = grab_fn or _grab_window_to_file
-    do_click_fn = click_fn or browser_save.click_browser_window
+    do_click_fn = click_fn or (
+        lambda target_h, px, py: browser_save.click_browser_window(
+            target_h, px, py, verify_active_after=False,
+        )
+    )
     do_dbl_click_fn = double_click_fn or browser_save.double_click_browser_window
     do_type_fn = type_fn or browser_save.type_text
     do_key_fn = key_fn or browser_save.press_named_key
@@ -680,6 +696,12 @@ def run_ui_doctor(
 
     # Быстрая страховка: не тратим деньги, если на закреплённом окне видна Cloudflare
     title_now = _window_title_for(target_hwnd, current_windows)
+    was_save_dialog = bool(title_now and browser_save.looks_like_save_dialog(title_now))
+    target_browser_key = ""
+    for win in current_windows:
+        if int(win.handle) == int(target_hwnd):
+            target_browser_key = browser_save.browser_key(win.executable, win.image_path)
+            break
     if title_now and browser_save.looks_like_cloudflare_page(title_now):
         say(f"ИИ-доктор ({stage}): заголовок окна показывает проверку Cloudflare — не трогаю.")
         return DoctorOutcome(
@@ -701,6 +723,33 @@ def run_ui_doctor(
     gave_up = False
     give_up_reason = ""
     verify_result: Any = None
+
+    def _rebind_target(live_windows: Sequence[browser_save.BrowserWindow]) -> bool:
+        """Переподхватывает живое окно того же браузера, если диалог/попап закрылся после действий."""
+        nonlocal target_hwnd, title_now, was_save_dialog
+        if not (acted_any or was_save_dialog):
+            return False
+        eligible = [
+            w for w in live_windows
+            if browser_save.is_supported_browser(w.executable, w.image_path)
+            and not browser_save.looks_like_save_dialog(w.title)
+        ]
+        if not eligible:
+            return False
+        same_browser = (
+            [w for w in eligible if browser_save.browser_key(w.executable, w.image_path) == target_browser_key]
+            if target_browser_key else []
+        )
+        pool = same_browser or eligible
+        picked_next = browser_save.pick_browser_window(
+            pool, int(act_handle_fn() or 0), preferred="auto", remember=False,
+        )
+        if picked_next is None:
+            return False
+        target_hwnd = int(picked_next.handle)
+        title_now = str(picked_next.title or "")
+        was_save_dialog = False
+        return True
 
     say(
         f"ИИ-доктор ({DOCTOR_PROVIDER} {DOCTOR_MODEL}, {DOCTOR_REASONING}): "
@@ -739,15 +788,16 @@ def run_ui_doctor(
         except Exception:  # noqa: BLE001
             current_windows = []
         if current_windows and not _is_supported_target(target_hwnd, current_windows):
-            # Если конкретное окно закрылось/не нашлось, не кликаем вслепую
-            rounds_records.append(DoctorRoundRecord(
-                round_no=round_no,
-                diagnosis="",
-                plan_idea="",
-                status="aborted",
-                error="целевое окно браузера больше не найдено среди поддерживаемых браузеров",
-            ))
-            break
+            if not _rebind_target(current_windows):
+                # Если конкретное окно закрылось/не нашлось, не кликаем вслепую
+                rounds_records.append(DoctorRoundRecord(
+                    round_no=round_no,
+                    diagnosis="",
+                    plan_idea="",
+                    status="aborted",
+                    error="целевое окно браузера больше не найдено среди поддерживаемых браузеров",
+                ))
+                break
         title_now = _window_title_for(target_hwnd, current_windows) or title_now
         if title_now and browser_save.looks_like_cloudflare_page(title_now):
             gave_up = True
@@ -756,14 +806,33 @@ def run_ui_doctor(
             break
 
         if not bring_focus_fn(target_hwnd):
-            rounds_records.append(DoctorRoundRecord(
-                round_no=round_no,
-                diagnosis="",
-                plan_idea="",
-                status="aborted",
-                error="не удалось вывести целевое окно браузера на передний план",
-            ))
-            break
+            active_now = int(act_handle_fn() or 0)
+            active_dlg = next(
+                (
+                    w for w in current_windows
+                    if int(w.handle) == active_now
+                    and browser_save.is_supported_browser(w.executable, w.image_path)
+                    and browser_save.looks_like_save_dialog(w.title)
+                    and (
+                        not target_browser_key
+                        or browser_save.browser_key(w.executable, w.image_path) == target_browser_key
+                    )
+                ),
+                None,
+            )
+            if active_dlg is not None:
+                target_hwnd = int(active_dlg.handle)
+                title_now = str(active_dlg.title or "")
+                was_save_dialog = True
+            else:
+                rounds_records.append(DoctorRoundRecord(
+                    round_no=round_no,
+                    diagnosis="",
+                    plan_idea="",
+                    status="aborted",
+                    error="не удалось вывести целевое окно браузера на передний план",
+                ))
+                break
         bounds = get_bounds_fn(target_hwnd)
         if bounds is None or (bounds[2] - bounds[0]) < 200 or (bounds[3] - bounds[1]) < 150:
             rounds_records.append(DoctorRoundRecord(
@@ -904,6 +973,20 @@ def run_ui_doctor(
                         round_rec.executed_actions.append({**act.to_dict(), "ok": True})
                         continue
 
+                    try:
+                        live_wins_cmd = list(win_list_fn())
+                    except Exception:  # noqa: BLE001
+                        live_wins_cmd = []
+                    if live_wins_cmd and not _is_supported_target(target_hwnd, live_wins_cmd):
+                        if not _rebind_target(live_wins_cmd):
+                            round_rec.executed_actions.append({
+                                **act.to_dict(),
+                                "ok": False,
+                                "fail_reason": "target_closed",
+                            })
+                            round_rec.error = "целевое окно браузера закрылось и заменить его не удалось"
+                            break
+
                     if not _focus_ok_for_action(
                         target_hwnd,
                         focus_fn=bring_focus_fn,
@@ -967,6 +1050,12 @@ def run_ui_doctor(
                 raise
 
             if artifact_dir is not None and round_rec.executed_actions:
+                try:
+                    live_wins_after = list(win_list_fn())
+                except Exception:  # noqa: BLE001
+                    live_wins_after = []
+                if live_wins_after and not _is_supported_target(target_hwnd, live_wins_after):
+                    _rebind_target(live_wins_after)
                 after_path = artifact_dir / f"UI_DOCTOR_{stage}_{slug}_r{round_no}_after_{stamp}.png"
                 saved_after = save_shot_fn(target_hwnd, after_path)
                 if saved_after is not None:

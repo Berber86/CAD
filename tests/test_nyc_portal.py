@@ -2553,3 +2553,58 @@ def test_vision_prompt_handles_through_lots_and_street_line_angle():
     assert "SAME front street" in prompt
     assert "NOT along the parcel's perpendicular depth" in prompt
 
+
+def test_portal_window_dismisses_lingering_save_dialog_and_never_picks_save_dialog(monkeypatch):
+    """Регрессия 3890#: зависший 'Сохранение' закрывается до выбора и никогда не становится окном портала."""
+    save_dlg = nyc_portal.browser_save.BrowserWindow(
+        20, "Сохранение", "msedge.exe", r"C:\Edge\msedge.exe",
+    )
+    edge_main = nyc_portal.browser_save.BrowserWindow(
+        10, "New Tab - Microsoft Edge", "msedge.exe", r"C:\Edge\msedge.exe",
+    )
+    dismissed: list[object] = []
+    monkeypatch.setattr(nyc_portal.browser_save, "available", lambda: True)
+    monkeypatch.setattr(
+        nyc_portal.browser_save,
+        "dismiss_stale_save_dialogs",
+        lambda preferred=None: dismissed.append(preferred) or 1,
+    )
+    # Даже если диалог всё ещё в списке окон и отмечен как active_handle, _portal_window его игнорирует.
+    monkeypatch.setattr(nyc_portal.browser_save, "list_windows", lambda: [save_dlg, edge_main])
+    monkeypatch.setattr(nyc_portal.browser_save, "active_window_handle", lambda: 20)
+    prev = nyc_portal.browser_save.get_preferred_browser()
+    try:
+        nyc_portal.browser_save.set_preferred_browser("edge")
+        assert nyc_portal._portal_window() == edge_main
+        assert dismissed == ["edge"]
+    finally:
+        nyc_portal.browser_save.set_preferred_browser(prev)
+        nyc_portal.browser_save.reset_auto_browser_pin()
+
+
+def test_focus_dismisses_blocking_save_dialog_and_retries_foreground(monkeypatch):
+    """Если активации мешает запоздавший диалог 'Сохранение' браузера, _focus закрывает его и повторяет."""
+    save_dlg = nyc_portal.browser_save.BrowserWindow(
+        20, "Сохранение", "msedge.exe", r"C:\Edge\msedge.exe",
+    )
+    edge_main = nyc_portal.browser_save.BrowserWindow(
+        10, "Property Information Portal - Microsoft Edge", "msedge.exe", r"C:\Edge\msedge.exe",
+    )
+    state = {"dlg_open": True}
+    monkeypatch.setattr(nyc_portal.browser_save, "available", lambda: True)
+    monkeypatch.setattr(
+        nyc_portal.browser_save,
+        "list_windows",
+        lambda: ([save_dlg, edge_main] if state["dlg_open"] else [edge_main]),
+    )
+    monkeypatch.setattr(nyc_portal.browser_save, "foreground", lambda h: h == 10 and not state["dlg_open"])
+    monkeypatch.setattr(nyc_portal.browser_save, "foreground_is_acceptable", lambda h: h == 10 and not state["dlg_open"])
+    monkeypatch.setattr(
+        nyc_portal.browser_save,
+        "dismiss_stale_save_dialogs",
+        lambda **_kw: state.__setitem__("dlg_open", False) or 1,
+    )
+    nyc_portal._focus(10)
+    assert state["dlg_open"] is False
+
+

@@ -1005,3 +1005,163 @@ def test_doctor_prompt_forbids_429_spam_and_viewer_handles_429_give_up(tmp_path)
         )
     assert "429" in str(caught.value)
 
+
+def test_run_ui_doctor_rebinds_browser_window_after_closing_save_dialog(tmp_path):
+    """Регрессия 3890#: клик 'Отмена' закрывает окно 'Сохранение', доктор переподхватывает Edge и доводит URL."""
+    save_dlg = _browser_win(20, title="Сохранение", exe="msedge.exe")
+    edge_main = _browser_win(10, title="New Tab - Microsoft Edge", exe="msedge.exe")
+    state = {"windows": [save_dlg, edge_main], "active": 20, "url_sent": False}
+    clicked: list[tuple[int, int, int]] = []
+    typed: list[str] = []
+    keys: list[str] = []
+
+    def fake_focus(h: int) -> bool:
+        if any(w.handle == h for w in state["windows"]):
+            state["active"] = h
+            return True
+        return False
+
+    def fake_click(h: int, x: int, y: int) -> bool:
+        clicked.append((h, x, y))
+        # Клик закрывает диалог Сохранение (handle=20); фокус возвращается на главное окно Edge (10)
+        state["windows"] = [edge_main]
+        state["active"] = 10
+        return True
+
+    def fake_type(text: str) -> bool:
+        typed.append(text)
+        if "propertyinformationportal" in text:
+            state["url_sent"] = True
+        return True
+
+    res = ui_doctor.run_ui_doctor(
+        stage="nyc_portal",
+        goal="Отменить Сохранение и открыть портал",
+        symptom="Открыто окно Сохранение",
+        hwnd=20,
+        folder=tmp_path,
+        cfg={"api": {}},
+        verify_fn=lambda: ("form", []) if state["url_sent"] else None,
+        ask_fn=lambda **kw: ({
+            "status": "act",
+            "diagnosis": "Диалог Сохранение перекрывает Edge",
+            "plan_idea": "Нажать Отмена и открыть портал",
+            "actions": [
+                {"cmd": "click", "x": 964, "y": 970, "pause": 0.1},
+                {"cmd": "key", "key": "Ctrl+L", "pause": 0.1},
+                {"cmd": "type", "text": "https://propertyinformationportal.nyc.gov/", "press_enter": True, "pause": 0.1},
+                {"cmd": "wait", "pause": 0.2},
+            ],
+        }, None),
+        windows_fn=lambda: list(state["windows"]),
+        active_handle_fn=lambda: state["active"],
+        bounds_fn=lambda h: (0, 0, 1920, 1080) if any(w.handle == h for w in state["windows"]) else None,
+        focus_fn=fake_focus,
+        grab_fn=lambda _h, dest: _write_png(dest, (1920, 1080)),
+        click_fn=fake_click,
+        double_click_fn=lambda h, x, y: True,
+        type_fn=fake_type,
+        key_fn=lambda k: keys.append(k) or True,
+        sleep_fn=lambda _s: None,
+    )
+
+    assert res.resolved is True
+    assert res.acted is True
+    assert res.rounds_used == 1
+    assert len(clicked) == 1 and clicked[0][0] == 20
+    assert keys == ["Ctrl+L", "Ctrl+A", "Enter"]
+    assert typed == ["https://propertyinformationportal.nyc.gov/"]
+
+
+def test_run_ui_doctor_targets_blocking_modal_save_dialog_and_returns_to_browser(tmp_path):
+    """Если главное окно Edge (10) не принимает фокус из-за открытого модального Сохранение (20), доктор жмёт Отмена в 20 и возвращается в 10."""
+    save_dlg = _browser_win(20, title="Сохранение", exe="msedge.exe")
+    edge_main = _browser_win(10, title="Property Information Portal - Microsoft Edge", exe="msedge.exe")
+    state = {"windows": [save_dlg, edge_main], "active": 20, "reloaded": False}
+    clicked: list[tuple[int, int, int]] = []
+    keys: list[str] = []
+
+    def fake_focus(h: int) -> bool:
+        # Windows не даёт переключить фокус на родительский Edge (10), пока открыт модальный Save As (20).
+        if h == 10 and any(w.handle == 20 for w in state["windows"]):
+            return False
+        if any(w.handle == h for w in state["windows"]):
+            state["active"] = h
+            return True
+        return False
+
+    def fake_click(h: int, x: int, y: int) -> bool:
+        clicked.append((h, x, y))
+        if h == 20:
+            state["windows"] = [edge_main]
+            state["active"] = 10
+        return True
+
+    def fake_key(k: str) -> bool:
+        keys.append(k)
+        if k == "F5" and state["active"] == 10:
+            state["reloaded"] = True
+        return True
+
+    res = ui_doctor.run_ui_doctor(
+        stage="nyc_portal",
+        goal="Закрыть Сохранение и обновить портал",
+        symptom="Не удалось активировать окно портала",
+        hwnd=10,
+        folder=tmp_path,
+        cfg={"api": {}},
+        verify_fn=lambda: ("form", []) if state["reloaded"] else None,
+        ask_fn=lambda **kw: ({
+            "status": "act",
+            "diagnosis": "Модальное Сохранение блокирует Edge",
+            "plan_idea": "Отменить и обновить",
+            "actions": [
+                {"cmd": "click", "x": 964, "y": 970, "pause": 0.1},
+                {"cmd": "key", "key": "F5", "pause": 0.2},
+            ],
+        }, None),
+        windows_fn=lambda: list(state["windows"]),
+        active_handle_fn=lambda: state["active"],
+        bounds_fn=lambda h: (200, 100, 1200, 900) if h == 20 else (0, 0, 1920, 1080),
+        focus_fn=fake_focus,
+        grab_fn=lambda _h, dest: _write_png(dest, (1000, 800)),
+        click_fn=fake_click,
+        double_click_fn=lambda h, x, y: True,
+        type_fn=lambda _t: True,
+        key_fn=fake_key,
+        sleep_fn=lambda _s: None,
+    )
+
+    assert res.resolved is True
+    assert clicked[0][0] == 20
+    assert keys == ["F5"]
+    assert state["reloaded"] is True
+
+
+def test_nyc_portal_drive_portal_refreshes_stale_window_after_doctor_acted(tmp_path, monkeypatch):
+    """После действий ui_doctor повтор _drive_portal_rest получает свежее _portal_window, а не мёртвый HWND."""
+    stale_win = _browser_win(20, title="Сохранение", exe="msedge.exe")
+    fresh_win = _browser_win(10, title="NYC Portal - Microsoft Edge", exe="msedge.exe")
+    windows_iter = iter((stale_win, fresh_win))
+    seen_handles: list[int] = []
+
+    monkeypatch.setattr(browser_save, "available", lambda: True)
+    monkeypatch.setattr(ocr_pages, "available", lambda: True)
+    monkeypatch.setattr(nyc_portal, "_portal_window", lambda: next(windows_iter))
+
+    def rest(address, map_path, progress, *, window, **_kw):
+        seen_handles.append(window.handle)
+        if window.handle == 20:
+            raise nyc_portal.PortalLookupError("Не найден Select")
+        _write_png(map_path)
+        return nyc_portal.PortalCapture("5712", "25", "Brooklyn", map_path, "ocr")
+
+    monkeypatch.setattr(nyc_portal, "_drive_portal_rest", rest)
+    cap = nyc_portal._drive_portal(
+        "922 83rd Street, Brooklyn", tmp_path / "map.jpg",
+        ui_doctor=lambda **_kw: ui_doctor.DoctorOutcome(resolved=False, acted=True),
+    )
+    assert seen_handles == [20, 10]
+    assert cap.block == "5712"
+
+

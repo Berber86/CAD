@@ -1020,6 +1020,11 @@ def download_pdf_via_viewer(
             raise manual(f"PDF не появился в «{folder}» за {int(effective_download_wait)} с.{shot}")
         _clear_rate_limit_streak()
         shutil.copyfile(found, target)
+        if windows_fn is browser_save.list_windows and browser_save.available():
+            try:
+                browser_save.dismiss_stale_save_dialogs()
+            except Exception:  # noqa: BLE001
+                pass
         say(f"файл взят из загрузок: {Path(found).name}")
         return target, "browser"
 

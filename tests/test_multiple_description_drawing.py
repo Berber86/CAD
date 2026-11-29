@@ -622,3 +622,39 @@ def test_partial_open_traverse_carries_explicit_warning_without_front_noise():
     assert any('незамкнутой полилинией' in w and 'сторон: 2' in w for w in plan.warnings)
     assert not any('фасад' in w.lower() for w in plan.warnings)
 
+
+def test_scanned_pdf_uses_pob_direction_to_prevent_180_tie_flip(tmp_path):
+    """383 Ridgewood LOT 27 regression: scan-only PDFs have no text layer, so pob_direction keeps +479 ft north."""
+    scan_pdf = tmp_path / 'LOT 27 NEW.pdf'
+    # Empty text layer PDF (like scanned deeds)
+    import pymupdf
+    doc = pymupdf.open()
+    doc.new_page()
+    doc.save(scan_pdf)
+    doc.close()
+
+    raw = {
+        'lot_number': '27',
+        'main_street': 'Ridgewood Avenue',
+        'cross_street': 'Sweetbrook Road',
+        'distance_to_corner_ft': 485.90,
+        'pob_direction': 'northerly',
+        'corner_to_pob_bearing': None,
+        'front_segment_index': 0,
+        'segments': [
+            {'ns': 'S', 'degrees': 9, 'minutes': 36, 'seconds': 47, 'ew': 'E', 'distance_ft': 40.00, 'has_bearing': True},
+            {'ns': 'N', 'degrees': 80, 'minutes': 23, 'seconds': 13, 'ew': 'E', 'distance_ft': 100.00, 'has_bearing': True},
+            {'ns': 'N', 'degrees': 9, 'minutes': 36, 'seconds': 47, 'ew': 'W', 'distance_ft': 40.00, 'has_bearing': True},
+            {'ns': 'S', 'degrees': 80, 'minutes': 23, 'seconds': 13, 'ew': 'W', 'distance_ft': 100.00, 'has_bearing': True},
+        ],
+    }
+    parsed = parse.DescriptionItem(parse._validated_description(llm_parser.LegalDescription, raw), True)
+    assert parsed.data.corner_to_pob_bearing is None  # anchor invariant stays intact
+    builder = ab.AcadBuilder(llm_parser.load_config())
+    scene = drawing.plan_scene(builder, [drawing.DescriptionSource(scan_pdf, False, parsed)])
+    plan = scene.plans[0].plan
+    # Northerly 485.90 ft along N 9°36'47" W places POB at y ≈ +479.08 (not -479.08)
+    assert plan.pob[1] > 450.0
+    assert plan.description.corner_to_pob_bearing.ns == 'N'
+
+

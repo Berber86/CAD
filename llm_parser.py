@@ -1275,6 +1275,31 @@ class Segment(BaseModel):
             item["degrees"] = 90
         elif raw_ns in {"N", "S"} and raw_ew in {"N", "S"} and (deg_f is None or abs(deg_f) < 1e-9):
             item["ew"] = "E"
+        else:
+            raw_has = item.get("has_bearing")
+            has_b_false = (
+                raw_has is False
+                or (isinstance(raw_has, str) and raw_has.strip().lower() in {"false", "0", "no"})
+            )
+            c_note = str(item.get("course_note") or "").strip()
+            if (
+                has_b_false
+                and c_note
+                and (deg_f is None or abs(deg_f) < 1e-9)
+                and (min_f is None or abs(min_f) < 1e-9)
+                and (sec_f is None or abs(sec_f) < 1e-9)
+            ):
+                m_ew = re.match(
+                    r"^\s*(?:thence\s+|running\s+)?(?:due\s+)?(east(?:erly|ward)?|west(?:erly|ward)?)\b"
+                    r"(?!\s*-?\s*(?:north|south))",
+                    c_note,
+                    re.IGNORECASE,
+                )
+                if m_ew:
+                    item["ns"] = "N"
+                    item["ew"] = "E" if m_ew.group(1).lower().startswith("east") else "W"
+                    deg_f = 90.0
+                    item["degrees"] = 90
 
         # Раскладываем дробные градусы/минуты (напр. degrees=75.5 -> 75°30'00")
         if deg_f is not None:
@@ -1551,6 +1576,11 @@ def infer_corner_to_pob_bearing(
     elif isinstance(pob_direction, str) and pob_direction.strip():
         token = pob_direction.strip().upper()
         pob_az = _CARDINAL_TO_AZIMUTH_DEG.get(token)
+        if pob_az is None:
+            for word in re.findall(r"[A-Z]+", token):
+                if word in _CARDINAL_TO_AZIMUTH_DEG:
+                    pob_az = _CARDINAL_TO_AZIMUTH_DEG[word]
+                    break
 
     front_idx = _select_front_segment_index_for_tie(
         segments,
@@ -1663,6 +1693,14 @@ class LegalDescription(BaseModel):
             "вдоль main_street (null для углового участка distance_to_corner_ft == 0). "
             "Если в преамбуле указано только направление ('distant 420 feet easterly from the corner'), "
             "вычисляется по румбу main_street как противоположный на 180° замыкающему сегменту вдоль улицы."
+        ),
+    )
+    pob_direction: str | None = Field(
+        default=None,
+        description=(
+            "Буквальное словесное направление от перекрёстка до точки начала (POB), "
+            "если прямо напечатано во фразе привязки (напр. 'northerly', 'easterly', 'southwesterly'); "
+            "иначе null."
         ),
     )
     tie_note: str | None = Field(
@@ -1792,6 +1830,7 @@ class LegalDescription(BaseModel):
         "cross_street_corrected",
         "cross_street_former",
         "distance_to_corner_source",
+        "pob_direction",
         "tie_note",
         "block_number",
         "lot_number",
@@ -1885,6 +1924,7 @@ class LegalDescription(BaseModel):
                 distance_to_corner_ft=self.distance_to_corner_ft,
                 front_segment_index=self.front_segment_index,
                 front_side=self.front_side,
+                pob_direction=self.pob_direction,
             )
         elif abs(self.corner_to_pob_bearing.distance_ft - self.distance_to_corner_ft) > 1e-6:
             self.corner_to_pob_bearing = _make_tie_segment_like(
@@ -2001,6 +2041,7 @@ def align_corner_tie_to_street(
         distance_to_corner_ft=description.distance_to_corner_ft,
         front_segment_index=description.front_segment_index,
         front_side=description.front_side,
+        pob_direction=getattr(description, "pob_direction", None),
     )
     if inferred is None or not inferred.has_bearing:
         return description, None
@@ -2620,7 +2661,8 @@ CRITICAL SURVEY RULES
    - NEVER include tie/commencing calls from a distant street corner to the Point of Beginning (POB) in `segments`!
    - Example: if a deed or survey shows 1–3 tie calls from an intersection (e.g. 510.52', 433.78', 208.02' from Mill Rd & New Dorp Ln, or 101.42', 17.49', 1542.23' from Arthur Kill Rd) leading TO the lot corner (POB), EXCLUDE those tie calls from `segments`.
    - Put the immediate distance along `main_street` from the street intersection `(0.0, 0.0)` to POB into `distance_to_corner_ft` (use `0.0` for a corner lot), and put any compound tie or dual Deed/Tax-Map note (e.g. "208.02' (DEED) / 208.22' (T.M.)") into `tie_note`.
-   - `corner_to_pob_bearing`: when `distance_to_corner_ft > 0`, provide the exact quadrant bearing (`ns`, `degrees`, `minutes`, `seconds`, `ew`) and `distance_ft = distance_to_corner_ft` pointing FROM the street corner `(0.0, 0.0)` TO `POB` along `main_street` (use `null` when `distance_to_corner_ft == 0`). If the opening paragraph only gives a word direction (e.g. "distant 420.00 feet easterly from the corner..."), take the exact DMS bearing of `main_street` and orient it toward POB — i.e., if the closing segment along `main_street` returning to POB is `S 75°20'20" W`, flip it by 180° to `N 75°20'20" E`!
+   - `corner_to_pob_bearing`: when `distance_to_corner_ft > 0`, provide the exact quadrant bearing (`ns`, `degrees`, `minutes`, `seconds`, `ew`) and `distance_ft = distance_to_corner_ft` pointing FROM the street corner `(0.0, 0.0)` TO `POB` along `main_street` (use `null` when `distance_to_corner_ft == 0`). If the opening paragraph only gives a word direction (e.g. "distant 420.00 feet easterly from the corner..."), record that verbatim word in `pob_direction` (else `null`) AND take the exact DMS bearing of `main_street` and orient it toward POB — i.e., if the closing segment along `main_street` returning to POB is `S 75°20'20" W`, flip it by 180° to `N 75°20'20" E`!
+   - Also recognize POB ties where older deeds omit the word "feet" (e.g. "located a distance of 317.74 from the intersection formed by...") — record `317.74` in `distance_to_corner_ft`, NEVER as a segment in `segments`!
 2. IGNORE BUILDING & FENCE OFFSETS:
    - Never confuse building wall dimensions (e.g. 13.8', 24.3', 50.7' inside 2-sty frame/masonry house) or fence/setback offsets ("FE. 0.1'W", "1.5'E", "25.4'", "GARAGE", "SHED") with lot boundary lines.
    - When both "(DEED)" / "(REC.)" and "(T.M.)" / "(TAX MAP)" / "(MEAS.)" values appear, prefer the measured survey boundary or "(DEED)" record dimension consistently around the closed loop.
@@ -4613,8 +4655,8 @@ def _extract_streets(
             r"(?:feet|ft|')\s*" + _DIR_WORDS + r"?\s*"
             r"(?:of|from)\s+the\s+(?:[A-Za-z]+\s+){0,2}?"
             r"(?:line|side|right[- ]of[- ]way|centerline|corner)\s+of\s+(?P<block>[^.;:]{0,80})",
-            r"\bintersection\s+of\s+(?:the\s+(?:[A-Za-z]+\s+){0,2}?side\s+of\s+)?(?P<block>[^.;:]{0,80})",
-            r"\bintersection\s+of\s+[^.;:]{1,95}?\b(?:with|and)\s+"
+            r"\bintersection\s+(?:of|formed\s+by)\s+(?:the\s+(?:[A-Za-z]+\s+){0,2}?(?:side|line|right[- ]of[- ]way)\s+of\s+)?(?P<block>[^.;:]{0,80})",
+            r"\bintersection\s+(?:of|formed\s+by)\s+[^.;:]{1,95}?\b(?:with|and)\s+"
             r"(?:the\s+(?:[A-Za-z]+\s+){0,2}?(?:side|line|right[- ]of[- ]way)\s+of\s+)?(?P<block>[^.;:,]{1,80})",
             r"(?:line|side|right[- ]of[- ]way)\s+of\s+(?P<block>[^.;:]{0,80})",
         ]
@@ -4627,7 +4669,7 @@ def _extract_streets(
             if cross_street:
                 break
 
-    # 7. Расстояние до угла: обычное («150.00 feet East of ...») или последнее звено привязки COMMENCING.
+    # 7. Расстояние до угла: обычное («150.00 feet East of ...»), без «feet» («a distance of 317.74 from ...») или COMMENCING.
     if distance_to_corner is None:
         distance_match = re.search(
             r"(?P<num>\d[\d,]*(?:\.\d+)?)\s*(?:feet|ft|')"
@@ -4643,6 +4685,16 @@ def _extract_streets(
         )
         if distance_match is None:
             distance_match = _DISTANT_OF_STREET_RE.search(text)
+        if distance_match is None:
+            intro_part = re.split(
+                r"\b(?:RUNNING\s+)?THENCE\b", body, maxsplit=1, flags=re.IGNORECASE
+            )[0]
+            distance_match = re.search(
+                r"\bdistance\s+of\s+(?P<num>\d[\d,]*(?:\.\d+)?)"
+                r"(?:\s*(?:feet|ft|'))?\s*(?:" + _DIR_WORDS + r"\s+)?(?:from|of)\s+(?:the\s+)?(?:intersection|corner)\b",
+                f"{preamble} {intro_part}".strip(),
+                re.IGNORECASE,
+            )
         if distance_match:
             feet_val = float(distance_match.group("num").replace(",", ""))
             inch_raw = distance_match.groupdict().get("inch")
@@ -4720,7 +4772,7 @@ def _extract_pob_tie_hint(
     header_text = f"{preamble} {lot_intro}".strip()
 
     dir_re_after_dist = re.compile(
-        r"\d[\d,]*(?:\.\d+)?\s*(?:feet|ft|')"
+        r"(?:\d[\d,]*(?:\.\d+)?\s*(?:feet|ft|')"
         r"(?:\s*\d+(?:\.\d+)?\s*(?:inches|inch|in|\"))?\s*"
         r"(?:\([^)]*\)\s*)?"
         r"(?P<dir>northeasterly|northwesterly|southeasterly|southwesterly|"
@@ -4728,7 +4780,14 @@ def _extract_pob_tie_hint(
         r"northerly|southerly|easterly|westerly|"
         r"northward|southward|eastward|westward|"
         r"north|south|east|west)\s+"
-        r"(?:along\s+[^,;]{1,60}?\s+)?(?:of|from)\b",
+        r"(?:along\s+[^,;]{1,60}?\s+)?(?:of|from)\b"
+        r"|\d[\d,]*(?:\.\d+)?\s*(?:\([^)]*\)\s*)?"
+        r"(?P<dir2>northeasterly|northwesterly|southeasterly|southwesterly|"
+        r"northeast|northwest|southeast|southwest|"
+        r"northerly|southerly|easterly|westerly|"
+        r"northward|southward|eastward|westward|"
+        r"north|south|east|west)\s+"
+        r"(?:along\s+[^,;]{1,60}?\s+)?(?:of|from)\s+the\b)",
         re.IGNORECASE,
     )
     dir_re_before_dist = re.compile(
@@ -4740,7 +4799,7 @@ def _extract_pob_tie_hint(
         re.IGNORECASE,
     )
     m = dir_re_after_dist.search(header_text) or dir_re_before_dist.search(header_text)
-    pob_dir = m.group("dir").upper() if m else None
+    pob_dir = (m.group("dir") or m.groupdict().get("dir2") or "").upper() or None if m else None
     return pob_dir, explicit_seg
 
 
@@ -4836,6 +4895,7 @@ def parse_with_regex(
                 "distance_to_corner_ft": distance_to_corner,
                 "distance_to_corner_source": _corner_feet_inches_source(preamble, lot_body, distance_to_corner),
                 "corner_to_pob_bearing": corner_tie,
+                "pob_direction": pob_dir,
                 "tie_note": meta["tie_note"],
                 "front_side": front_side,
                 "front_segment_index": meta["front_segment_index"],
@@ -5295,7 +5355,7 @@ def _scan_single_typo_candidate(
             trial = list(segs)
             trial[idx] = mutated
             err, valid = _trace_closure_and_validity(trial)
-            if valid and err <= min(0.04, 0.03 * err0):
+            if valid and err <= min(0.08, 0.03 * err0):
                 ortho_cnt, min_sin = _corner_geometry_score(trial)
                 street_pen = 1 if idx in protected_street else 0
                 quad_candidates.append(
@@ -5426,7 +5486,7 @@ def _scan_single_typo_candidate(
             trial = list(segs)
             trial[idx] = mutated
             err, valid = _trace_closure_and_validity(trial)
-            if not valid or err > min(0.03, 0.03 * err0):
+            if not valid or err > min(0.06, 0.03 * err0):
                 continue
             d_diff = _single_digit_diff(
                 f"{seg.degrees:02d}{seg.minutes:02d}{orig_sec_int:02d}",
@@ -5498,11 +5558,11 @@ def _scan_single_typo_candidate(
                 continue
             ux, uy = dx / length, dy / length
             perp_err = abs(ex * uy - ey * ux)
-            if perp_err > 0.03:
+            if perp_err > 0.06:
                 continue
             target_len = seg.distance_ft - (ex * ux + ey * uy)
             cand_len = round(target_len, 2)
-            if cand_len <= 0.5 or abs(cand_len - target_len) > 0.03:
+            if cand_len <= 0.5 or abs(cand_len - target_len) > 0.06:
                 continue
             s_old = f"{seg.distance_ft:.2f}"
             s_new = f"{cand_len:.2f}"
@@ -5514,7 +5574,7 @@ def _scan_single_typo_candidate(
             trial = list(segs)
             trial[idx] = mutated
             err_after, valid = _trace_closure_and_validity(trial)
-            if valid and err_after <= 0.03:
+            if valid and err_after <= 0.06:
                 dist_matches.append((idx, mutated, s_old, s_new, diff_pair, err_after, is_look))
 
         chosen_dist: tuple[int, Segment, str, str, tuple[str, str], float, bool] | None = None
@@ -5740,7 +5800,7 @@ def _finalize_repaired_model_tie(
             distance_to_corner_ft=base_model.distance_to_corner_ft,
             front_segment_index=base_model.front_segment_index,
             front_side=base_model.front_side,
-            pob_direction=pob_dir,
+            pob_direction=pob_dir or getattr(base_model, "pob_direction", None),
             explicit_tie_segment=explicit_tie,
         )
         if expected_tie is not None:
@@ -5880,12 +5940,13 @@ def _repair_llm_geometry(
                 lot_body=lot_body,
                 distance_to_corner=model.distance_to_corner_ft,
             )
+        eff_pob_dir = pob_dir or getattr(model, "pob_direction", None)
         expected_tie = infer_corner_to_pob_bearing(
             eff_segs,
             distance_to_corner_ft=model.distance_to_corner_ft,
             front_segment_index=eff_f_idx,
             front_side=model.front_side,
-            pob_direction=pob_dir,
+            pob_direction=eff_pob_dir,
             explicit_tie_segment=explicit_tie,
         )
         cur_tie = model.corner_to_pob_bearing
@@ -5893,7 +5954,7 @@ def _repair_llm_geometry(
             if cur_tie is None or "segments" in updates or "front_segment_index" in updates:
                 updates["corner_to_pob_bearing"] = expected_tie
             elif (
-                (pob_dir is not None or explicit_tie is not None)
+                (eff_pob_dir is not None or explicit_tie is not None)
                 and _angle_diff_deg(cur_tie.azimuth_deg, expected_tie.azimuth_deg) > 120.0
             ):
                 updates["corner_to_pob_bearing"] = expected_tie

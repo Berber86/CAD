@@ -272,6 +272,9 @@ def _history_results(pdf: str | Path) -> list[tuple[dict[str, Any], ParseResult,
     # the exact current context and cannot silently masquerade as a new parse.
     current_prompt = hashlib.sha256(system_instruction().encode('utf-8')).hexdigest()
     compatible = {(SCHEMA_VERSION, current_prompt, schema_hash),
+                  ('multiple-legal-descriptions-v4',
+                   '1b8ed4cad7aa5b38bd843f174470a89e4d92161126f6f58a1dffab1faf623694',
+                   'b0a1cb5171fd4facfb6034e7bb379f61228d688b715e6844a29a66d00742155b'),
                   ('multiple-legal-descriptions-v3',
                    '8d57be14196feb1e104ac5c60219f40e071bcc9d6007e81a4fc5a008bd4a4769',
                    '5ef4cdb9afa8ad6ff57784f183da8f0496a5763af91d7b673ebec74670d61bcc'),

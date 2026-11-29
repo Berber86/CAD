@@ -2547,3 +2547,9 @@ def test_drive_portal_reloads_stuck_tab_once_on_input_failure(tmp_path, monkeypa
     assert any("перезагружаю портал" in line for line in logs)
 
 
+def test_vision_prompt_handles_through_lots_and_street_line_angle():
+    prompt = nyc_portal.VISION_SYSTEM_PROMPT
+    assert "through-lot" in prompt
+    assert "SAME front street" in prompt
+    assert "NOT along the parcel's perpendicular depth" in prompt
+

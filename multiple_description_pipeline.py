@@ -281,7 +281,14 @@ def matching_lot_pob_hint(desc: Any, source_text: str) -> tuple[str | None, Any]
             if street_tokens and not any(tok in block.upper() for tok in street_tokens):
                 continue
             preamble, lot_body = lp._split_preamble_and_body(block)
-            nums = [float(m.replace(',', '')) for m in re.findall(r'\b(\d[\d,]*(?:\.\d+)?)\s*(?:feet|ft|\')\b', f'{preamble} {lot_body[:500]}', re.IGNORECASE)]
+            nums = [
+                float((m1 or m2).replace(',', ''))
+                for m1, m2 in re.findall(
+                    r'(?:\b(\d[\d,]*(?:\.\d+)?)\s*(?:feet|ft|\')|\bdistance\s+of\s+(\d[\d,]*(?:\.\d+)?)\b)',
+                    f'{preamble} {lot_body[:500]}',
+                    re.IGNORECASE,
+                )
+            ]
             if len(blocks) > 1 and not any(abs(val - dist) <= dist_tol for val in nums):
                 continue
             pob_dir, explicit_tie = lp._extract_pob_tie_hint(
@@ -356,18 +363,19 @@ def repair_description_item(item: DescriptionItem, *, source_text: str = '') -> 
     if model.corner_to_pob_bearing is not None and float(model.distance_to_corner_ft or 0.0) > 1e-6 and model.segments:
         try:
             pob_dir, explicit_tie = matching_lot_pob_hint(model, source_text)
+            eff_pob_dir = pob_dir or getattr(model, 'pob_direction', None)
             expected_tie = lp.infer_corner_to_pob_bearing(
                 model.segments,
                 distance_to_corner_ft=model.distance_to_corner_ft,
                 front_segment_index=model.front_segment_index,
                 front_side=model.front_side,
-                pob_direction=pob_dir,
+                pob_direction=eff_pob_dir,
                 explicit_tie_segment=explicit_tie,
             )
             if expected_tie is not None:
                 cur_tie = model.corner_to_pob_bearing
                 if ('segments' in updates or 'front_segment_index' in updates
-                        or ((pob_dir is not None or explicit_tie is not None)
+                        or ((eff_pob_dir is not None or explicit_tie is not None)
                             and lp._angle_diff_deg(cur_tie.azimuth_deg, expected_tie.azimuth_deg) > 120.0)):
                     model = model.model_copy(update={'corner_to_pob_bearing': expected_tie})
                     if not ('segments' in updates or 'front_segment_index' in updates):

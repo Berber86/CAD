@@ -433,3 +433,72 @@ def test_read_response_invalid_envelope_records_safe_keys_only():
     assert 'SECRET_TEXT' not in att.issue_detail
 
 
+def test_degenerate_line_or_bowtie_retries_and_loses_to_valid_contour():
+    # Regression for 383 Ridgewood LOT 98: if Vision drops 80° to 0° and collapses a
+    # parcel into a vertical line (area=0.0, closure=0.04 ft), read_response must flag
+    # degenerate_geometry so parse_pages retries and _closure_score prefers the real lot.
+    def seg(ns, d, m, s, ew, dist):
+        return dict(ns=ns, degrees=d, minutes=m, seconds=s, ew=ew, distance_ft=dist)
+
+    collapsed_line = {
+        'complete': True,
+        'data': {
+            'lot_number': '98',
+            'main_street': 'Cortelyou Avenue',
+            'segments': [
+                seg('S', 0, 0, 0, 'W', 113.05),
+                seg('N', 0, 0, 0, 'W', 35.00),
+                seg('N', 0, 0, 0, 'E', 113.09),
+                seg('S', 0, 0, 0, 'E', 35.00),
+            ],
+        },
+    }
+    bowtie_lot = {
+        'complete': True,
+        'data': {
+            'lot_number': '98',
+            'main_street': 'Cortelyou Avenue',
+            'segments': [
+                seg('N', 90, 0, 0, 'E', 100.0),
+                seg('N', 68, 11, 55, 'W', 107.7033),
+                seg('N', 90, 0, 0, 'E', 80.0),
+                seg('S', 63, 26, 6, 'W', 89.4427),
+            ],
+        },
+    }
+    valid_lot98 = {
+        'complete': True,
+        'data': {
+            'lot_number': '98',
+            'main_street': 'Cortelyou Avenue',
+            'distance_to_corner_ft': 317.74,
+            'pob_direction': 'northerly',
+            'corner_to_pob_bearing': None,
+            'segments': [
+                seg('S', 80, 23, 13, 'W', 113.05),
+                seg('N', 9, 36, 31, 'W', 35.00),
+                seg('N', 80, 23, 13, 'E', 113.09),
+                seg('S', 9, 36, 47, 'E', 35.00),
+            ],
+        },
+    }
+    bad_attempt = md.read_response(answer([collapsed_line]), [1])
+    assert not bad_attempt.valid_response and bad_attempt.issue == 'degenerate_geometry'
+    assert len(bad_attempt.items) == 1
+
+    bowtie_attempt = md.read_response(answer([bowtie_lot]), [1])
+    assert not bowtie_attempt.valid_response and bowtie_attempt.issue == 'degenerate_geometry'
+
+    responses = iter([answer([collapsed_line]), answer([valid_lot98])])
+    calls = []
+    def send(imgs, ctx):
+        calls.append(1)
+        return next(responses)
+
+    res = call(send, n=1)
+    assert len(calls) == 2
+    assert res.items[0].data.segments[0].degrees == 80
+    assert res.items[0].data.pob_direction == 'northerly'
+    assert res.items[0].data.corner_to_pob_bearing is None
+    assert md._closure_score(md.read_response(answer([valid_lot98]), [1])) > md._closure_score(bad_attempt)
+

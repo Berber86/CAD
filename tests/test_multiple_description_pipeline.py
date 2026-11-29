@@ -510,4 +510,61 @@ def test_safe_post_parse_repairs_180_flip_clear_lookalike_and_local_hints(tmp_pa
     assert view2.descriptions[1].outcome.typo_suspicions[0].is_lookalike is False
 
 
+def test_ridgewood_lot98_tie_without_feet_043_closure_typo_and_east_west_bearingless():
+    """Regressions for 383 Ridgewood Ave:
+    1) LOT 98 phrasing without 'feet' ('distance of 317.74 from the intersection formed by ...');
+    2) LOT 98 single quadrant flip repair within 0.08 ft (true closure 0.0427 ft > old 0.04 cap);
+    3) Strict-schema bearingless 'easterly'/'westerly' with degrees=0 normalizes to 90°, not 0°.
+    """
+    import llm_parser as lp
+    import multiple_description_parse as mdp
+
+    lot98_text = (
+        "BEGINNING at a point on the westerly record line of Cortelyou Avenue, "
+        "said point of beginning being located a distance of 317.74 from the intersection "
+        "formed by the westerly line of Cortelyou Avenue and the northerly line of Sweet Brook Road, "
+        "and running thence from said point of Beginning the following courses;\n"
+        "South 80 degrees 23 minutes 13 seconds West a distance of 113.05 feet to a point;\n"
+        "THENCE North 9 degrees 36 minutes 31 seconds West a distance of 35.00 feet to a point;\n"
+        "THENCE North 80 degrees 23 minutes 13 seconds East a distance of 113.09 feet to a point;\n"
+        "THENCE South 9 degrees 36 minutes 47 seconds East along Cortelyou Avenue a distance of 35.00 feet "
+        "to the point or place of BEGINNING."
+    )
+    parsed, _ = lp.parse_with_regex(lot98_text)
+    assert parsed.main_street == 'Cortelyou Avenue'
+    assert parsed.cross_street == 'Sweet Brook Road'
+    assert parsed.distance_to_corner_ft == pytest.approx(317.74)
+
+    # Single quadrant flip on LOT 98 (S 9°36'31" W instead of N 9°36'31" W) must be flagged by
+    # detect_typo_suspicions (and repairable with auto_apply=True) even though the deed's honest
+    # rounding closure is 0.0427 ft (> old 0.040 ft threshold).
+    flipped_desc = parsed.model_copy(update={
+        'segments': [
+            parsed.segments[0],
+            lp._mutate_segment_bearing(parsed.segments[1], ns='S'),
+            parsed.segments[2],
+            parsed.segments[3],
+        ],
+    })
+    suspicions = lp.detect_typo_suspicions(flipped_desc)
+    assert suspicions and suspicions[0].kind == 'quadrant_flip'
+    assert suspicions[0].suggested_value == "N 9°36'31\" W"
+    repaired_segs, _, notes = lp._detect_and_repair_obvious_typos(
+        flipped_desc.segments,
+        front_segment_index=flipped_desc.front_segment_index,
+        from_vision=True,
+        auto_apply=True,
+    )
+    assert notes and repaired_segs[1].ns == 'N'
+
+    # Cardinal east/west under strict json_schema (ns restricted to N/S) with degrees=0
+    east_seg = lp.Segment(ns='N', degrees=0, minutes=0, seconds=0, ew='E',
+                          distance_ft=213.06, has_bearing=False,
+                          course_note='easterly at right angles to Ridgewood Avenue')
+    west_seg = lp.Segment(ns='S', degrees=0, minutes=0, seconds=0, ew='W',
+                          distance_ft=213.10, has_bearing=False,
+                          course_note='westerly and parallel with first course')
+    assert east_seg.degrees == 90 and east_seg.ew == 'E'
+    assert west_seg.degrees == 90 and west_seg.ew == 'W'
+
 

@@ -17,7 +17,7 @@ import re
 import time
 from typing import Any, Callable, Mapping, Sequence
 
-from llm_parser import LegalDescription, Segment, make_strict_schema
+from llm_parser import LegalDescription, Segment, _align_vision_loop_walk_order, make_strict_schema
 from pydantic import BaseModel, ConfigDict, model_validator
 from legal_street_policy import NYC_STREET_INSTRUCTION
 
@@ -37,14 +37,19 @@ INSTRUCTION = (
     "For corner_to_pob_bearing give a bearing only when the document explicitly "
     "states that bearing from the intersection to POB; otherwise use null. "
     "Do not calculate or infer this bearing from a frontage or from a word direction. "
+    "When the POB tie sentence prints a cardinal or intercardinal word direction from "
+    "the intersection to POB (e.g. 'northerly', 'easterly', 'southwesterly'), copy that "
+    "exact word into pob_direction (otherwise null); never infer pob_direction from frontage. "
     "SURVEY EXTRACTION RULES: "
     "(1) Orientation & North arrow first: if a scan or survey plat is tilted, sideways "
     "(90°/270°), or upside-down (180°), determine true orientation from the title block, "
     "street labels, and drawn NORTH ARROW before determining front_side or directions; "
-    "double-check upside-down or faded 1980s glyphs (6<->9, 3<->8, 5<->6, 1<->7, 0<->8). "
+    "double-check upside-down or faded 1980s/dot-matrix glyphs (6<->9, 3<->8, 5<->6, "
+    "1<->7, 0<->8, 80° vs 8°/9°/0°). "
     "(2) Tie lines & offsets: NEVER include COMMENCING / corner tie calls from a street "
-    "intersection to POB in segments (record the immediate corner distance along main_street "
-    "in distance_to_corner_ft, 0.0 for a corner lot, and compound/dual ties in tie_note); "
+    "intersection to POB in segments (even when the word 'feet' is omitted, e.g. "
+    "'a distance of 317.74 from the intersection' — record that distance in "
+    "distance_to_corner_ft, 0.0 for a corner lot, and compound/dual ties in tie_note); "
     "NEVER include building wall dimensions or fence/setback offsets (FE. 0.1'W, GARAGE, "
     "SHED, 2-sty frame) in segments. "
     "(3) Strict verbatim rule: ALWAYS keep the exact printed numbers, bearings, degrees, "
@@ -52,8 +57,11 @@ INSTRUCTION = (
     "NEVER silently substitute digits (such as changing 54 to 56) to force closure — report "
     "any suspected typo or blurred glyph in Russian in anomaly_note (otherwise null). "
     "(4) Courses, relative NYC directions & inches: use has_bearing=false when a side uses "
-    "cardinal/relative wording (PARALLEL WITH ..., AT RIGHT ANGLES TO ..., interior_angle) "
-    "without a printed compass bearing; capture exact vertex interior_angle when shown; "
+    "cardinal/relative wording (PARALLEL WITH ..., AT RIGHT ANGLES TO ..., interior_angle, "
+    "'easterly', 'westerly', 'northerly', 'southerly') without a printed compass bearing — "
+    "for cardinal wording without printed degrees, use N 0° E for northerly, S 0° E for "
+    "southerly, N 90° E for easterly, and N 90° W for westerly (never 0° for east/west); "
+    "capture exact vertex interior_angle when shown; "
     "convert feet-and-inches and fractional inches accurately to decimal feet (e.g. "
     "25'-6 1/2\" -> 25.5417) while keeping the printed form in distance_source; set "
     "party_wall=true only when explicitly stated as a party wall; use chord bearing + "
@@ -451,6 +459,63 @@ def _normalize_envelope(value: Any) -> dict[str, Any] | None:
     return None
 
 
+def _segments_intersect_proper(
+    a1: tuple[float, float], a2: tuple[float, float],
+    b1: tuple[float, float], b2: tuple[float, float],
+) -> bool:
+    """True when two closed segments strictly cross in their interiors."""
+    def _orient(p: tuple[float, float], q: tuple[float, float], r: tuple[float, float]) -> float:
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+
+    d1 = _orient(a1, a2, b1)
+    d2 = _orient(a1, a2, b2)
+    d3 = _orient(b1, b2, a1)
+    d4 = _orient(b1, b2, a2)
+    return ((d1 > 1e-6 and d2 < -1e-6) or (d1 < -1e-6 and d2 > 1e-6)) and (
+        (d3 > 1e-6 and d4 < -1e-6) or (d3 < -1e-6 and d4 > 1e-6)
+    )
+
+
+def _item_geometry_issue(item: DescriptionItem) -> str | None:
+    """Detect collapsed line polygons, self-crossings or gross >25% closures."""
+    segs = list(item.data.segments)
+    if not item.complete or len(segs) < 3:
+        return None
+    all_measured = all(s.has_bearing and not s.bearing_solved for s in segs)
+    aligned = _align_vision_loop_walk_order(segs, from_vision=True)[0] if all_measured else segs
+    pts: list[tuple[float, float]] = [(0.0, 0.0)]
+    x, y = 0.0, 0.0
+    perimeter = 0.0
+    for seg in aligned:
+        dx, dy = seg.vector
+        if not (math.isfinite(dx) and math.isfinite(dy) and math.isfinite(seg.distance_ft)):
+            return "degenerate_geometry"
+        x += dx
+        y += dy
+        perimeter += seg.distance_ft
+        pts.append((x, y))
+    closure = math.hypot(x, y)
+    if perimeter >= 20.0:
+        verts = pts[:-1]
+        n = len(verts)
+        signed_area = 0.5 * sum(
+            verts[i][0] * verts[(i + 1) % n][1] - verts[(i + 1) % n][0] * verts[i][1]
+            for i in range(n)
+        )
+        if abs(signed_area) < max(1.0, 0.002 * (perimeter / 4.0) ** 2):
+            return "degenerate_geometry"
+        for i in range(n):
+            a1, a2 = verts[i], verts[(i + 1) % n]
+            for j in range(i + 2, n):
+                if i == 0 and j == n - 1:
+                    continue
+                if _segments_intersect_proper(a1, a2, verts[j], verts[(j + 1) % n]):
+                    return "degenerate_geometry"
+    if all_measured and closure > max(20.0, 0.25 * perimeter):
+        return "degenerate_geometry"
+    return None
+
+
 def read_response(raw: str, pages: Sequence[int]) -> Attempt:
     """Validate entries independently; never store raw response or image data."""
     if not isinstance(raw, str):
@@ -480,11 +545,15 @@ def read_response(raw: str, pages: Sequence[int]) -> Attempt:
     # A complete document cannot contain an item explicitly marked incomplete.
     if envelope["complete"] and any(not item.complete for item in items):
         return Attempt(tuple(pages), items, False, False, "inconsistent_completeness")
+    if any(_item_geometry_issue(item) is not None for item in items):
+        return Attempt(tuple(pages), items, envelope["complete"], False, "degenerate_geometry",
+                       issue_detail="сплющенный в линию, самопересекающийся или разорванный контур")
     return Attempt(tuple(pages), items, envelope["complete"], True, None)
 
 
-def _closure_score(attempt: Attempt) -> tuple[int, float]:
-    """More measurable complete contours first, then smaller worst error."""
+def _closure_score(attempt: Attempt) -> tuple[int, int, float]:
+    """Non-degenerate contours first, more measurable contours second, then smaller worst error."""
+    non_degenerate = 0
     closures = []
     for item in attempt.items:
         if (not item.complete or len(item.data.segments) < 3
@@ -496,7 +565,9 @@ def _closure_score(attempt: Attempt) -> tuple[int, float]:
         distance = math.hypot(sum(v[0] for v in vectors), sum(v[1] for v in vectors))
         if math.isfinite(distance):
             closures.append(distance)
-    return (len(closures), -max(closures) if closures else 0.0)
+            if _item_geometry_issue(item) is None:
+                non_degenerate += 1
+    return (non_degenerate, len(closures), -max(closures) if closures else 0.0)
 
 
 def parse_pages(
@@ -595,7 +666,8 @@ def parse_pages(
         attempts.append(attempt)
         issues = {"invalid_json": "некорректный JSON", "invalid_envelope": "неверная структура ответа",
                   "invalid_item": "повреждено описание", "no_usable_result": "нет пригодных сторон",
-                  "inconsistent_completeness": "противоречие в признаке полноты"}
+                  "inconsistent_completeness": "противоречие в признаке полноты",
+                  "degenerate_geometry": "вырожденная или разорванная геометрия контура"}
         issue_label = issues.get(attempt.issue, "неясный ответ")
         if attempt.issue_detail and not attempt.valid_response:
             issue_label = f"{issue_label} ({attempt.issue_detail})"

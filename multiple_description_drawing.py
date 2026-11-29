@@ -196,6 +196,7 @@ def _drawing_description(record: DescriptionSource):
                 if (local_text and matching_lot_pob_hint is not None)
                 else (None, None)
             )
+            pob_dir = pob_dir or getattr(desc, 'pob_direction', None)
             inferred = lp.infer_corner_to_pob_bearing(
                 segs,
                 distance_to_corner_ft=desc.distance_to_corner_ft,

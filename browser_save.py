@@ -732,6 +732,29 @@ def looks_like_loaded_pdf(title: str) -> bool:
     return False
 
 
+def looks_like_loading_viewer(title: str) -> bool:
+    """Страница просмотрщика PDF ещё догружает документ (заголовок — сырой URL).
+
+    Пока обёртка PDF.js и поток файла ещё качаются (например, у Richmond
+    County Clerk ``iapps.courts.state.ny.us/vscms_public/viewer?token=...``),
+    область документа пуста, а заголовок ещё не сменился на ``viewer``.
+    На такой вкладке нельзя сжигать слепой Ctrl+S через ``blind_after``.
+    """
+    lowered = str(title or "").strip().lower()
+    if not lowered or looks_like_cloudflare_page(lowered) or looks_like_loaded_pdf(lowered):
+        return False
+    if (
+        "vscms_public/viewer" in lowered
+        or "/viewer?token=" in lowered
+        or "viewer?token=" in lowered
+        or "iapps.courts.state.ny.us/vscms" in lowered
+    ):
+        return True
+    return lowered in ("loading...", "loading…", "загрузка...", "загрузка…") or lowered.startswith(
+        ("loading... ", "loading… ", "загрузка... ", "загрузка… ", "загрузка страницы")
+    )
+
+
 def looks_like_save_dialog(title: str) -> bool:
     lowered = str(title or "").lower()
     return any(mark in lowered for mark in SAVE_DIALOG_MARKS)
@@ -2559,6 +2582,13 @@ def auto_save_hook(
                 # На странице проверки Ctrl+S сохранит HTML, а не PDF, и сожжёт
                 # единственную попытку — ждём, пока человек пройдёт капчу.
                 state[key] = (f"в закреплённом окне идёт проверка Cloudflare: "
+                              f"[{candidate.executable}] заголовок {candidate.title!r}")
+                ready_since.pop(key, None)
+                return None
+            if looks_like_loading_viewer(candidate.title):
+                # Просмотрщик ещё тянет документ по сети (заголовок пока как URL,
+                # на странице белая область и полоса загрузки): ждём «viewer».
+                state[key] = (f"в закреплённом окне ещё загружается просмотрщик PDF: "
                               f"[{candidate.executable}] заголовок {candidate.title!r}")
                 ready_since.pop(key, None)
                 return None

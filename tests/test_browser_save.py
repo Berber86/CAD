@@ -1443,6 +1443,57 @@ def test_foreground_skips_attach_on_own_process_and_blocks_hung_windows(monkeypa
     assert not any(c[0] in {"attach", "activate"} for c in calls)
 
 
+def test_looks_like_loading_viewer_vs_loaded_and_unknown_titles():
+    loading_url = "iapps.courts.state.ny.us/vscms_public/viewer?token=v2.abc123 — Яндекс\xa0Браузер"
+    assert browser_save.looks_like_loading_viewer(loading_url)
+    assert not browser_save.looks_like_loaded_pdf(loading_url)
+    assert not browser_save.looks_like_loading_viewer("viewer — Яндекс\xa0Браузер")
+    assert browser_save.looks_like_loaded_pdf("viewer — Яндекс\xa0Браузер")
+    # Обычный статический заголовок без URL не считается грузящимся просмотрщиком
+    assert not browser_save.looks_like_loading_viewer("VSCMS Document Viewer")
+
+
+def test_hook_does_not_blind_save_while_vscms_viewer_url_still_loading(tmp_path, monkeypatch):
+    """Регрессия LOT 45 NEW (345#): при URL vscms_public/viewer?token=... документ ещё
+    качается, экран пуст; нельзя тратить слепой Ctrl+S на 15-й с — ждём «viewer»."""
+    moments = iter((0.0, 1.0, 16.0, 45.0, 52.0, 53.5))
+    actions: list[tuple[str, bool]] = []
+    calls = {"n": 0}
+    loading_title = "iapps.courts.state.ny.us/vscms_public/viewer?token=v2.abc — Яндекс\xa0Браузер"
+
+    def windows():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return []
+        if calls["n"] <= 4:  # 1s, 16s (>= blind_after), 45s -> ещё грузится
+            return [_yandex(11, loading_title)]
+        return [_yandex(11, "viewer — Яндекс\xa0Браузер")]
+
+    monkeypatch.setattr(browser_save, "available", lambda: True)
+
+    def save(target, *, windows, require_pdf_title=True, **_kwargs):
+        title = windows()[0].title
+        actions.append((title, require_pdf_title))
+        Path(target).write_bytes(b"%PDF-1.7 loaded")
+        return Path(target)
+
+    monkeypatch.setattr(browser_save, "save_pdf_if_possible", save)
+    hook = browser_save.auto_save_hook(
+        tmp_path, ready_delay=4.0, blind_after=15.0, stable_for=1.0,
+        windows_fn=windows, monotonic=lambda: next(moments),
+    )
+    hook.before_open("2538672")
+    assert hook("2538672") is None  # 1.0s
+    assert hook("2538672") is None  # 16.0s -> НЕ жмём слепой Ctrl+S!
+    assert "ещё загружается просмотрщик PDF" in hook.state("2538672")
+    assert hook("2538672") is None  # 45.0s -> всё ещё не жжём
+    assert actions == []
+    assert hook("2538672") is None  # 52.0s -> появился заголовок 'viewer'
+    assert hook("2538672") == tmp_path / "tsai_step0_2538672.pdf"  # 53.5s -> скачано!
+    assert actions == [("viewer — Яндекс\xa0Браузер", True)]
+
+
+
 
 
 

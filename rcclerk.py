@@ -705,6 +705,8 @@ def browser_doctor(endorsement_id: int | str, *, folder: str | Path | None = Non
             verdict = "заголовок опознан как загруженный PDF"
         elif browser_save.looks_like_cloudflare_page(window.title):
             verdict = "идёт проверка Cloudflare — отметьте «я не робот» прямо в этой вкладке"
+        elif browser_save.looks_like_loading_viewer(window.title):
+            verdict = "просмотрщик PDF ещё загружается (заголовок пока как URL, ждём «viewer»)"
         else:
             verdict = "заголовок не похож на PDF"
         if preferred != "auto" and not browser_save.matches_browser(window, preferred):
@@ -886,10 +888,46 @@ def download_with_fallback(
                 return None
             time.sleep(max(0.05, float(poll)))
 
+    def _hook_shows_loading_viewer() -> bool:
+        if auto_save is None:
+            return False
+        state_fn = getattr(auto_save, "state", None)
+        if callable(state_fn):
+            try:
+                if "ещё загружается просмотрщик PDF" in str(state_fn(endorsement_id) or ""):
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            import browser_save
+
+            handle_fn = getattr(auto_save, "window_handle", None)
+            if callable(handle_fn):
+                hwnd = handle_fn(endorsement_id)
+                if hwnd is not None and browser_save.available():
+                    win = next(
+                        (w for w in browser_save.list_windows() if int(w.handle) == int(hwnd)),
+                        None,
+                    )
+                    if win is not None and browser_save.looks_like_loading_viewer(win.title):
+                        return True
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
     try:
         result = wait_wave(watch_timeout)
         if result is not None:
             return result
+        loading_grace = min(25.0, float(watch_timeout) * 0.6)
+        if loading_grace > 0.0 and _hook_shows_loading_viewer():
+            step(
+                f"просмотрщик в браузере ещё догружается — жду до "
+                f"{int(round(loading_grace))} с перед вызовом доктора…"
+            )
+            result = wait_wave(loading_grace)
+            if result is not None:
+                return result
         doctor_note = ""
         shot_dir = Path(fail_dir) if fail_dir is not None else target.parent
         if prompt_operator is not None or ui_doctor is not None:
@@ -943,6 +981,14 @@ def download_with_fallback(
                             saved_now = auto_save(endorsement_id)
                             if saved_now is not None and Path(saved_now).is_file():
                                 return Path(saved_now)
+                            if watch_timeout >= 5.0:
+                                time.sleep(1.1)
+                                check_stop()
+                                saved_now = auto_save(endorsement_id)
+                                if saved_now is not None and Path(saved_now).is_file():
+                                    return Path(saved_now)
+                        except DownloadStopped:
+                            raise
                         except Exception:  # noqa: BLE001
                             pass
                     return None
@@ -955,8 +1001,11 @@ def download_with_fallback(
                         folder=shot_dir,
                         goal=(
                             f"Скачать PDF документа №{endorsement_id} (Richmond County Clerk) в папку «Загрузки». "
-                            "Если PDF открыт в браузере — нажать кнопку скачивания/сохранения; если открыто "
-                            "всплывающее окно или подтверждение — подтвердить/закрыть мешающий баннер; при Cloudflare — сдаться."
+                            "Если PDF открыт в браузере — нажать кнопку скачивания/сохранения (например ↓ в правом верхнем углу); "
+                            "если область документа ещё пустая и видна синяя полоса загрузки — сделать паузу 6 с "
+                            "(а при застрявшей загрузке во 2-м раунде обновить страницу F5); "
+                            "если открыто всплывающее окно или подтверждение — подтвердить/закрыть баннер; "
+                            "при Cloudflare или HTTP 429/ошибке сервера — сразу вернуть status='give_up'."
                         ),
                         symptom=(
                             f"После {int(watch_timeout)} с ожидания PDF в «Загрузках» не появился. "

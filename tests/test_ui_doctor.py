@@ -451,6 +451,56 @@ def test_rcclerk_second_wave_resets_auto_save_after_doctor_acted(tmp_path):
     assert saved.read_bytes().startswith(b"%PDF-1.4 wave2")
 
 
+def test_rcclerk_waits_for_loading_viewer_grace_before_calling_ui_doctor(tmp_path):
+    """Если по истечении watch_timeout просмотрщик ещё догружается (URL vscms_public/viewer),
+    rcclerk даёт бесплатную волну догрузки и НЕ тратит вызов платного UI Doctor."""
+    dl = tmp_path / "dl"
+    dl.mkdir()
+    dst = tmp_path / "LOT 45 NEW.pdf"
+    doctor_calls = []
+    steps: list[str] = []
+    calls = {"n": 0}
+
+    class LoadingHook:
+        def before_open(self, _eid): pass
+        def cleanup(self, _eid): pass
+        def window_handle(self, _eid): return 77
+        def state(self, _eid):
+            return (
+                "в закреплённом окне ещё загружается просмотрщик PDF: [browser.exe] "
+                "заголовок 'iapps.courts.state.ny.us/vscms_public/viewer?token=v2.abc'"
+            )
+        def __call__(self, _eid):
+            calls["n"] += 1
+            if any("ещё догружается" in s for s in steps):  # догрузился уже в grace-волне!
+                saved = dl / "viewer_grace.pdf"
+                saved.write_bytes(b"%PDF-1.4 grace loaded")
+                return saved
+            return None
+
+    def fake_opener(req, **_kw):
+        raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, None)
+
+    saved, rung = rcclerk.download_with_fallback(
+        "2538672",
+        dst,
+        opener=fake_opener,
+        open_browser=lambda _url: None,
+        downloads_dir=dl,
+        watch_timeout=0.12,
+        poll=0.05,
+        auto_save=LoadingHook(),
+        on_step=steps.append,
+        fail_dir=tmp_path,
+        ui_doctor=lambda **kw: doctor_calls.append(kw),
+    )
+    assert rung == "browser"
+    assert saved.read_bytes() == b"%PDF-1.4 grace loaded"
+    assert any("ещё догружается" in s for s in steps)
+    assert doctor_calls == []
+
+
+
 def test_nyc_portal_drive_portal_recovers_via_ui_doctor_card_and_skips_captcha(tmp_path, monkeypatch):
     win = _browser_win(33, title="NYC Portal")
     monkeypatch.setattr(browser_save, "available", lambda: True)

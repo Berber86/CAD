@@ -25,11 +25,12 @@
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Iterable, Optional, Sequence
 from urllib.parse import urlencode
 
 #: Адрес сайта (можно переопределить в тестах и настройках).
@@ -534,12 +535,43 @@ PARTIAL_SUFFIXES = (".crdownload", ".part", ".tmp", ".download")
 
 
 def _default_downloads_dir() -> Path:
-    return Path.home() / "Downloads"
+    import downloads_locator
+
+    return downloads_locator.primary_downloads_dir()
+
+
+_BUILTIN_DEFAULT_DOWNLOADS_DIR = _default_downloads_dir
 
 
 def default_downloads_dir() -> Path:
-    """Папка «Загрузки» текущего пользователя (куда браузер сохраняет файлы)."""
+    """Папка «Загрузки» активного браузера или текущего пользователя."""
     return _default_downloads_dir()
+
+
+def _iter_dirs(folder: str | Path | Sequence[str | Path]) -> tuple[Path, ...]:
+    if isinstance(folder, (str, Path)):
+        return (Path(folder),)
+    return tuple(Path(item) for item in folder)
+
+
+def candidate_downloads_dirs(downloads_dir: str | Path | None = None) -> tuple[Path, ...]:
+    """
+    Упорядоченный список папок загрузок: главная + резервные папки других браузеров/профилей.
+
+    Если в тестах передана сторонняя ``downloads_dir`` или подменена ``_default_downloads_dir``,
+    возвращает строго одну указанную папку без выхода в файловую систему ПК.
+    """
+    import downloads_locator
+
+    if _default_downloads_dir is not _BUILTIN_DEFAULT_DOWNLOADS_DIR:
+        return (Path(downloads_dir) if downloads_dir is not None else _default_downloads_dir(),)
+    builtin = _default_downloads_dir()
+    if downloads_dir is not None:
+        given = Path(downloads_dir)
+        if os.path.normcase(str(given)) != os.path.normcase(str(builtin)):
+            return (given,)
+        return downloads_locator.candidate_downloads_dirs(given)
+    return downloads_locator.candidate_downloads_dirs(builtin)
 
 
 def _open_in_browser(url: str) -> None:
@@ -556,59 +588,63 @@ def _is_pdf_file(path: Path) -> bool:
         return False
 
 
-def _pdf_snapshot(folder: str | Path) -> dict[Path, tuple[int, int]]:
-    """Снимок уже лежащих в папке PDF: ``resolved_path -> (mtime_ns, size)``."""
+def _pdf_snapshot(folder: str | Path | Sequence[str | Path]) -> dict[Path, tuple[int, int]]:
+    """Снимок уже лежащих в папке(ах) PDF: ``resolved_path -> (mtime_ns, size)``."""
     snapshot: dict[Path, tuple[int, int]] = {}
-    try:
-        paths = list(Path(folder).glob("*.pdf"))
-    except OSError:
-        return snapshot
-    for path in paths:
-        if path.suffix.lower() in PARTIAL_SUFFIXES:
-            continue
+    for dir_path in _iter_dirs(folder):
         try:
-            st = path.stat()
-            snapshot[path.resolve()] = (int(st.st_mtime_ns), int(st.st_size))
+            paths = list(dir_path.glob("*.pdf"))
         except OSError:
             continue
+        for path in paths:
+            if path.suffix.lower() in PARTIAL_SUFFIXES:
+                continue
+            try:
+                st = path.stat()
+                snapshot[path.resolve()] = (int(st.st_mtime_ns), int(st.st_size))
+            except OSError:
+                continue
     return snapshot
 
 
 def find_new_pdf(
-    folder: str | Path,
+    folder: str | Path | Sequence[str | Path],
     *,
     since: float | None = None,
     ignore_snapshot: dict[Path, tuple[int, int]] | None = None,
 ) -> Optional[Path]:
     """
-    Самый свежий готовый PDF в папке, появившийся после ``since`` (время в секундах).
+    Самый свежий готовый PDF в папке (или нескольких папках), появившийся после ``since``.
 
     Недокачанные файлы (``.crdownload`` и подобные) и файлы без сигнатуры ``%PDF-``
     пропускаются: принять недокачанный документ за документ хуже, чем подождать.
     """
     candidates: list[tuple[float, Path]] = []
-    try:
-        paths = list(Path(folder).glob("*.pdf"))
-    except OSError:
-        return None
-    for path in paths:
-        if path.suffix.lower() in PARTIAL_SUFFIXES:
-            continue
+    seen_files: set[str] = set()
+    for dir_path in _iter_dirs(folder):
         try:
-            st = path.stat()
-            mtime = st.st_mtime
+            paths = list(dir_path.glob("*.pdf"))
         except OSError:
             continue
-        if ignore_snapshot is not None:
-            try:
-                prev = ignore_snapshot.get(path.resolve())
-            except OSError:
-                prev = None
-            if prev == (int(st.st_mtime_ns), int(st.st_size)):
+        for path in paths:
+            if path.suffix.lower() in PARTIAL_SUFFIXES:
                 continue
-        if since is not None and mtime < since:
-            continue
-        candidates.append((mtime, path))
+            try:
+                resolved = path.resolve()
+                st = path.stat()
+                mtime = st.st_mtime
+            except OSError:
+                continue
+            key = os.path.normcase(str(resolved))
+            if key in seen_files:
+                continue
+            seen_files.add(key)
+            if ignore_snapshot is not None:
+                if ignore_snapshot.get(resolved) == (int(st.st_mtime_ns), int(st.st_size)):
+                    continue
+            if since is not None and mtime < since:
+                continue
+            candidates.append((mtime, path))
     # Не открываем каждый PDF в папке на каждом опросе: сначала самые свежие,
     # и первая же настоящая сигнатура PDF — ответ. Недействительный свежий
     # файл не мешает проверить следующий по времени.
@@ -619,26 +655,27 @@ def find_new_pdf(
 
 
 def has_active_download(
-    folder: str | Path,
+    folder: str | Path | Sequence[str | Path],
     *,
     since: float | None = None,
 ) -> bool:
-    """True, если в папке загрузок прямо сейчас докачивается временный файл браузера."""
-    try:
-        entries = list(Path(folder).iterdir())
-    except OSError:
-        return False
-    for path in entries:
-        if path.suffix.lower() not in PARTIAL_SUFFIXES:
-            continue
+    """True, если в папке(ах) загрузок прямо сейчас докачивается временный файл браузера."""
+    for dir_path in _iter_dirs(folder):
         try:
-            st = path.stat()
+            entries = list(dir_path.iterdir())
         except OSError:
             continue
-        if since is not None and st.st_mtime < since:
-            continue
-        if path.is_file():
-            return True
+        for path in entries:
+            if path.suffix.lower() not in PARTIAL_SUFFIXES:
+                continue
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            if since is not None and st.st_mtime < since:
+                continue
+            if path.is_file():
+                return True
     return False
 
 
@@ -849,7 +886,9 @@ def download_with_fallback(
             step("прямое скачивание закрыто проверкой Cloudflare — открываю браузер")
             break
 
-    folder = Path(downloads_dir) if downloads_dir is not None else _default_downloads_dir()
+    watch_dirs = candidate_downloads_dirs(downloads_dir)
+    folder = watch_dirs[0]
+    extra_dirs_note = f" (а также: {', '.join(str(p) for p in watch_dirs[1:])})" if len(watch_dirs) > 1 else ""
     open_it = open_browser or _open_in_browser
     # Запоминаем существующие окна до открытия URL: даже если в другом браузерном
     # окне уже открыт PDF, не будем посылать ему Ctrl+S вместо новой вкладки.
@@ -862,7 +901,7 @@ def download_with_fallback(
     # Небольшой запас: время файла может оказаться чуть раньше времени открытия,
     # но файлы, уже лежавшие в «Загрузках» до открытия текущей ссылки, не берём
     # повторно (например RCC-*.pdf от предыдущего документа в той же серии).
-    seen_before = _pdf_snapshot(folder)
+    seen_before = _pdf_snapshot(watch_dirs)
     since = time.time() - 1.0
     try:
         open_it(url)
@@ -891,10 +930,10 @@ def download_with_fallback(
         deadline = time.monotonic() + max(0.0, float(seconds))
         while True:
             check_stop()
-            found = find_new_pdf(folder, since=since, ignore_snapshot=seen_before)
+            found = find_new_pdf(watch_dirs, since=since, ignore_snapshot=seen_before)
             if found is not None:
                 shutil.copyfile(found, target)
-                _drop_our_pending(found, folder)
+                _drop_our_pending(found, found.parent)
                 _cleanup_save()
                 step(f"файл взят из загрузок: {found.name}")
                 return target, "browser"
@@ -906,7 +945,7 @@ def download_with_fallback(
                     saved = None
                 if saved is not None and Path(saved).is_file():
                     shutil.copyfile(saved, target)
-                    _drop_our_pending(Path(saved), folder)
+                    _drop_our_pending(Path(saved), Path(saved).parent)
                     _cleanup_save()
                     step("PDF сохранён через Ctrl+S в окне браузера")
                     return target, "browser"
@@ -992,7 +1031,7 @@ def download_with_fallback(
 
                 def verify_pdf_ready() -> Optional[Path]:
                     verify_calls["n"] += 1
-                    found_now = find_new_pdf(folder, since=since, ignore_snapshot=seen_before)
+                    found_now = find_new_pdf(watch_dirs, since=since, ignore_snapshot=seen_before)
                     if found_now is not None:
                         return found_now
                     if verify_calls["n"] > 1 and auto_save is not None:
@@ -1050,7 +1089,7 @@ def download_with_fallback(
                         if verified_path is not None and Path(verified_path).is_file():
                             saved_src = Path(verified_path)
                             shutil.copyfile(saved_src, target)
-                            _drop_our_pending(saved_src, folder)
+                            _drop_our_pending(saved_src, saved_src.parent)
                             _cleanup_save()
                             step("ИИ-доктор помог получить PDF документа")
                             return target, "browser"
@@ -1088,7 +1127,7 @@ def download_with_fallback(
     _cleanup_save()
     waited_doctor = prompt_operator is not None or ui_doctor is not None
     raise ManualStepNeeded(
-        f"PDF не появился в «{folder}» за {int(watch_timeout)} с ожидания"
+        f"PDF не появился в «{folder}»{extra_dirs_note} за {int(watch_timeout)} с ожидания"
         f"{' плюс вторая волна после «доктора»' if waited_doctor else ''}. "
         f"Ссылка: {url}. Если во вкладке висит проверка Cloudflare — отметьте "
         "«я не робот» и дайте PDF догрузиться, затем нажмите Ctrl+S в его окне; "

@@ -908,8 +908,10 @@ def adopt_downloads(
     """
     target = Path(folder)
     target.mkdir(parents=True, exist_ok=True)
-    source = rcclerk.find_new_pdf(downloads) if downloads is not None else rcclerk.find_new_pdf(
-        rcclerk._default_downloads_dir()  # noqa: SLF001 - та же папка, что у загрузки документа
+    source = (
+        rcclerk.find_new_pdf(downloads)
+        if downloads is not None
+        else rcclerk.find_new_pdf(rcclerk.candidate_downloads_dirs())
     )
     if source is None:
         return None

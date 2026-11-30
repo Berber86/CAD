@@ -438,9 +438,21 @@ def download_pdf_via_viewer(
     focus = focus_fn or _focus
     target = Path(destination)
     target.parent.mkdir(parents=True, exist_ok=True)
-    folder = Path(downloads_dir) if downloads_dir is not None else rcclerk.default_downloads_dir()
+    watch_dirs = rcclerk.candidate_downloads_dirs(downloads_dir)
+    folder = watch_dirs[0]
+    extra_dirs_note = f" (а также: {', '.join(str(p) for p in watch_dirs[1:])})" if len(watch_dirs) > 1 else ""
     artifact_dir = Path(fail_dir) if fail_dir is not None else target.parent
     live_cooldown = sleep is time.sleep and monotonic is time.monotonic
+    seen_before = rcclerk._pdf_snapshot(watch_dirs)  # noqa: SLF001 - защита от уже лежащих PDF
+
+    def _find_pdf_any(since_ts: float) -> Optional[Path]:
+        if find_pdf_fn is rcclerk.find_new_pdf:
+            return rcclerk.find_new_pdf(watch_dirs, since=since_ts, ignore_snapshot=seen_before)
+        for cand_dir in watch_dirs:
+            found_cand = find_pdf_fn(cand_dir, since=since_ts)
+            if found_cand is not None:
+                return Path(found_cand)
+        return None
 
     def say(message: str) -> None:
         if progress is not None:
@@ -639,7 +651,7 @@ def download_pdf_via_viewer(
             return None
 
     def pdf_or_save_dialog():
-        found_pdf = find_pdf_fn(folder, since=since)
+        found_pdf = _find_pdf_any(since)
         if found_pdf is not None:
             return ("pdf", Path(found_pdf))
         if window is not None and browser_save.available():
@@ -647,7 +659,7 @@ def download_pdf_via_viewer(
                 browser_save.confirm_open_save_dialog(window.handle)
             except Exception:  # noqa: BLE001
                 pass
-            found_pdf = find_pdf_fn(folder, since=since)
+            found_pdf = _find_pdf_any(since)
             if found_pdf is not None:
                 return ("pdf", Path(found_pdf))
         if window is not None:
@@ -666,6 +678,7 @@ def download_pdf_via_viewer(
 
     while True:
         check_stop()
+        seen_before = rcclerk._pdf_snapshot(watch_dirs)  # noqa: SLF001 - обновляем снимок на попытку
         if attempt == 0:
             if already_open:
                 say("читалка уже открыта кликом из результатов — жду живую страницу документа…")
@@ -856,7 +869,7 @@ def download_pdf_via_viewer(
                     f"документ большой ({doc_pages} стр.) — увеличиваю ожидание PDF до "
                     f"{int(round(effective_download_wait))} с"
                 )
-        say(f"жду, пока PDF упадёт в «{folder}»…")
+        say(f"жду, пока PDF упадёт в «{folder}»{extra_dirs_note}…")
 
         found: Optional[Path] = None
         retry_429_error = ""
@@ -867,12 +880,12 @@ def download_pdf_via_viewer(
         seen_save_dialogs: set[int] = set()
         while found is None:
             check_stop()
-            found = find_pdf_fn(folder, since=since)
+            found = _find_pdf_any(since)
             if found is not None:
                 break
             now = monotonic()
             if now >= download_deadline:
-                if now < active_grace_cap and rcclerk.has_active_download(folder, since=since):
+                if now < active_grace_cap and rcclerk.has_active_download(watch_dirs, since=since):
                     if not announced_active_download:
                         announced_active_download = True
                         say("браузер ещё докачивает PDF в «Загрузки» — жду завершения…")
@@ -974,7 +987,7 @@ def download_pdf_via_viewer(
 
         if found is None and ui_doctor is not None:
             doc_res = call_ui_doctor(
-                symptom=f"после нажатия OK PDF не появился в «{folder}» за {int(effective_download_wait)} с.",
+                symptom=f"после нажатия OK PDF не появился в «{folder}»{extra_dirs_note} за {int(effective_download_wait)} с.",
                 goal=(
                     "Довести сохранение PDF документа ACRIS до скачивания в «Загрузки» "
                     "(подтвердить диалог сохранения, нажать OK или разрешить загрузку). "
@@ -982,12 +995,12 @@ def download_pdf_via_viewer(
                     "или другая HTTP-ошибка (403/405/503), НЕ нажимайте Save или OK — это "
                     "усугубляет блокировку! Верните status='give_up', give_up_reason='http_429_rate_limit'."
                 ),
-                verify_fn=lambda: find_pdf_fn(folder, since=since),
+                verify_fn=lambda: _find_pdf_any(since),
             )
             if doc_res is not None and getattr(doc_res, "resolved", False) and getattr(doc_res, "verify_result", None):
                 found = Path(doc_res.verify_result)
             elif doc_res is not None and getattr(doc_res, "acted", False):
-                found = wait_for(lambda: find_pdf_fn(folder, since=since), 8.0)
+                found = wait_for(lambda: _find_pdf_any(since), 8.0)
             if found is None:
                 give_reason = str(getattr(doc_res, "give_up_reason", "") or "").lower()
                 if "429" in give_reason or "rate" in give_reason:
@@ -1017,7 +1030,7 @@ def download_pdf_via_viewer(
                     browser_save.dismiss_stale_save_dialogs()
                 except Exception:  # noqa: BLE001
                     pass
-            raise manual(f"PDF не появился в «{folder}» за {int(effective_download_wait)} с.{shot}")
+            raise manual(f"PDF не появился в «{folder}»{extra_dirs_note} за {int(effective_download_wait)} с.{shot}")
         _clear_rate_limit_streak()
         shutil.copyfile(found, target)
         if windows_fn is browser_save.list_windows and browser_save.available():

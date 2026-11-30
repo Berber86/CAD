@@ -165,6 +165,7 @@ import browser_save
 import console_window
 import deed_intake
 import deed_store
+import downloads_locator
 import job_queue
 import nyc_portal
 import ocr_pages
@@ -632,6 +633,9 @@ class SurveyApp(ctk.CTk):
         self.vision_format_var = ctk.StringVar(value=_VISION_FORMAT_LABELS[raw_fmt])
         pref_browser = browser_save.set_preferred_browser(
             browser_save.preferred_browser_from_config(self.config_data)
+        )
+        downloads_locator.set_configured_downloads_dir(
+            downloads_locator.downloads_dir_from_config(self.config_data)
         )
         self.preferred_browser_var = ctk.StringVar(
             value=browser_save.preferred_browser_label(pref_browser)
@@ -5071,6 +5075,13 @@ class SurveyApp(ctk.CTk):
             self._post(kind, self._step0_timestamp(line), generation=worker_generation)
 
         downloads = rcclerk.default_downloads_dir()
+        watch_dirs = rcclerk.candidate_downloads_dirs(downloads)
+        if include_our and (len(watch_dirs) > 1 or downloads != Path.home() / "Downloads"):
+            extra_note = downloads_locator.format_dirs_note(watch_dirs)
+            progress(
+                f"папка «Загрузок» браузера: {downloads}"
+                + (f" (также отслеживаю: {extra_note})" if extra_note else "")
+            )
         if include_our and deed_intake.step0_source_name(borough) == "ACRIS":
             progress("ACRIS: список — прямым запросом сразу по 99 строк; документ открою в читалке браузера и нажму дискету (Save) → OK, PDF заберу из «Загрузок»")
         auto_save = None
@@ -5572,8 +5583,9 @@ class SurveyApp(ctk.CTk):
             self._set_status(f"Шаг 0: файл не принят — {exc}", error=True)
             return
         if record is None:
+            checked_dirs = ", ".join(str(p) for p in rcclerk.candidate_downloads_dirs())
             self._set_status(
-                "Шаг 0: в «Загрузках» нет нового PDF. Скачайте документ в браузере и повторите.",
+                f"Шаг 0: в «Загрузках» ({checked_dirs}) нет нового PDF. Скачайте документ в браузере и повторите.",
                 warn=True,
             )
             return
@@ -12495,6 +12507,9 @@ class SurveyApp(ctk.CTk):
         self.config_data = load_config()
         pref_browser = browser_save.set_preferred_browser(
             browser_save.preferred_browser_from_config(self.config_data)
+        )
+        downloads_locator.set_configured_downloads_dir(
+            downloads_locator.downloads_dir_from_config(self.config_data)
         )
         self.preferred_browser_var.set(browser_save.preferred_browser_label(pref_browser))
         self._page_search_threshold = legal_page_search.configured_threshold(self.config_data)

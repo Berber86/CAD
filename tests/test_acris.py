@@ -352,3 +352,30 @@ def test_fetch_open_data_rows_queries_legals_and_master_and_sorts():
     assert rows[0].recorded == datetime(2024, 10, 10, 15, 0, 18)
     assert rows[1].image_url.endswith("doc_id=FT_3100000826110")
 
+
+def test_open_data_retries_once_on_transient_503(monkeypatch):
+    import json
+    import urllib.error
+
+    monkeypatch.setattr("time.sleep", lambda _sec: None)
+    calls = {"n": 0}
+
+    def opener(request, timeout=0):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise urllib.error.HTTPError(request.full_url, 503, "Service Unavailable", {}, None)
+        if "8h5j-fqxa" in request.full_url:
+            return _FakeResponse(json.dumps([{"document_id": "2020022600961001"}]).encode("utf-8"))
+        return _FakeResponse(json.dumps([{
+            "document_id": "2020022600961001",
+            "crfn": "2020000099999",
+            "doc_type": "DEED",
+            "document_date": "2020-02-26T00:00:00.000",
+            "recorded_datetime": "2020-03-01T10:00:00.000",
+        }]).encode("utf-8"))
+
+    rows = acris.fetch_open_data_rows("Brooklyn", 8799, 130, opener=opener)
+    assert calls["n"] == 3
+    assert [r.document_id for r in rows] == ["2020022600961001"]
+
+

@@ -1037,8 +1037,9 @@
   },
   "deed_intake": {
     "preferred_browser": "auto",
+    "downloads_dir": "",
     "ai_doctor_enabled": true,
-    "comment": "Шаг 0: preferred_browser ('auto', 'chrome', 'edge', 'yandex', 'firefox', 'brave', 'opera') задаёт приоритетный браузер для NYC Portal, ACRIS и Клерка; ai_doctor_enabled включает ИИ-доктора браузера (Hydra gpt-6-luna, reasoning medium, до 2 раундов) в автопотоке"
+    "comment": "Шаг 0: preferred_browser ('auto', 'chrome', 'edge', 'yandex', 'firefox', 'brave', 'opera') задаёт приоритетный браузер для NYC Portal, ACRIS и Клерка; downloads_dir — необязательный явный каталог загрузок браузера (пусто = автоопределение из Chrome/Edge/Yandex/Firefox и Windows); ai_doctor_enabled включает ИИ-доктора браузера (Hydra gpt-6-luna, reasoning medium, до 2 раундов) в автопотоке"
   },
   "telemetry": {
     "enabled": true,

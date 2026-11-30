@@ -236,6 +236,7 @@ def _fetch_open_data_json(
     timeout: float = 45.0,
     source_label: str = "ACRIS Master",
 ) -> list:
+    import time
     import urllib.error
     import urllib.parse
     import urllib.request
@@ -248,13 +249,19 @@ def _fetch_open_data_json(
         ),
         "Accept": "application/json",
     })
-    try:
-        with _open(request, timeout=timeout, opener=opener) as response:
-            payload = response.read()
-    except urllib.error.HTTPError as exc:
-        raise AcrisError(f"NYC Open Data ответил {exc.code} вместо данных {source_label}") from exc
-    except Exception as exc:  # noqa: BLE001
-        raise AcrisError(f"не удалось спросить NYC Open Data ({source_label}): {exc}") from exc
+    payload = b""
+    for attempt in range(2):
+        try:
+            with _open(request, timeout=timeout, opener=opener) as response:
+                payload = response.read()
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code in (429, 502, 503, 504) and attempt == 0:
+                time.sleep(1.5)
+                continue
+            raise AcrisError(f"NYC Open Data ответил {exc.code} вместо данных {source_label}") from exc
+        except Exception as exc:  # noqa: BLE001
+            raise AcrisError(f"не удалось спросить NYC Open Data ({source_label}): {exc}") from exc
     try:
         data = json.loads(payload.decode("utf-8", errors="replace"))
     except ValueError as exc:

@@ -608,15 +608,34 @@ def search_pdf(path: str | Path, config: Mapping[str, Any] | None, *, api_key: s
                 pending = [n for n in pending if n not in observed]
             # A cache read costs no live attempt. When some cached answers are
             # missing, ask only those pages, without retrying count by itself.
-            # Повторов немного: недооценённая страница всё равно попадёт в
-            # кандидаты как неполная, а живой прогон 24.11.2026 показал, как
-            # один батч гоняли пять раз по ~150 с тайм-аута подряд.
+            # Если PRIMARY упал по тайм-ауту — повторный запрос на него не тратим
+            # (экономим до 2 минут ожидания на заведомо висящей модели) и сразу
+            # переключаемся на запасной Jev.
+            last_primary_timeout = (
+                not used_cache
+                and bool(local_attempts)
+                and local_attempts[-1].get("model") == PRIMARY
+                and local_attempts[-1].get("source") == "network"
+                and local_attempts[-1].get("error_kind") == "timeout"
+            )
             microsoft_attempts = 0 if used_cache else 1
-            while pending and microsoft_attempts < 2 and not auth_rejected.is_set():
+            while (
+                pending
+                and microsoft_attempts < 2
+                and not last_primary_timeout
+                and not auth_rejected.is_set()
+            ):
                 if not attempt(pending, PRIMARY, False):
                     break
                 microsoft_attempts += 1
                 pending = [n for n in pending if n not in observed]
+                if (
+                    local_attempts
+                    and local_attempts[-1].get("model") == PRIMARY
+                    and local_attempts[-1].get("source") == "network"
+                    and local_attempts[-1].get("error_kind") == "timeout"
+                ):
+                    break
             for _ in range(2):
                 if not pending or auth_rejected.is_set():
                     break

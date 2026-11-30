@@ -1738,7 +1738,11 @@ class LegalDescription(BaseModel):
     )
     lot_number: str | None = Field(
         default=None,
-        description="Номер лота (Lot), например '129' или '59'",
+        description=(
+            "Номер налогового лота (Tax Lot), например '129' или '59' — ТОЛЬКО если явно "
+            "указан в документе как Lot / Tax Lot (напр. 'Block 2901, Lot 53'); НИКОГДА не "
+            "берите номер дома из почтового адреса (напр. '15' из '15 MOSEL LOOP'), иначе null"
+        ),
     )
     borough_or_city: str | None = Field(
         default=None,
@@ -2697,7 +2701,7 @@ CRITICAL SURVEY RULES
    - `cross_street_former`: former name of the intersecting street only when explicitly associated with it in the document, otherwise null.
    - `cross_street`: exact name as read for the intersecting street, else null. `cross_street_corrected`: corrected spelling if changed, otherwise null; never replace the original in `cross_street`.
    - `cross_street_side_index`: 0-based index in `segments` of the side abutting `cross_street` ONLY if this is a corner lot (`distance_to_corner_ft == 0`), else null.
-   - `block_number`, `lot_number`, `borough_or_city`: extract NYC/county Block, Lot, and Borough/City if present, else null.
+   - `block_number`, `lot_number`, `borough_or_city`: extract NYC/county Block, Lot, and Borough/City ONLY when explicitly stated as Tax Block / Tax Lot / Lot No. / 'Lot ...'. NEVER use a street/building house number (e.g. '15' from '15 MOSEL LOOP' or 'PREMISES: 15 ...') as `lot_number`; if no explicit Lot number is present, return null.
 7. COURSE_NOTE FOR FRONTAGE SEGMENT (street side of the lot):
    - For the segment at `front_segment_index` (the lot side fronting `main_street`), `course_note` must contain ONLY the exact street name as printed — e.g. "Hylan Boulevard", "East 64th Street", "Fort Hamilton Parkway".
    - NEVER include explanatory phrases like "along the northerly side of", "PARALLEL WITH ...", "AT RIGHT ANGLES TO ...", "side of", "the", or any direction words in `course_note` for the frontage segment. The CAD engine prints only the street name there; bearing and distance are printed separately.
@@ -2714,7 +2718,7 @@ Extract the lot geometry and survey metadata into JSON."""
 VISION_USER_PROMPT = """Examine the attached survey / title document image(s) carefully (note: photos may be 1980s blueprints/hand-drafted plats at an arbitrary rotation or tilt, or multiple close-up shots of the same survey).
 1. ORIENTATION & NORTH ARROW FIRST: Check if any image is rotated (90°/180°/270° or tilted), locate the Title Block and the drawn NORTH ARROW ("N"), and establish true North before reading directions. Never assume the top of the photo is North!
 2. EXACT BOUNDARY CALLS & 1980s GLYPHS: Read lot boundary dimensions (including fractional inches like `25'-6 1/2"` -> `25.5417`) and bearings (or NYC relative notes like `PARALLEL WITH ...` / `AT RIGHT ANGLES TO ...`). Watch carefully for upside-down `6` vs `9` and faded/handwritten `3` vs `8`, `5` vs `6`, `1` vs `7`, `0` vs `8`.
-3. INTERIOR ANGLES & STREETS: Check inside every parcel corner for printed interior angles (such as `93°33'29.5"`) -> `interior_angle`. Read street names, subtitles in parentheses, corner tie distances (`distance_to_corner_ft`), and Block/Lot/Borough.
+3. INTERIOR ANGLES & STREETS: Check inside every parcel corner for printed interior angles (such as `93°33'29.5"`) -> `interior_angle`. Read street names, subtitles in parentheses, corner tie distances (`distance_to_corner_ft`), and Block/Lot/Borough (NEVER put a building house/street number such as `15` from `15 MOSEL LOOP` into `lot_number` — extract `lot_number` only when explicitly labeled `Lot` / `Tax Lot`, otherwise `null`).
 4. CLOSED LOOP & MULTI-PHOTO CHECK (VERBATIM DIGITS ONLY): If multiple photos of the same lot are attached, cross-reference overview and close-ups. Walk the parcel boundary in continuous loop order, excluding COMMENCING / corner tie lines and building/fence offsets from `segments`. NEVER silently change a printed number (e.g. `54` -> `56`) just to force closure: keep exact printed numbers in `segments` and report any suspected typo or blurred glyph in Russian in `anomaly_note`."""
 
 
@@ -5872,6 +5876,63 @@ def detect_typo_suspicions(
     return suspicions
 
 
+_LOT_EXPLICIT_CONTEXT_TEMPLATE = (
+    r"\b(?:tax\s+)?lots?\s*(?:no\.?|#|number|:)?\s*"
+    r"(?:(?:\d+[A-Za-z-]*\s*(?:,|and|&|/|-|through|to)\s*)*)0*{num}\b"
+)
+_ADDRESS_STREET_TYPE_RE = (
+    r"(?:loop|street|st\.?|avenue|ave\.?|road|rd\.?|drive|dr\.?|boulevard|blvd\.?|"
+    r"place|pl\.?|lane|ln\.?|court|ct\.?|way|terrace|ter\.?|parkway|pkwy\.?|"
+    r"circle|cir\.?|plaza|highway|hwy\.?|turnpike|tpke\.?)"
+)
+
+
+def sanitize_lot_number_against_address(
+    lot_number: str | None,
+    source_text: str | None,
+    main_street: str | None = None,
+    cross_street: str | None = None,
+) -> str | None:
+    """Сбрасывает ложный lot_number, если он взят из номера дома в адресе без явного 'Lot <N>'."""
+    cleaned = _clean_name(lot_number)
+    if not cleaned or not source_text or not source_text.strip():
+        return cleaned
+    stripped = cleaned.lstrip("0") or cleaned
+    # Явное упоминание именно как Lot / Tax Lot в тексте защищает истинный номер лота,
+    # даже если совпадает с номером дома.
+    explicit_pat = re.compile(
+        _LOT_EXPLICIT_CONTEXT_TEMPLATE.format(num=re.escape(stripped)),
+        re.IGNORECASE,
+    )
+    if explicit_pat.search(source_text):
+        return cleaned
+
+    street_candidates: list[str] = []
+    for raw_street in (main_street, cross_street):
+        s = " ".join(str(raw_street or "").strip().split())
+        if s:
+            street_candidates.append(re.escape(s))
+            first_word = s.split()[0]
+            if len(first_word) >= 3 and first_word.isalpha():
+                street_candidates.append(
+                    rf"{re.escape(first_word)}(?:\s+[A-Za-z0-9'.-]+){{0,2}}\s+{_ADDRESS_STREET_TYPE_RE}"
+                )
+    street_candidates.append(rf"[A-Za-z][A-Za-z0-9'.-]*(?:\s+[A-Za-z0-9'.-]+){{0,2}}\s+{_ADDRESS_STREET_TYPE_RE}")
+    street_group = "(?:" + "|".join(dict.fromkeys(street_candidates)) + ")"
+
+    house_pat = re.compile(
+        rf"(?<![A-Za-z0-9-])0*{re.escape(stripped)}\s+{street_group}",
+        re.IGNORECASE,
+    )
+    premises_pat = re.compile(
+        rf"\b(?:premises|known\s+as|street\s+address|property\s+address|address)\s*[:#]?\s*0*{re.escape(stripped)}\b",
+        re.IGNORECASE,
+    )
+    if house_pat.search(source_text) or premises_pat.search(source_text):
+        return None
+    return cleaned
+
+
 def _repair_llm_geometry(
     model: LegalDescription,
     *,
@@ -5908,6 +5969,16 @@ def _repair_llm_geometry(
         and model.distance_to_corner_ft > 0.5
     ):
         updates["cross_street_side_index"] = None
+
+    if model.lot_number and source_text.strip():
+        checked_lot = sanitize_lot_number_against_address(
+            model.lot_number, source_text, model.main_street, model.cross_street,
+        )
+        if checked_lot != model.lot_number:
+            updates["lot_number"] = checked_lot
+            notes.append(
+                f"сброшен ошибочный lot_number={model.lot_number!r} (совпал с номером дома в адресе, а не с Tax Lot)"
+            )
 
     eff_front = updates.get("front_segment_index", model.front_segment_index)
     eff_cross = updates.get("cross_street_side_index", model.cross_street_side_index)

@@ -331,6 +331,16 @@ def repair_description_item(item: DescriptionItem, *, source_text: str = '') -> 
             and float(getattr(model, 'distance_to_corner_ft', 0.0) or 0.0) > 0.5):
         updates['cross_street_side_index'] = None
 
+    if model.lot_number and source_text and source_text.strip():
+        checked_lot = lp.sanitize_lot_number_against_address(
+            model.lot_number, source_text, model.main_street, model.cross_street,
+        )
+        if checked_lot != model.lot_number:
+            updates['lot_number'] = checked_lot
+            notes.append(
+                f'сброшен ошибочный lot_number={model.lot_number!r} (номер дома в адресе, а не Tax Lot)'
+            )
+
     eff_front = updates.get('front_segment_index', model.front_segment_index)
     eff_cross = updates.get('cross_street_side_index', model.cross_street_side_index)
     if item.complete and len(segs) >= 3:

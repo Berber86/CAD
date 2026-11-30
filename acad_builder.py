@@ -1083,6 +1083,10 @@ class DrawPlan:
     print_draft: bool = False
     #: Достоверная незамкнутая часть обхода; не добавлять замыкающую сторону.
     open_traverse: bool = False
+    #: Применённый в сцене поворот кардинального участка (град по часовой от севера).
+    scene_rotation_deg: float = 0.0
+    #: Применённое в сцене смещение (ft) для разнесения другого перекрёстка.
+    scene_offset_ft: tuple[float, float] = (0.0, 0.0)
 
     @property
     def area_sqft(self) -> float:
@@ -1126,6 +1130,151 @@ def translate_plan_in_place(plan: DrawPlan, dx: float, dy: float) -> None:
     moved = translate_plan(plan, dx, dy)
     if moved is not plan:
         plan.__dict__.update(moved.__dict__)
+
+
+def rotate_plan(
+    plan: DrawPlan,
+    delta_deg: float,
+    *,
+    center: tuple[float, float] = (0.0, 0.0),
+) -> DrawPlan:
+    """Жёсткий поворот всего плана на ``delta_deg`` по часовой стрелке вокруг ``center``.
+
+    ``plan.description`` (исходные сегменты и текстовые факты документа) при этом
+    не меняется — подписи сторон без румбов сохраняются без выдуманных градусов.
+    """
+    delta = float(delta_deg or 0.0)
+    if abs(delta) < 1e-9:
+        return plan
+
+    cx, cy = float(center[0]), float(center[1])
+    theta = -math.radians(delta)
+    cos_t = math.cos(theta)
+    sin_t = math.sin(theta)
+
+    def rot_pt(point: tuple[float, float]) -> tuple[float, float]:
+        dx, dy = point[0] - cx, point[1] - cy
+        return (cx + dx * cos_t - dy * sin_t, cy + dx * sin_t + dy * cos_t)
+
+    gap_points = None
+    if plan.gap_points is not None:
+        gap_points = (rot_pt(plan.gap_points[0]), rot_pt(plan.gap_points[1]))
+
+    new_rotation = (float(getattr(plan, "scene_rotation_deg", 0.0) or 0.0) + delta) % 360.0
+    if new_rotation > 180.0:
+        new_rotation -= 360.0
+
+    return dc_replace(
+        plan,
+        vertices=[rot_pt(p) for p in plan.vertices],
+        items=[
+            dc_replace(
+                item,
+                point=rot_pt(item.point),
+                rotation=text_rotation(float(item.rotation) + theta),
+            )
+            for item in plan.items
+        ],
+        lines=[dc_replace(ln, start=rot_pt(ln.start), end=rot_pt(ln.end)) for ln in plan.lines],
+        boundary_lines=[
+            dc_replace(ln, start=rot_pt(ln.start), end=rot_pt(ln.end)) for ln in plan.boundary_lines
+        ],
+        arcs=[
+            dc_replace(
+                arc,
+                center=rot_pt(arc.center),
+                start_angle=(float(arc.start_angle) + theta) % (2.0 * math.pi),
+                end_angle=(float(arc.end_angle) + theta) % (2.0 * math.pi),
+            )
+            for arc in plan.arcs
+        ],
+        pob=rot_pt(plan.pob),
+        gap_points=gap_points,
+        scene_rotation_deg=new_rotation,
+    )
+
+
+def rotate_plan_in_place(
+    plan: DrawPlan,
+    delta_deg: float,
+    *,
+    center: tuple[float, float] = (0.0, 0.0),
+) -> None:
+    """Поворот плана на месте (объект остаётся тем же в списках предпросмотра)."""
+    rotated = rotate_plan(plan, delta_deg, center=center)
+    if rotated is not plan:
+        plan.__dict__.update(rotated.__dict__)
+
+
+def _resolve_axis_origin(
+    base: float,
+    vmin: float,
+    vmax: float,
+    lo: float,
+    hi: float,
+    margin: float,
+) -> float:
+    """Подбирает смещение по одной оси, чтобы [origin+vmin, origin+vmax] легло в [lo, hi]."""
+    if lo <= base + vmin + 1e-6 and base + vmax - 1e-6 <= hi:
+        return base
+    min_ok = lo - vmin
+    max_ok = hi - vmax
+    if min_ok > max_ok:
+        # Сцена физически больше размера окна (hi - lo): прижимаем левый/нижний
+        # край к lo, оставляя честное предупреждение в draw_plan на остаток.
+        return round(min_ok, 4)
+    slack = max_ok - min_ok
+    pad = min(max(0.0, float(margin)), 0.5 * slack)
+    if base < min_ok:
+        low_bound = min_ok + pad
+        high_bound = max_ok
+        for step in (50.0, 10.0):
+            snapped = math.ceil((low_bound - 1e-9) / step) * step
+            if low_bound - 1e-9 <= snapped <= high_bound + 1e-9:
+                return round(min(max(snapped, min_ok), max_ok), 4)
+        return round(min(max(low_bound, min_ok), max_ok), 4)
+    high_bound = max_ok - pad
+    low_bound = min_ok
+    for step in (50.0, 10.0):
+        snapped = math.floor((high_bound + 1e-9) / step) * step
+        if low_bound - 1e-9 <= snapped <= high_bound + 1e-9:
+            return round(min(max(snapped, min_ok), max_ok), 4)
+    return round(min(max(high_bound, min_ok), max_ok), 4)
+
+
+def resolve_scene_sheet_origin(
+    plans: Sequence[DrawPlan],
+    base_origin: tuple[float, float] = (5000.0, 5000.0),
+    window: tuple[float, float] = (5000.0, 8000.0),
+    *,
+    margin_ft: float = 25.0,
+) -> tuple[float, float]:
+    """Возвращает общий сдвиг перекрёстка (origin_x, origin_y) в окне ``window``.
+
+    Если все контуры ``plans`` при ``base_origin`` (обычно (5000, 5000)) уже
+    лежат внутри [win_lo, win_hi], возвращает ``base_origin`` без изменений.
+    Иначе сдвигает ``origin`` глубже внутрь окна так, чтобы вся сцена (включая
+    черновик и вынесенных соседей) помещалась внутри окна 5000:8000.
+    """
+    bx, by = float(base_origin[0]), float(base_origin[1])
+    win_lo, win_hi = min(float(window[0]), float(window[1])), max(float(window[0]), float(window[1]))
+    pts: list[tuple[float, float]] = []
+    for pl in plans:
+        if pl.vertices:
+            pts.extend(pl.vertices)
+        elif pl.boundary_lines:
+            for ln in pl.boundary_lines:
+                pts.append(ln.start)
+                pts.append(ln.end)
+        elif pl.pob is not None:
+            pts.append(pl.pob)
+    if not pts:
+        return (bx, by)
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    ox = _resolve_axis_origin(bx, min(xs), max(xs), win_lo, win_hi, margin_ft)
+    oy = _resolve_axis_origin(by, min(ys), max(ys), win_lo, win_hi, margin_ft)
+    return (ox, oy)
 
 
 def make_print_draft(
@@ -1361,6 +1510,7 @@ class DrawResult:
     handle: str | None = None
     warnings: list[str] = field(default_factory=list)
     boundary_line_count: int = 0
+    sheet_origin: tuple[float, float] | None = None
 
     @property
     def closure(self) -> ClosureError:
@@ -1992,17 +2142,36 @@ class AcadBuilder:
         self._unit_warning: str | None = None
         self._unit_code: int | None = None
         self._front_warning: str | None = None
+        self._sheet_origin_override: tuple[float, float] | None = None
 
     # -- конфигурация -------------------------------------------------------
     @property
     def drawing_cfg(self) -> dict[str, Any]:
         return self.cfg.get("drawing", self.cfg)
 
-    @property
-    def sheet_origin(self) -> tuple[float, float]:
-        """Где в AutoCAD стоит перекрёсток улиц (0, 0) плана: (5000, 5000) по умолчанию."""
+    def _base_sheet_origin(self) -> tuple[float, float]:
         raw = self.drawing_cfg.get("sheet_origin_ft", [5000.0, 5000.0])
         return float(raw[0]), float(raw[1])
+
+    @property
+    def sheet_origin(self) -> tuple[float, float]:
+        """Где в AutoCAD стоит перекрёсток улиц (0, 0) плана: (5000, 5000) или сдвиг в окно."""
+        if self._sheet_origin_override is not None:
+            return self._sheet_origin_override
+        return self._base_sheet_origin()
+
+    def prepare_sheet_origin(self, plans: Sequence[DrawPlan]) -> tuple[float, float]:
+        """Фиксирует единый ``sheet_origin`` для всей группы планов внутри ``sheet_window``."""
+        resolved = resolve_scene_sheet_origin(
+            plans,
+            base_origin=self._base_sheet_origin(),
+            window=self.sheet_window,
+        )
+        self._sheet_origin_override = resolved
+        return resolved
+
+    def clear_sheet_origin_override(self) -> None:
+        self._sheet_origin_override = None
 
     @property
     def sheet_window(self) -> tuple[float, float]:
@@ -3713,7 +3882,10 @@ class AcadBuilder:
         colors = self.cfg.get("layer_colors", {})
 
         # Координаты плана — от перекрёстка (0, 0). В AutoCAD весь план переносится в окно листа
-        # (sheet_origin_ft): перекрёсток встаёт в (5000, 5000). Соседи — в той же системе.
+        # (по умолчанию 5000, 5000). Если для сцены заранее вызван prepare_sheet_origin(plans)
+        # (или передан auto_shift_origin=True), перекрёсток автоматически сдвигается глубже
+        # в [5000, 8000], чтобы вся сцена поместилась в окне; иначе все пошаговые вызовы
+        # draw_plan / draw на одном AcadBuilder используют единый sheet_origin.
         origin_x, origin_y = self.sheet_origin
         geo = translate_plan(plan, origin_x, origin_y)
         win_lo, win_hi = self.sheet_window
@@ -4079,6 +4251,7 @@ class AcadBuilder:
                 handle=handle,
                 warnings=warnings,
                 boundary_line_count=created_boundary_lines,
+                sheet_origin=(origin_x, origin_y),
             )
         finally:
             if self._com_owned and not self._hold_connection:

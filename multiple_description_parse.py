@@ -71,7 +71,9 @@ INSTRUCTION = (
     "/ cross_street_former); pick front_segment_index strictly on main_street (never a "
     "PARALLEL WITH / AT RIGHT ANGLES rear/side wall); for the frontage segment ONLY, set "
     "course_note to the clean printed street name without 'along the northerly side of' or "
-    "direction phrases, while keeping non-frontage course_note values verbatim."
+    "direction phrases, while keeping non-frontage course_note values verbatim; extract "
+    "lot_number ONLY when explicitly labeled Lot / Tax Lot — NEVER use a street/building "
+    "house number (such as '15' from '15 MOSEL LOOP') as lot_number, otherwise return null."
 )
 
 

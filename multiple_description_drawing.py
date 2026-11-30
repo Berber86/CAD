@@ -21,6 +21,7 @@ from acad_builder import (
     build_side_lines, closure_error, compute_pob_point, description_uses_feet_inches, estimate_text_width, text_rotation,
 )
 from multiple_description_parse import DescriptionItem
+from scene_orientation import align_scene_plans
 
 
 def plan_partial(
@@ -340,6 +341,17 @@ def plan_scene(builder: AcadBuilder, sources: Sequence[DescriptionSource], *, sc
         prepared.append(PlannedDescription(Path(source.source), source.is_main, index, plan,
                                            anchor.group if anchor else None, anchor is not None,
                                            reason if anchor is not None else (reason or 'unresolved_position')))
+    prepared = [
+        dc_replace(entry, plan=aligned)
+        for entry, aligned in zip(
+            prepared,
+            align_scene_plans(
+                [entry.plan for entry in prepared],
+                source_paths=[entry.source for entry in prepared],
+                apply_in_place=False,
+            )[0] if prepared else (),
+        )
+    ] if prepared else prepared
     return SceneResult(tuple(prepared), tuple(failures))
 
 

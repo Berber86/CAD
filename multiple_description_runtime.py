@@ -491,6 +491,14 @@ def _finish_batch(files: list[FileResult], sources: list[drawing.DescriptionSour
     if partial:
         emit(detail, f"{partial} описаний неполные: построены по известным сторонам, "
                      "как в обычном режиме.")
+    rotated = sum(abs(float(getattr(entry.plan, 'scene_rotation_deg', 0.0) or 0.0)) > 0.5
+                  for entry in scene.plans)
+    if rotated:
+        emit(detail, f"Кардинальных участков (без градусных румбов) повёрнуто по углу улицы: {rotated}.")
+    separated = sum(any('привязан к другому перекрёстку' in w for w in (entry.plan.warnings or ()))
+                    for entry in scene.plans)
+    if separated:
+        emit(detail, f"Соседних участков с другим перекрёстком вынесено отдельно: {separated}.")
     by_index = {entry.description_index: entry for entry in scene.plans}
     failures = {entry.description_index: entry.reason for entry in scene.failures}
     offset = 0

@@ -105,7 +105,9 @@ def test_all_failures_unknown_included_and_retry_limit(tmp_path):
         calls.append((model, len(assets), list(qs)))
         raise httpx.TimeoutException('secret')
     run = search.search_pdf(pdf, ON, api_key='secret', send=fail)
-    assert [x[0] for x in calls] == [search.PRIMARY] * 2 + [search.FALLBACK] * 2
+    # При тайм-ауте на PRIMARY (microsoft-decision-1.1) повторный запрос на него
+    # не тратим — сразу переходим на запасной FALLBACK (typesafe/jev-1.14).
+    assert [x[0] for x in calls] == [search.PRIMARY] + [search.FALLBACK] * 2
     assert len(calls[0][2]) == 3 and all('count' not in c[2] for c in calls[1:])
     assert run['candidate_pages'] == [1, 2] and not run['coverage_complete']
     assert all(p['incomplete'] and p['max_probability'] is None for p in run['pages'])
@@ -599,6 +601,27 @@ def test_search_prompts_focus_on_metes_and_bounds_geometry_and_exclude_legal_boi
         assert needle in q_low
         assert needle in h_low
     assert 'chain of title' in c_low
+
+
+def test_primary_timeout_falls_back_immediately_to_jev_without_second_microsoft_attempt(tmp_path):
+    pdf = tmp_path / 'timeout-skip.pdf'
+    make_pdf(pdf, 2)
+    calls = []
+
+    def send(base, key, model, state, assets, qs):
+        calls.append((model, list(qs)))
+        if model == search.PRIMARY:
+            raise httpx.TimeoutException('slow microsoft')
+        return response(qs, {1: 0.9, 2: 0.1})
+
+    run = search.search_pdf(pdf, ON, api_key='secret', send=send)
+    assert calls == [
+        (search.PRIMARY, ['page_1', 'page_2', 'count']),
+        (search.FALLBACK, ['page_1', 'page_2']),
+    ]
+    assert run['candidate_pages'] == [1]
+    assert run['attempts'][0]['error_kind'] == 'timeout'
+
 
 
 

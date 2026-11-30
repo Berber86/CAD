@@ -759,6 +759,8 @@ class SurveyApp(ctk.CTk):
         # Накопленная сцена для живого CAD-предпросмотра: основной участок + соседи
         self._preview_main_plan: DrawPlan | None = None
         self._preview_neighbor_plans: list[DrawPlan] = []
+        self._manual_main_source: Path | None = None
+        self._last_scene_sheet_origin: tuple[float, float] | None = None
         # Separate multi-result scene: no one-plan-per-file replacement.
         self._multi_scene_handoff: Any | None = None
         # Файлы соседей остаются разными участками даже при одинаковой точке POB.
@@ -8999,6 +9001,8 @@ class SurveyApp(ctk.CTk):
         self._auto_dwg_context = None
         self._multi_scene_handoff = None
         self._preview_main_plan = None
+        self._manual_main_source = None
+        self._last_scene_sheet_origin = None
         self._slide_undo = []
         self._pdf_set_main_plan = None
         self._pdf_set_scene_neighbors.clear()
@@ -9086,6 +9090,7 @@ class SurveyApp(ctk.CTk):
             item.issues = []
         self._neighbor_report = None
         self._slide_undo = []
+        self._last_scene_sheet_origin = None
         self._last_active_plan = self._preview_main_plan or (neighbors[0].plan if neighbors else None)
         self._last_suspicion_report = (
             self._last_active_plan.suspicion if self._last_active_plan is not None else None
@@ -9193,12 +9198,14 @@ class SurveyApp(ctk.CTk):
                 self._plan_outcomes.pop(id(self._preview_main_plan), None)
                 self._plan_source_labels.pop(id(self._preview_main_plan), None)
             self._preview_main_plan = plan
+            self._manual_main_source = source
         self._plan_source_labels[id(plan)] = (
             source_label or (source.name if source else self._plan_source_labels.get(id(plan), "текст"))
         )
         if outcome is not None:
             self._plan_outcomes[id(plan)] = outcome
 
+        self._realign_manual_scene()
         self._recompute_neighbor_verification()
         self._refresh_suspicion_badge()
         self.preview_mode_var.set("📐 Схема CAD")
@@ -13848,6 +13855,11 @@ class SurveyApp(ctk.CTk):
         done_items: list[tuple[Path, ParseOutcome, DrawResult, bool]] = []
         errors: list[str] = []
         builder = AcadBuilder(cfg)
+        last_origin = getattr(self, "_last_scene_sheet_origin", None)
+        if last_origin is not None:
+            builder._sheet_origin_override = last_origin
+        ref_main = getattr(self, "_preview_main_plan", None)
+        ref_main_src = getattr(self, "_manual_main_source", None)
         total = len(file_list)
         for idx, fpath in enumerate(file_list, start=1):
             if not self._worker_is_current():
@@ -13871,6 +13883,12 @@ class SurveyApp(ctk.CTk):
                 # такие файлы нужно проверить отдельно, а не рисовать автоматически.
                 outcome = lot_identity.bind_outcome(outcome, fpath)
                 plan = builder.plan(outcome.data, scale=scale, is_neighbor=True)
+                if ref_main is not None or fpath is not None:
+                    from scene_orientation import align_scene_plans
+                    ctx_plans = ([ref_main] if ref_main is not None else []) + [plan]
+                    ctx_srcs = ([ref_main_src] if ref_main is not None else []) + [fpath]
+                    aligned_ctx, _ = align_scene_plans(ctx_plans, source_paths=ctx_srcs, apply_in_place=False)
+                    plan = aligned_ctx[-1]
                 if bool(cfg.get("api", {}).get("ask_on_doubt", True)) and (
                     outcome.typo_suspicions
                     or (plan.suspicion is not None and plan.suspicion.is_suspicious)
@@ -14005,7 +14023,11 @@ class SurveyApp(ctk.CTk):
             + (" Черновик для печати включён." if len(draw_plans) > len(plans) else "")
             + " Без повторного разбора и запроса к ИИ…"
         )
-        self._start_background(self._draw_scene_worker, args=(draw_plans, cfg))
+        origin_override = self._resolve_and_log_scene_origin(draw_plans, cfg, neighbors_only=neighbors_only)
+        self._start_background(
+            self._draw_scene_worker,
+            args=(draw_plans, cfg, False, None, "", "", None, origin_override),
+        )
 
     def _start_draw_multi_scene(self, *, neighbors_only: bool = False) -> None:
         """Draw available plans without legacy one-lot checks or extra AI calls."""
@@ -14066,10 +14088,67 @@ class SurveyApp(ctk.CTk):
         for (name, plan), notes in zip(plans, check_notes[len(drafts):]):
             if notes:
                 self._log_line(f"Проверки ({name}): " + "; ".join(notes), level=log_mode.LEVEL_WARN)
+        origin_override = self._resolve_and_log_scene_origin(all_plans, cfg, neighbors_only=neighbors_only)
         self._start_background(
             self._draw_scene_worker,
-            args=(all_plans, cfg, True, auto_save, save_notice, draft_error, check_notes),
+            args=(all_plans, cfg, True, auto_save, save_notice, draft_error, check_notes, origin_override),
         )
+
+    def _realign_manual_scene(self) -> None:
+        """Поворачивает кардинальные участки и разносит разные перекрёстки в ручной сцене."""
+        from scene_orientation import align_scene_plans
+        plans: list[DrawPlan] = []
+        sources: list[Path | None] = []
+        if self._preview_main_plan is not None:
+            plans.append(self._preview_main_plan)
+            sources.append(self._manual_main_source)
+        plan_to_src = {id(p): s for s, p in self._neighbor_plan_sources.items()}
+        for nb in self._preview_neighbor_plans:
+            plans.append(nb)
+            sources.append(plan_to_src.get(id(nb)))
+        if not plans:
+            return
+        try:
+            _, logs = align_scene_plans(plans, source_paths=sources, apply_in_place=True)
+        except Exception:  # noqa: BLE001 - защитная обвязка, предпросмотр не ломается
+            return
+        for msg in logs:
+            self._log_line(msg, level=log_mode.LEVEL_WARN if "перекрёсток" in msg.lower() else log_mode.LEVEL_INFO)
+
+    def _resolve_and_log_scene_origin(
+        self,
+        draw_plans: Sequence[tuple[str, DrawPlan]],
+        cfg: dict[str, Any],
+        *,
+        neighbors_only: bool,
+    ) -> tuple[float, float]:
+        from acad_builder import resolve_scene_sheet_origin
+        drawing_cfg = (cfg or {}).get("drawing", cfg or {})
+        raw_origin = drawing_cfg.get("sheet_origin_ft", [5000.0, 5000.0])
+        raw_window = drawing_cfg.get("sheet_window_ft", [5000.0, 8000.0])
+        base_origin = (float(raw_origin[0]), float(raw_origin[1]))
+        window = (float(raw_window[0]), float(raw_window[1]))
+        if neighbors_only:
+            if self._last_scene_sheet_origin is not None:
+                return self._last_scene_sheet_origin
+            full_plans = [p for _n, p in self._scene_plans()] or [p for _n, p in draw_plans]
+            return resolve_scene_sheet_origin(
+                full_plans, base_origin=base_origin, window=window,
+            )
+        resolved = resolve_scene_sheet_origin(
+            [p for _n, p in draw_plans],
+            base_origin=base_origin,
+            window=window,
+        )
+        self._last_scene_sheet_origin = resolved
+        if abs(resolved[0] - base_origin[0]) > 1e-4 or abs(resolved[1] - base_origin[1]) > 1e-4:
+            self._log_line(
+                f"Окно листа 5000:8000: перекрёсток сцены сдвинут с "
+                f"({base_origin[0]:g}, {base_origin[1]:g}) в ({resolved[0]:g}, {resolved[1]:g}), "
+                "чтобы все контуры и черновик поместились целиком.",
+                level=log_mode.LEVEL_INFO,
+            )
+        return resolved
 
     def _plan_check_warning_lines(self, plan: DrawPlan) -> list[str]:
         """Строки замечаний вкладки «Проверки» для записи в журнал и файл предупреждений DWG."""
@@ -14121,7 +14200,8 @@ class SurveyApp(ctk.CTk):
     def _draw_scene_worker(self, plans: list[tuple[str, DrawPlan]], cfg: dict[str, Any],
                            multi: bool = False, auto_save: tuple[Path, str] | None = None,
                            save_notice: str = "", draft_error: str = "",
-                           extra_checks: Sequence[Sequence[str]] | None = None) -> None:
+                           extra_checks: Sequence[Sequence[str]] | None = None,
+                           origin_override: tuple[float, float] | None = None) -> None:
         from contextlib import nullcontext
         post = self._worker_poster()
         completed: list[tuple[str, DrawResult]] = []
@@ -14135,6 +14215,10 @@ class SurveyApp(ctk.CTk):
                     f"(текущая ОС: {sys.platform})"
                 )
             builder = AcadBuilder(cfg)
+            if origin_override is not None:
+                builder._sheet_origin_override = origin_override
+            elif hasattr(builder, "prepare_sheet_origin"):
+                builder.prepare_sheet_origin([p for _, p in plans])
             # Pin the document receiving the geometry even if the active tab changes.
             session = builder.drawing_session() if auto_save else nullcontext(None)
             with session as connected:

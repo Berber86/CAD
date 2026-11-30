@@ -131,3 +131,40 @@ def test_our_old_tag_produces_old_lot_label_in_acad_plan():
     label = next(item for item in plan.items if item.kind == "main-lot-label")
     assert label.text == "OLD 76"
 
+
+def test_sanitize_lot_number_blocks_house_number_and_preserves_explicit_tax_lot():
+    # Живой сбой 11 Mosel Loop / LOT 53: на странице есть "PREMISES: 15 MOSEL LOOP",
+    # но нет явного "Lot 15" — номер дома "15" не должен становиться lot_number.
+    premises_only = (
+        "ALL that certain plot, piece or parcel of land...\n"
+        "situate, lying and being in the Borough of Staten Island, Block 2901\n"
+        "PREMISES: 15 MOSEL LOOP\n"
+    )
+    assert lp.sanitize_lot_number_against_address(
+        "15", premises_only, "Mosel Loop", "Mosel Avenue"
+    ) is None
+
+    # Когда в том же тексте номер действительно указан как Lot (Block 2901, Lot 15),
+    # он сохраняется, даже если дом тоже №15.
+    explicit_lot = (
+        "Tax Map Block 2901, Lot 15.\n"
+        "PREMISES: 15 MOSEL LOOP, STATEN ISLAND, NY\n"
+    )
+    assert lp.sanitize_lot_number_against_address(
+        "15", explicit_lot, "Mosel Loop", "Mosel Avenue"
+    ) == "15"
+
+    # Настоящий лот без совпадения с номером дома также не трогается.
+    assert lp.sanitize_lot_number_against_address(
+        "53", premises_only, "Mosel Loop", "Mosel Avenue"
+    ) == "53"
+    assert lp.sanitize_lot_number_against_address(
+        "11", "PREMISES: 11 MOSEL LOOP", "Mosel Loop", "Steuben Street"
+    ) is None
+
+    # Инструкция промптов прямо запрещает подмену номера лота номером дома.
+    from multiple_description_parse import INSTRUCTION
+    assert "house number" in lp.SYSTEM_PROMPT.lower()
+    assert "house number" in INSTRUCTION.lower()
+
+

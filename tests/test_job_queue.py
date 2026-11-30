@@ -140,3 +140,21 @@ def test_session_log_drops_live_browser_and_prep_clutter_but_keeps_outcomes():
         "[10:00:00] [шаг0] 1/3 пробую скачать напрямую… ошибка не должна теряться",
     ]
 
+
+def test_session_log_raw_keeps_every_non_empty_entry_and_repeats():
+    entries = [
+        _entry("шаг0", "info", "1/3 пробую скачать напрямую…"),
+        _entry("шаг0", "info", "1/3 пробую скачать напрямую…"),
+        _entry("шаг0", "warn", "пауза повтора"),
+        _entry("разбор", "info", "Ожидаем ответ провайдера: 15 с. Запрос уже отправлен."),
+        _entry("шаг0", "error", "   "),
+    ]
+    lines = job_queue.session_log_lines(entries, raw=True)
+    assert lines == [
+        "[10:00:00] [шаг0] 1/3 пробую скачать напрямую…",
+        "[10:00:00] [шаг0] 1/3 пробую скачать напрямую…",
+        "[10:00:00] [шаг0] [warn] пауза повтора",
+        "[10:00:00] [разбор] Ожидаем ответ провайдера: 15 с. Запрос уже отправлен.",
+    ]
+
+

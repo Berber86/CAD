@@ -498,6 +498,78 @@ def _accepted_without_ai(candidate: Any) -> bool:
     )
 
 
+def _scroll_textbox_to_end(box: Any) -> None:
+    """Прокручивает текстовый журнал в самый низ, чтобы старый текст уходил вверх."""
+    if box is None:
+        return
+    target = getattr(box, "_textbox", box)
+    for obj, method, arg in (
+        (box, "see", "end"),
+        (target, "see", "end"),
+        (target, "yview_moveto", 1.0),
+    ):
+        fn = getattr(obj, method, None)
+        if callable(fn):
+            try:
+                fn(arg)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _render_log_textbox(box: Any, content: str) -> None:
+    """Обновляет окно журнала без прыжка прокрутки наверх — удерживает вид на последних строках."""
+    if box is None:
+        return
+    target = getattr(box, "_textbox", box)
+    try:
+        target.configure(state="normal")
+    except Exception:  # noqa: BLE001
+        pass
+    prev = getattr(box, "_rendered_log_text", None)
+    try:
+        current = str(box.get("1.0", "end") or "").rstrip("\n")
+    except Exception:  # noqa: BLE001
+        current = None
+    can_append = (
+        isinstance(prev, str)
+        and bool(prev)
+        and content.startswith(prev)
+        and (current is None or current == prev.rstrip("\n"))
+    )
+    if can_append:
+        suffix = content[len(prev):]
+        if suffix:
+            box.insert("end", suffix)
+    else:
+        box.delete("1.0", "end")
+        box.insert("1.0", content)
+    setattr(box, "_rendered_log_text", content)
+    _scroll_textbox_to_end(box)
+    # Отложенная докрутка после пересчёта wrap="word" и полос прокрутки в Tk.
+    after_idle = getattr(box, "after_idle", None)
+    if callable(after_idle) and not getattr(box, "_scroll_idle_pending", False):
+        box._scroll_idle_pending = True
+
+        def _finish_scroll() -> None:
+            box._scroll_idle_pending = False
+            try:
+                exists = getattr(box, "winfo_exists", None)
+                if callable(exists) and not exists():
+                    return
+            except Exception:  # noqa: BLE001
+                return
+            _scroll_textbox_to_end(box)
+
+        try:
+            after_idle(_finish_scroll)
+        except Exception:  # noqa: BLE001
+            box._scroll_idle_pending = False
+    try:
+        target.configure(state="disabled")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 @dataclasses.dataclass
 class _ScanCandidate:
     """Один вариант текста скана (кеш, OCR или ответ ИИ) с итогом проверки."""
@@ -695,6 +767,22 @@ class SurveyApp(ctk.CTk):
         )
         self.step0_manual_role_var = ctk.StringVar(value=STEP0_MANUAL_ROLES[0])
         self.step0_manual_lot_var = ctk.StringVar(value="")
+        self.catch_hang_var = ctk.BooleanVar(value=False)
+        self._catch_hang_flag = False
+        try:
+            trace_add = getattr(self.catch_hang_var, "trace_add", None)
+            if callable(trace_add):
+                trace_add("write", lambda *_a: setattr(self, "_catch_hang_flag", bool(self.catch_hang_var.get())))
+        except Exception:  # noqa: BLE001
+            pass
+        self._session_hang_log: list[tuple[str, str, str, str]] = []
+        self._session_hang_started_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        self._session_log_lock = threading.Lock()
+        self._post_flushed_counts: dict[tuple[str, str, str], int] = {}
+        self._suppress_hang_flush = False
+        self._cached_session_log_path: Path | None = None
+        self._cached_session_address: str = ""
+        self._cached_session_model: str = ""
         self._step0_lines: list[tuple[str, str]] = []
         self._defer_log_render = False
         self._dirty_step0_log = False
@@ -3526,14 +3614,27 @@ class SurveyApp(ctk.CTk):
             font=ctk.CTkFont(size=11, weight="bold"),
             text_color=THEME["text_main"],
         )
-        self.data_long_captcha_check.grid(row=10, column=0, sticky="w", padx=16, pady=(0, 10))
+        self.data_long_captcha_check.grid(row=10, column=0, sticky="w", padx=16, pady=(0, 6))
+        self.data_catch_hang_check = ctk.CTkCheckBox(
+            panel,
+            text="Ловим зависание программы",
+            variable=self.catch_hang_var,
+            command=self._on_catch_hang_changed,
+            checkbox_width=18,
+            checkbox_height=18,
+            fg_color=THEME["btn_primary"],
+            hover_color=THEME["btn_primary_hover"],
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color=THEME["text_main"],
+        )
+        self.data_catch_hang_check.grid(row=11, column=0, sticky="w", padx=16, pady=(0, 10))
         ctk.CTkLabel(
             panel,
             text="Формат страниц для ИИ (PDF):",
             font=ctk.CTkFont(size=11),
             text_color=THEME["text_dim"],
             anchor="w",
-        ).grid(row=11, column=0, sticky="w", padx=16, pady=(0, 2))
+        ).grid(row=12, column=0, sticky="w", padx=16, pady=(0, 2))
         self.data_image_format_switch = ctk.CTkSegmentedButton(
             panel,
             values=["Авто", "PNG", "JPEG"],
@@ -3542,7 +3643,7 @@ class SurveyApp(ctk.CTk):
             font=ctk.CTkFont(size=11, weight="bold"),
             command=self._on_vision_format_changed,
         )
-        self.data_image_format_switch.grid(row=12, column=0, sticky="ew", padx=16, pady=(0, 12))
+        self.data_image_format_switch.grid(row=13, column=0, sticky="ew", padx=16, pady=(0, 12))
 
         right = ctk.CTkFrame(
             page, fg_color=THEME["bg_card"], corner_radius=10,
@@ -3730,10 +3831,262 @@ class SurveyApp(ctk.CTk):
 
     # --- Очередь заданий: автопоток → новый DWG, что бы ни случилось дальше ---
 
+    _HANG_POST_KINDS = frozenset({
+        "step0_progress",
+        "step0_portal_notice",
+        "step0_stream_progress",
+        "progress",
+        "multi_progress",
+        "error",
+        "reading_summary",
+    })
+
+    def _catch_hang_enabled(self) -> bool:
+        if threading.current_thread() is not threading.main_thread():
+            return bool(getattr(self, "_catch_hang_flag", False))
+        var = getattr(self, "catch_hang_var", None)
+        try:
+            enabled = bool(var.get()) if var is not None else False
+        except Exception:  # noqa: BLE001
+            enabled = bool(getattr(self, "_catch_hang_flag", False))
+        self._catch_hang_flag = enabled
+        return enabled
+
+    def _on_catch_hang_changed(self) -> None:
+        if self._catch_hang_enabled() and (
+            getattr(self, "_session_hang_log", None)
+            or getattr(self, "_job_log_sink", None)
+        ):
+            # При включении галочки сразу сбрасываем текущий журнал в session_log.txt.
+            self._flush_session_log_now()
+
+    def _sync_session_log_snapshot(self, *, for_queue_task: bool = False) -> tuple[Path, str, str]:
+        """Снимает путь, адрес и модель из UI в главном потоке для безопасного чтения из воркеров."""
+        is_main = threading.current_thread() is threading.main_thread()
+        has_valid_task = 0 <= getattr(self, "_job_current", -1) < len(getattr(self, "_job_tasks", []))
+        in_queue = has_valid_task and (
+            for_queue_task
+            or getattr(self, "_job_runner_active", False)
+            or getattr(self, "_job_log_sink", None) is not None
+        )
+        if in_queue:
+            path = job_queue.session_log_path(self._job_tasks[self._job_current]["path"])
+        elif is_main:
+            folder_var = getattr(self, "step0_folder_var", None)
+            folder_text = str(folder_var.get() or "").strip() if folder_var is not None else ""
+            addr_var = getattr(self, "step0_address_var", None)
+            addr_text = str(addr_var.get() or "").strip() if addr_var is not None else ""
+            if folder_text:
+                path = Path(folder_text) / job_queue.SESSION_LOG_NAME
+            elif addr_text:
+                path = deed_intake.build_folder_for(addr_text) / job_queue.SESSION_LOG_NAME
+            elif getattr(self, "pdf_path", None) is not None:
+                path = Path(self.pdf_path).parent / job_queue.SESSION_LOG_NAME
+            elif getattr(self, "pdf_set", None):
+                first_path = getattr(self.pdf_set[0], "path", None)
+                path = (
+                    Path(first_path).parent / job_queue.SESSION_LOG_NAME
+                    if first_path is not None
+                    else Path.cwd() / job_queue.SESSION_LOG_NAME
+                )
+            else:
+                path = Path.cwd() / job_queue.SESSION_LOG_NAME
+            self._cached_session_log_path = path
+        else:
+            path = getattr(self, "_cached_session_log_path", None) or (
+                Path.cwd() / job_queue.SESSION_LOG_NAME
+            )
+
+        if is_main:
+            addr_var = getattr(self, "step0_address_var", None)
+            addr = str(addr_var.get() or "").strip() if addr_var is not None else ""
+            self._cached_session_address = addr
+            try:
+                model_name = str(self.current_model() or "")
+            except Exception:  # noqa: BLE001
+                model_name = str(getattr(self, "_cached_session_model", "") or "")
+            self._cached_session_model = model_name
+        else:
+            addr = str(getattr(self, "_cached_session_address", "") or "")
+            model_name = str(getattr(self, "_cached_session_model", "") or "")
+        return path, addr, model_name
+
+    def _active_session_log_path(self, *, for_queue_task: bool = False) -> Path:
+        path, _addr, _model = self._sync_session_log_snapshot(for_queue_task=for_queue_task)
+        return path
+
+    def _build_session_log_text(
+        self, *, finished: bool = False, raw: bool = False, for_queue_task: bool = False,
+    ) -> str:
+        now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+        target_path, addr_text, model_name = self._sync_session_log_snapshot(
+            for_queue_task=for_queue_task,
+        )
+        has_valid_task = 0 <= getattr(self, "_job_current", -1) < len(getattr(self, "_job_tasks", []))
+        in_queue = has_valid_task and (
+            for_queue_task
+            or getattr(self, "_job_runner_active", False)
+            or getattr(self, "_job_log_sink", None) is not None
+        )
+        if in_queue:
+            task = self._job_tasks[self._job_current]
+            info = task["info"]
+            finish_label = (
+                f"финиш: {now_str}" if finished else f"обновлено: {now_str} (в процессе)"
+            )
+            status_text = task["status"] if finished else f"{task['status']} (активна запись)"
+            lines = [
+                f"Задание: {task['path'].name}",
+                f"Папка: {task['path']}",
+                f"Адрес: {info.address if info else '—'}",
+                f"Старт: {self._job_started_at} · {finish_label}",
+                f"Итог: {status_text} · {task['detail']}",
+                f"Модель: {model_name}",
+                "-" * 60,
+            ]
+            if raw:
+                lines.append(
+                    "Режим «Ловим зависание программы»: полная запись каждой новой строки "
+                    "без фильтрации шума."
+                )
+                entries = list(getattr(self, "_session_hang_log", None) or self._job_log_sink or [])
+            else:
+                lines.append(
+                    "Журнал: ход работы без служебных строк и повторов подряд; "
+                    "полный поток — на экранах Шага 0 и Журнала."
+                )
+                entries = list(self._job_log_sink or [])
+            lines += job_queue.session_log_lines(entries, raw=raw)
+            return "\n".join(lines) + "\n"
+
+        started_at = str(getattr(self, "_session_hang_started_at", "") or now_str)
+        lines = [
+            "Сессия: автономная работа (вне очереди «Данные»)",
+            f"Папка: {target_path.parent}",
+            f"Адрес: {addr_text or '—'}",
+            f"Старт: {started_at} · обновлено: {now_str}",
+            f"Модель: {model_name}",
+            "-" * 60,
+            "Режим «Ловим зависание программы»: полная запись каждой новой строки "
+            "без фильтрации шума.",
+        ]
+        entries = list(getattr(self, "_session_hang_log", None) or [])
+        lines += job_queue.session_log_lines(entries, raw=True)
+        return "\n".join(lines) + "\n"
+
+    def _write_session_log_unlocked(
+        self, *, finished: bool = False, raw: bool = False, for_queue_task: bool = False,
+    ) -> None:
+        path = self._active_session_log_path(for_queue_task=for_queue_task)
+        payload = self._build_session_log_text(
+            finished=finished, raw=raw, for_queue_task=for_queue_task,
+        )
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("w", encoding="utf-8", errors="replace") as fh:
+                fh.write(payload)
+                fh.flush()
+        except OSError:
+            pass
+
+    def _flush_session_log_now(self, *, finished: bool = False, for_queue_task: bool = False) -> None:
+        if getattr(self, "_suppress_hang_flush", False):
+            return
+        raw = self._catch_hang_enabled() or not finished
+        lock = getattr(self, "_session_log_lock", None)
+        if lock is None:
+            self._write_session_log_unlocked(
+                finished=finished, raw=raw, for_queue_task=for_queue_task,
+            )
+            return
+        with lock:
+            self._write_session_log_unlocked(
+                finished=finished, raw=raw, for_queue_task=for_queue_task,
+            )
+
+    @staticmethod
+    def _strip_step0_stamp(text: str) -> tuple[str, str]:
+        raw = str(text or "")
+        if raw.startswith("[") and len(raw) >= 10 and raw[9] == "]" and raw[1:9].count(":") == 2:
+            return raw[1:9], raw[10:].lstrip()
+        return time.strftime("%H:%M:%S"), raw
+
+    @classmethod
+    def _hang_entry_from_post(cls, kind: str, payload: Any) -> tuple[str, str, str, str] | None:
+        if kind in {"step0_progress", "step0_portal_notice", "step0_stream_progress"}:
+            text = str(payload)
+            stamp, body = cls._strip_step0_stamp(text)
+            level = (
+                log_mode.LEVEL_KEY
+                if (kind == "step0_portal_notice" or "ИИ-доктор" in text)
+                else log_mode.LEVEL_INFO
+            )
+            source = "разбор" if kind == "step0_stream_progress" else "шаг0"
+            return stamp, source, level, body
+        if kind == "progress":
+            return time.strftime("%H:%M:%S"), "шаг1", log_mode.LEVEL_INFO, str(payload)
+        if kind == "multi_progress":
+            return time.strftime("%H:%M:%S"), "шаг1", log_mode.LEVEL_KEY, str(payload)
+        if kind == "error":
+            return time.strftime("%H:%M:%S"), "шаг1", log_mode.LEVEL_ERROR, str(payload)
+        if kind == "reading_summary":
+            return time.strftime("%H:%M:%S"), "шаг1", log_mode.LEVEL_INFO, str(payload)
+        return None
+
+    def _record_session_entry(
+        self,
+        source: str,
+        message: str,
+        level: str = log_mode.LEVEL_INFO,
+        *,
+        stamp: str | None = None,
+        to_job_sink: bool = True,
+        to_hang_log: bool = True,
+        from_post: bool = False,
+    ) -> None:
+        entry_stamp = stamp or time.strftime("%H:%M:%S")
+        src = str(source)
+        lvl = str(level)
+        body = str(message)
+        entry = (entry_stamp, src, lvl, body)
+        if not from_post and to_job_sink and getattr(self, "_job_log_sink", None) is not None:
+            self._job_log_sink.append(entry)
+        if not to_hang_log:
+            return
+
+        def _apply() -> bool:
+            if not hasattr(self, "_session_hang_log"):
+                self._session_hang_log = []
+            if not hasattr(self, "_post_flushed_counts"):
+                self._post_flushed_counts = {}
+            key = (src, lvl, body)
+            if from_post:
+                self._session_hang_log.append(entry)
+                del self._session_hang_log[:-5000]
+                self._post_flushed_counts[key] = self._post_flushed_counts.get(key, 0) + 1
+                return True
+            if self._post_flushed_counts.get(key, 0) > 0:
+                self._post_flushed_counts[key] -= 1
+                if self._post_flushed_counts[key] <= 0:
+                    self._post_flushed_counts.pop(key, None)
+                return False
+            self._session_hang_log.append(entry)
+            del self._session_hang_log[:-5000]
+            return True
+
+        lock = getattr(self, "_session_log_lock", None)
+        if lock is None:
+            added = _apply()
+            if added and self._catch_hang_enabled() and not getattr(self, "_suppress_hang_flush", False):
+                self._write_session_log_unlocked(finished=False, raw=True)
+            return
+        with lock:
+            added = _apply()
+            if added and self._catch_hang_enabled() and not getattr(self, "_suppress_hang_flush", False):
+                self._write_session_log_unlocked(finished=False, raw=True)
+
     def _sink_job(self, source: str, message: str, level: str = log_mode.LEVEL_INFO) -> None:
-        if self._job_log_sink is not None:
-            self._job_log_sink.append(
-                (time.strftime("%H:%M:%S"), source, level, str(message)))
+        self._record_session_entry(source, message, level)
 
     def _job_last_error_line(self) -> str:
         for _stamp, _src, level, text in reversed(self._job_log_sink or []):
@@ -3801,7 +4154,15 @@ class SurveyApp(ctk.CTk):
         task["detail"] = "автопоток: адрес → PDF → разбор…"
         # Сброс сеанса — до создания _job_log_sink, иначе первая строка
         # session_log.txt путает пользователя: «Начните с загрузки PDF».
-        self._reset_session()
+        self._job_log_sink = None
+        self._suppress_hang_flush = True
+        try:
+            self._reset_session()
+        finally:
+            self._suppress_hang_flush = False
+        with self._session_log_lock:
+            self._session_hang_log.clear()
+            self._post_flushed_counts.clear()
         self._job_log_sink = []
         self._job_started_at = time.strftime("%Y-%m-%d %H:%M:%S")
         self._sink_job("очередь", f"Задание {info.title}; папка {task['path']}")
@@ -3970,28 +4331,13 @@ class SurveyApp(ctk.CTk):
     def _job_write_log(self) -> None:
         if not (0 <= self._job_current < len(self._job_tasks)):
             return
-        task = self._job_tasks[self._job_current]
-        info = task["info"]
-        lines = [
-            f"Задание: {task['path'].name}",
-            f"Папка: {task['path']}",
-            f"Адрес: {info.address if info else '—'}",
-            f"Старт: {self._job_started_at} · финиш: {time.strftime('%Y-%m-%d %H:%M:%S')}",
-            f"Итог: {task['status']} · {task['detail']}",
-            f"Модель: {self.current_model()}",
-            "-" * 60,
-        ]
-        # В файл пишется весь ход работы, но без механического шума (страницы
-        # OCR, шаги загрузок, технические параметры) и с повторами подряд,
-        # схлопнутыми в одну строку, — иначе лог нечитаем (job_queue).
-        lines.append("Журнал: ход работы без служебных строк и повторов подряд; "
-                     "полный поток — на экранах Шага 0 и Журнала.")
-        lines += job_queue.session_log_lines(self._job_log_sink or [])
-        try:
-            job_queue.session_log_path(task["path"]).write_text(
-                "\n".join(lines) + "\n", encoding="utf-8")
-        except OSError:
-            pass
+        lock = getattr(self, "_session_log_lock", None)
+        raw = self._catch_hang_enabled()
+        if lock is None:
+            self._write_session_log_unlocked(finished=True, raw=raw, for_queue_task=True)
+            return
+        with lock:
+            self._write_session_log_unlocked(finished=True, raw=raw, for_queue_task=True)
 
     def _job_finish_queue(self) -> None:
         for task in self._job_tasks:
@@ -4173,6 +4519,19 @@ class SurveyApp(ctk.CTk):
             command=self._on_preferred_browser_changed,
         )
         self.step0_browser_menu.grid(row=0, column=1, sticky="ew")
+        self.step0_catch_hang_check = ctk.CTkCheckBox(
+            checks,
+            text="Ловим зависание программы",
+            variable=self.catch_hang_var,
+            command=self._on_catch_hang_changed,
+            font=ctk.CTkFont(size=11),
+            text_color=THEME["text_muted"],
+            checkbox_width=18,
+            checkbox_height=18,
+            fg_color=THEME["btn_primary"],
+            hover_color=THEME["btn_primary_hover"],
+        )
+        self.step0_catch_hang_check.grid(row=7, column=0, sticky="w", pady=(6, 0))
         folder_row = ctk.CTkFrame(panel, fg_color="transparent")
         folder_row.grid(row=4, column=0, sticky="ew", padx=16, pady=(4, 0))
         folder_row.grid_columnconfigure(0, weight=1)
@@ -4305,20 +4664,7 @@ class SurveyApp(ctk.CTk):
         return var is not None and str(var.get()) == STEP_TAB_DEEDS
 
     def _set_step0_report(self, content: str) -> None:
-        box = getattr(self, "step0_report_box", None)
-        if box is None:
-            return
-        target = getattr(box, "_textbox", box)
-        try:
-            target.configure(state="normal")
-        except Exception:  # noqa: BLE001
-            pass
-        box.delete("1.0", "end")
-        box.insert("1.0", content)
-        try:
-            target.configure(state="disabled")
-        except Exception:  # noqa: BLE001
-            pass
+        _render_log_textbox(getattr(self, "step0_report_box", None), content)
 
     @staticmethod
     def _step0_timestamp(message: str) -> str:
@@ -4329,10 +4675,7 @@ class SurveyApp(ctk.CTk):
         self._step0_lines.append((level, self._step0_timestamp(message)))
         del self._step0_lines[:-500]
         self._render_step0_log()
-        # Полный лог сессии задания очереди («Данные») пишется в его data.
-        if getattr(self, "_job_log_sink", None) is not None:
-            self._job_log_sink.append(
-                (time.strftime("%H:%M:%S"), "шаг0", level, str(message)))
+        self._record_session_entry("шаг0", message, level)
         try:
             tel = getattr(self, "_telemetry", None)
             if tel is not None and tel.active:
@@ -4511,6 +4854,16 @@ class SurveyApp(ctk.CTk):
         self._step0_portal_running = True
         self.step0_portal_button.configure(state="disabled", text="⏳ Ищу адрес…")
         self.step0_run_button.configure(state="disabled")
+        if getattr(self, "_job_log_sink", None) is None:
+            lock = getattr(self, "_session_log_lock", None)
+            if lock is not None:
+                with lock:
+                    self._session_hang_log.clear()
+                    self._post_flushed_counts.clear()
+            else:
+                self._session_hang_log.clear()
+                self._post_flushed_counts.clear()
+            self._session_hang_started_at = time.strftime("%Y-%m-%d %H:%M:%S")
         self._step0_lines = [(log_mode.LEVEL_KEY, self._step0_timestamp(
             f"Ищу {address!r}: OCR читает Block/Lot/Borough; Vision получает карту и адрес. "
             "При неудаче OCR в надёжном сценарии Vision получит левую половину карточки, включая видимые личные данные."
@@ -4529,6 +4882,11 @@ class SurveyApp(ctk.CTk):
                 "Надёжный режим: OCR готовится заранее; проверка после паузы, "
                 "при неудаче один повтор без частых снимков."
             )))
+        for lvl, stamped_msg in self._step0_lines:
+            stamp_val, body_val = self._strip_step0_stamp(stamped_msg)
+            self._record_session_entry(
+                "шаг0", body_val, lvl, stamp=stamp_val, to_job_sink=False,
+            )
         self._render_step0_log()
         self._set_status("Шаг 0: ищу адрес в текущем окне браузера…")
         ai_doc_var = getattr(self, "step0_ai_doctor_var", None)
@@ -4914,8 +5272,27 @@ class SurveyApp(ctk.CTk):
         else:
             self._step0_lines = [start_line]
             self._stop_auto_stream()
+            if getattr(self, "_job_log_sink", None) is None and self._step0_auto_stage != "intake":
+                lock = getattr(self, "_session_log_lock", None)
+                if lock is not None:
+                    with lock:
+                        self._session_hang_log.clear()
+                        self._post_flushed_counts.clear()
+                else:
+                    self._session_hang_log.clear()
+                    self._post_flushed_counts.clear()
+                self._session_hang_started_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        start_stamp, start_body = self._strip_step0_stamp(start_line[1])
+        self._record_session_entry(
+            "шаг0", start_body, start_line[0], stamp=start_stamp, to_job_sink=False,
+        )
         if dpi_save_error:
-            self._step0_lines.append((log_mode.LEVEL_ERROR, self._step0_timestamp(dpi_save_error)))
+            err_line = (log_mode.LEVEL_ERROR, self._step0_timestamp(dpi_save_error))
+            self._step0_lines.append(err_line)
+            err_stamp, err_body = self._strip_step0_stamp(err_line[1])
+            self._record_session_entry(
+                "шаг0", err_body, err_line[0], stamp=err_stamp, to_job_sink=False,
+            )
         self._render_step0_log()
         self._set_status("Шаг 0: собираю описания участка…")
         borough = str(self.step0_borough_var.get() or "").strip()
@@ -4927,8 +5304,9 @@ class SurveyApp(ctk.CTk):
             if continuing_early:
                 if (stream_session is not None and not stream_session.closed
                         and not stream_session.stop_event.is_set()):
-                    self._step0_lines.append((log_mode.LEVEL_KEY, self._step0_timestamp(
-                        "Автопоток: докачиваю соседей и добавляю в уже запущенный поиск и разбор.")))
+                    cont_msg = "Автопоток: докачиваю соседей и добавляю в уже запущенный поиск и разбор."
+                    self._step0_lines.append((log_mode.LEVEL_KEY, self._step0_timestamp(cont_msg)))
+                    self._record_session_entry("шаг0", cont_msg, log_mode.LEVEL_KEY, to_job_sink=False)
                     self._render_step0_log()
                 else:
                     stream_session = None
@@ -4945,16 +5323,22 @@ class SurveyApp(ctk.CTk):
                                    stream_secret, self._current_scale())
                     stream_session = self._start_auto_stream_session(stream_plan)
                     self._auto_stream_session = stream_session
-                    self._step0_lines.append((log_mode.LEVEL_KEY, self._step0_timestamp(
+                    stream_msg = (
                         "Автопоток: каждый PDF пойдёт в поиск страниц и разбор сразу после скачивания, "
-                        "не дожидаясь остальных файлов; OUR OLD — только скачиваю.")))
+                        "не дожидаясь остальных файлов; OUR OLD — только скачиваю."
+                    )
+                    self._step0_lines.append((log_mode.LEVEL_KEY, self._step0_timestamp(stream_msg)))
+                    self._record_session_entry("шаг0", stream_msg, log_mode.LEVEL_KEY, to_job_sink=False)
                     self._render_step0_log()
                 except Exception as exc:  # noqa: BLE001 - конвейер необязателен, обычный этап ниже
                     from multiple_description_errors import safe_exception_reason
                     stream_session = None
-                    self._step0_lines.append((log_mode.LEVEL_WARN, self._step0_timestamp(
+                    warn_msg = (
                         f"Автопоток: параллельный разбор по мере скачивания не подготовлен "
-                        f"({safe_exception_reason(exc)}) — соберу файлы и разберу обычным этапом.")))
+                        f"({safe_exception_reason(exc)}) — соберу файлы и разберу обычным этапом."
+                    )
+                    self._step0_lines.append((log_mode.LEVEL_WARN, self._step0_timestamp(warn_msg)))
+                    self._record_session_entry("шаг0", warn_msg, log_mode.LEVEL_WARN, to_job_sink=False)
                     self._render_step0_log()
         early_keep_open = bool(early and self._step0_auto_stage == "intake" and stream_session is not None)
         ai_doctor_plan: tuple[Any, ...] | None = None
@@ -5274,9 +5658,7 @@ class SurveyApp(ctk.CTk):
         self._render_step0_log()
         # Отчёт с разделом «Чего не хватает» — тоже в лог задания очереди,
         # иначе в session_log.txt остаётся только «сбор неполный» без причины.
-        if getattr(self, "_job_log_sink", None) is not None:
-            self._job_log_sink.append(
-                (time.strftime("%H:%M:%S"), "шаг0", report_level, report_text))
+        self._record_session_entry("шаг0", report_text, report_level)
         if outcome.ok:
             self.step0_to_step1_button.configure(state="normal")
             self._set_status(
@@ -6915,19 +7297,9 @@ class SurveyApp(ctk.CTk):
         box = getattr(self, "log_box", None)
         if box is None:
             return
-        target = getattr(box, "_textbox", box)
-        try:
-            target.configure(state="normal")
-        except Exception:  # noqa: BLE001
-            pass
-        box.delete("1.0", "end")
         lines = log_mode.filter_entries(list(getattr(self, "_log", []))[-300:], self._log_mode())
-        content = "\n".join(reversed(lines)) if lines else "Журнал пуст"
-        box.insert("1.0", content)
-        try:
-            target.configure(state="disabled")
-        except Exception:  # noqa: BLE001
-            pass
+        content = "\n".join(lines) if lines else "Журнал пуст"
+        _render_log_textbox(box, content)
 
     def _clear_neighbors_scene(self) -> None:
         """Убирает всех соседей со сцены предпросмотра и из вкладки «Соседи»."""
@@ -10323,12 +10695,26 @@ class SurveyApp(ctk.CTk):
         self._update_closure_badge("Closure Error: —", None)
         self._refresh_text_counter()
         self._refresh_parse_actions()
-        self._set_status(
-            "Расчёт сброшен. Начните с загрузки PDF, фото или текста."
-            + (" Отправленный запрос/вызов AutoCAD может ещё завершаться." if was_busy else ""),
-            warn=was_busy,
-        )
-        self._clear_log()
+        prev_suppress = getattr(self, "_suppress_hang_flush", False)
+        self._suppress_hang_flush = True
+        try:
+            self._set_status(
+                "Расчёт сброшен. Начните с загрузки PDF, фото или текста."
+                + (" Отправленный запрос/вызов AutoCAD может ещё завершаться." if was_busy else ""),
+                warn=was_busy,
+            )
+            self._clear_log()
+        finally:
+            self._suppress_hang_flush = prev_suppress
+        lock = getattr(self, "_session_log_lock", None)
+        if lock is not None:
+            with lock:
+                self._session_hang_log.clear()
+                self._post_flushed_counts.clear()
+        else:
+            self._session_hang_log.clear()
+            self._post_flushed_counts.clear()
+        self._session_hang_started_at = time.strftime("%Y-%m-%d %H:%M:%S")
 
     def _clear_text(self) -> None:
         self._dismiss_conflict_ui()
@@ -12825,9 +13211,9 @@ class SurveyApp(ctk.CTk):
             self._log = []
         stamp = __import__("datetime").datetime.now().strftime("%H:%M:%S")
         self._log.append((level, f"{stamp}  {message}"))
-        # Полный лог сессии задания очереди («Данные») пишется в его data.
-        if to_job_sink and getattr(self, "_job_log_sink", None) is not None:
-            self._job_log_sink.append((stamp, job_source, level, str(message)))
+        self._record_session_entry(
+            job_source, message, level, stamp=stamp, to_job_sink=to_job_sink,
+        )
         del self._log[:-400]
         if hasattr(self, "result_tab_var") and str(self.result_tab_var.get()) == "🧾 Журнал":
             self._refresh_log_view()
@@ -12916,6 +13302,9 @@ class SurveyApp(ctk.CTk):
     def _start_background(self, target: Any, args: tuple[Any, ...] = (),
                           kwargs: dict[str, Any] | None = None) -> None:
         """Запускает задание с неизменным номером поколения текущей сессии."""
+        if threading.current_thread() is threading.main_thread():
+            self._catch_hang_enabled()
+            self._sync_session_log_snapshot()
         generation = self._generation
 
         def run() -> None:
@@ -12937,6 +13326,17 @@ class SurveyApp(ctk.CTk):
         if self._closing:
             return
         if generation == self._generation:
+            if self._catch_hang_enabled():
+                hang_entry = self._hang_entry_from_post(kind, payload)
+                if hang_entry is not None:
+                    self._record_session_entry(
+                        hang_entry[1],
+                        hang_entry[3],
+                        hang_entry[2],
+                        stamp=hang_entry[0],
+                        to_job_sink=False,
+                        from_post=True,
+                    )
             self._events.put((generation, kind, payload))
         elif kind == "step0_portal_done":
             # After a reset, release the browser/UI lock but discard the stale result.
@@ -13293,7 +13693,7 @@ class SurveyApp(ctk.CTk):
                 )
         elif kind in {"step0_progress", "step0_portal_notice", "step0_stream_progress"}:
             text = str(payload)
-            if not (text.startswith("[") and len(text) >= 10 and text[9] == "]"):
+            if not (text.startswith("[") and len(text) >= 10 and text[9] == "]" and text[1:9].count(":") == 2):
                 text = self._step0_timestamp(text)
             level = (
                 log_mode.LEVEL_KEY
@@ -13306,11 +13706,9 @@ class SurveyApp(ctk.CTk):
             # Ход фоновой работы (сбор ACRIS/Клерка, портал) обязан попадать и в
             # session_log.txt задания очереди: без этих строк в логе задания не
             # видно, почему сбор дал 0 документов (живой случай 3870, 24.11.2026).
-            if getattr(self, "_job_log_sink", None) is not None:
-                sink_text = text[11:].lstrip() if text.startswith("[") and len(text) >= 10 and text[9] == "]" else text
-                source_tag = "разбор" if kind == "step0_stream_progress" else "шаг0"
-                self._job_log_sink.append(
-                    (time.strftime("%H:%M:%S"), source_tag, level, sink_text))
+            stamp_val, sink_text = self._strip_step0_stamp(text)
+            source_tag = "разбор" if kind == "step0_stream_progress" else "шаг0"
+            self._record_session_entry(source_tag, sink_text, level, stamp=stamp_val)
         elif kind == "step0_portal_identified":
             self._handle_step0_portal_identified(payload)
         elif kind == "step0_portal_done":

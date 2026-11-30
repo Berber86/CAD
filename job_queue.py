@@ -127,19 +127,27 @@ def _is_session_noise(text: str) -> bool:
     )
 
 
-def session_log_lines(entries: Iterable[Sequence[str]]) -> list[str]:
+def session_log_lines(entries: Iterable[Sequence[str]], *, raw: bool = False) -> list[str]:
     """
     Тело ``session_log.txt`` из записей приёмника ``(метка, источник, уровень, текст)``.
 
-    Единственный вариант лога — без режимов. Раньше в файл сваливался весь
-    поток: каждая страница OCR, каждый шаг загрузки и каждый повтор повторов
-    при повторах запросов — читать такой лог тяжело и человеку, и при разборе
-    сбоев. Теперь из информационных записей уходит только механический шум
-    и живые ожидания/дубли (``log_mode.is_log_file_noise`` и
-    ``_SESSION_LOG_NOISE``), повторы подряд схлопываются в одну строку со
-    счётчиком, а весь содержательный ход работы — шаги, итоги, предупреждения
-    и ошибки любой длины — остаётся как был.
+    В обычном режиме (``raw=False``) из информационных записей уходит только
+    механический шум и живые ожидания/дубли (``log_mode.is_log_file_noise`` и
+    ``_SESSION_LOG_NOISE``), а повторы подряд схлопываются в одну строку со
+    счётчиком. В режиме отлова зависания (``raw=True``) сохраняется каждая
+    непустая строка без фильтрации и схлопывания, чтобы видеть точный этап, на
+    котором остановилась программа.
     """
+    if raw:
+        lines: list[str] = []
+        for stamp, source, level, text in entries:
+            body = str(text)
+            if not body.strip():
+                continue
+            lvl = str(level or "").strip()
+            tag = f"[{lvl}] " if lvl and lvl != log_mode.LEVEL_INFO else ""
+            lines.append(f"[{stamp}] [{source}] {tag}{body}")
+        return lines
     kept: list[tuple[str, str, str, str]] = []
     for stamp, source, level, text in entries:
         text = str(text)

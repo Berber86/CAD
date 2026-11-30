@@ -21,12 +21,20 @@ class _Var:
 
     def __init__(self, value=None):
         self._value = value
+        self._traces = []
 
     def get(self):
         return self._value
 
     def set(self, value):
         self._value = value
+        for cb in list(self._traces):
+            cb()
+
+    def trace_add(self, mode, callback):
+        if mode == "write" and callable(callback):
+            self._traces.append(callback)
+        return f"trace-{len(self._traces)}"
 
 
 # CustomTkinter разрешает прозрачность только для отдельных цветовых параметров.
@@ -129,6 +137,18 @@ class _Widget:
 
     def delete(self, *args, **kwargs):
         self._value = ""
+        return None
+
+    def see(self, index):
+        if not hasattr(self, "_scroll_calls"):
+            self._scroll_calls = []
+        self._scroll_calls.append(("see", index))
+        return None
+
+    def yview_moveto(self, fraction):
+        if not hasattr(self, "_scroll_calls"):
+            self._scroll_calls = []
+        self._scroll_calls.append(("yview_moveto", float(fraction)))
         return None
 
     def after(self, *args, **kwargs):
@@ -6410,6 +6430,130 @@ def test_page_search_threshold_slider_snaps_persists_and_reaches_runtime(gui):
     assert runtime_cfg["multiple_description_search"]["threshold"] == pytest.approx(0.65)
     reloaded = llm_parser.load_config()
     assert reloaded["multiple_description_search"]["threshold"] == pytest.approx(0.65)
+
+
+def test_log_windows_append_chronologically_and_scroll_to_end(gui):
+    app = gui.SurveyApp()
+    app.log_mode_var.set(True)
+
+    # Журнал Шага 0: первая строка, затем дозапись — старые остаются вверху,
+    # новые дописываются в конец, прокрутка всегда уходит вниз к последним строкам.
+    app.step0_report_box._scroll_calls = []
+    app._step0_log("первый шаг")
+    first_calls = list(app.step0_report_box._scroll_calls)
+    assert ("see", "end") in first_calls and ("yview_moveto", 1.0) in first_calls
+
+    app.step0_report_box._scroll_calls.clear()
+    insert_calls = []
+    delete_calls = []
+    orig_insert = app.step0_report_box.insert
+    orig_delete = app.step0_report_box.delete
+    app.step0_report_box.insert = lambda idx, txt: (insert_calls.append((idx, txt)), orig_insert(idx, txt))[1]
+    app.step0_report_box.delete = lambda *a: (delete_calls.append(a), orig_delete(*a))[1]
+
+    app._step0_log("второй шаг")
+    app._step0_log("третий шаг")
+
+    # При обычном добавлении строк бокс не стирает весь текст (что раньше сбрасывало
+    # скролл наверх), а дописывает суффикс в "end" и удерживает прокрутку внизу.
+    assert delete_calls == []
+    assert [idx for idx, _ in insert_calls] == ["end", "end"]
+    report_lines = app.step0_report_box.get("1.0", "end").splitlines()
+    assert "первый шаг" in report_lines[0]
+    assert "третий шаг" in report_lines[-1]
+    assert app.step0_report_box._scroll_calls.count(("see", "end")) >= 2
+    assert app.step0_report_box._scroll_calls.count(("yview_moveto", 1.0)) >= 2
+
+    # При переполнении свыше 500 строк старые сверху обрезаются, прокрутка всё равно внизу.
+    app.step0_report_box._scroll_calls.clear()
+    for i in range(505):
+        app._step0_log(f"строка #{i}")
+    trimmed_lines = app.step0_report_box.get("1.0", "end").splitlines()
+    assert len(trimmed_lines) == 500
+    assert "строка #504" in trimmed_lines[-1]
+    assert ("see", "end") in app.step0_report_box._scroll_calls
+    assert ("yview_moveto", 1.0) in app.step0_report_box._scroll_calls
+
+    # Вкладка «Журнал» (правая колонка): прямой хронологический порядок + прокрутка вниз.
+    app.log_box._scroll_calls = []
+    app.result_tab_var.set("🧾 Журнал")
+    app._switch_result_tab()
+    app._log_line("старая запись")
+    app._log_line("свежая запись")
+    log_lines = app.log_box.get("1.0", "end").splitlines()
+    old_idx = next(i for i, ln in enumerate(log_lines) if "старая запись" in ln)
+    new_idx = next(i for i, ln in enumerate(log_lines) if "свежая запись" in ln)
+    assert old_idx < new_idx
+    assert ("see", "end") in app.log_box._scroll_calls
+    assert ("yview_moveto", 1.0) in app.log_box._scroll_calls
+
+
+def test_catch_hang_checkboxes_default_off_synced_and_flush_per_line(gui, tmp_path, monkeypatch):
+    import job_queue
+
+    monkeypatch.chdir(tmp_path)
+    app = gui.SurveyApp()
+
+    # На обеих вкладках («Данные» и «Шаг 0») чекбокс по умолчанию выключен и синхронизирован.
+    assert app.catch_hang_var.get() is False
+    assert "зависание" in app.data_catch_hang_check.cget("text").lower()
+    assert "зависание" in app.step0_catch_hang_check.cget("text").lower()
+    assert app.data_catch_hang_check.cget("variable") is app.catch_hang_var
+    assert app.step0_catch_hang_check.cget("variable") is app.catch_hang_var
+
+    # 1. Когда галочка выключена — в очереди session_log.txt не создаётся на каждую строку.
+    job_off = tmp_path / "100#10 MAIN ST"
+    job_off.mkdir()
+    app._data_add_folders([job_off])
+    app._job_runner_active = True
+    app._job_current = 0
+    app._job_tasks[0]["status"] = "выполняется"
+    app._job_log_sink = []
+    app._job_started_at = "2026-11-30 12:00:00"
+    app._sink_job("очередь", "Старт задачи")
+    app._step0_log("1/3 пробую скачать напрямую…")
+    off_log_path = job_queue.session_log_path(job_off)
+    assert not off_log_path.exists()
+
+    # 2. Когда галочка включена (на Данные или Шаге 0) — файл перезаписывается на каждую новую строку.
+    app.catch_hang_var.set(True)
+    app._on_catch_hang_changed()
+    assert off_log_path.is_file()
+    content_1 = off_log_path.read_text(encoding="utf-8")
+    assert "Старт задачи" in content_1
+    assert "1/3 пробую скачать напрямую…" in content_1
+
+    # Каждая следующая строка тут же перезаписывает файл — включая события из фонового _post
+    # ещё до обработки _drain_events(), без дублирования после _drain_events().
+    app._post("step0_progress", "[12:00:05] открываю NYC Portal…")
+    content_2 = off_log_path.read_text(encoding="utf-8")
+    assert content_2.count("открываю NYC Portal…") == 1
+    app._drain_events()
+    content_3 = off_log_path.read_text(encoding="utf-8")
+    assert content_3.count("открываю NYC Portal…") == 1
+
+    app._log_line("шаг 1: проверяю контур")
+    content_4 = off_log_path.read_text(encoding="utf-8")
+    assert "шаг 1: проверяю контур" in content_4
+
+    # 3. Автономная работа на Шаге 0 (без очереди «Данные»): лог тоже пишется на каждую строку.
+    app._job_log_sink = None
+    app._job_runner_active = False
+    app._job_current = -1
+    app._reset_session()
+    step0_dir = tmp_path / "step0_only"
+    app.step0_folder_var.set(str(step0_dir))
+    app.step0_address_var.set("2721 BATCHELDER ST")
+    app._step0_log("автономный шаг 1")
+    step0_log_path = step0_dir / job_queue.SESSION_LOG_NAME
+    assert step0_log_path.is_file()
+    assert "автономный шаг 1" in step0_log_path.read_text(encoding="utf-8")
+
+    app._step0_log("автономный шаг 2 — зависли тут")
+    step0_text = step0_log_path.read_text(encoding="utf-8")
+    assert "автономный шаг 1" in step0_text
+    assert "автономный шаг 2 — зависли тут" in step0_text
+
 
 
 

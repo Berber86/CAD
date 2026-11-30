@@ -121,10 +121,18 @@ _SERVER_ERROR_MARKERS = (
 class ManualStepNeeded(RcclerkError):
     """Автоматические ступени не сработали: нужен ручной шаг человека."""
 
-    def __init__(self, message: str, url: str = "", *, folder: str | Path | None = None):
+    def __init__(
+        self,
+        message: str,
+        url: str = "",
+        *,
+        folder: str | Path | None = None,
+        reason: str = "",
+    ):
         super().__init__(message)
         self.url = url
         self.folder = Path(folder) if folder is not None else None
+        self.reason = str(reason or "")
 
 
 @dataclass(frozen=True)

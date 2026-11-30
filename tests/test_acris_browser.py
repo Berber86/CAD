@@ -258,3 +258,374 @@ def test_yandex_new_tab_fails_closed_when_url_stays_in_omnibox(monkeypatch):
         )
     assert fake.typed == [] and fake.state == "blank"
 
+
+def test_browser_matches_legacy_row_by_doc_date_and_type_and_clicks_img(monkeypatch):
+    from datetime import date
+
+    header = [
+        _row("Search Results By Parcel Identifier", (30, 50, 520, 76)),
+        _row("Current Search Criteria: Borough: BROOKLYN Block: 8799 Lot: 130", (30, 82, 740, 102)),
+        _row("Date Range: To Current Date Document Class: DEED", (30, 106, 680, 126)),
+        _row("View", (24, 150, 96, 172)),
+        _row("Reel/Pg/File", (120, 150, 240, 172)),
+        _row("CRFN", (260, 150, 340, 172)),
+        _row("Doc Date", (440, 150, 540, 172)),
+        _row("Document Type", (700, 150, 840, 172)),
+    ]
+    rows_screen = header + [
+        _row("DET", (32, 200, 62, 222)),
+        _row("IMG", (70, 200, 102, 222)),
+        _row("2024000265906", (260, 200, 390, 222)),
+        _row("9/11/2024", (445, 200, 545, 222)),
+        _row("DEEDO", (705, 200, 775, 222)),
+        _row("DET", (32, 250, 62, 272)),
+        _row("IMG", (70, 250, 102, 272)),
+        _row("1652 / 2258", (125, 250, 230, 272)),
+        _row("6/14/1998", (445, 250, 540, 272)),
+        _row("DEED", (705, 250, 760, 272)),
+    ]
+    fake = FakeBrowser()
+    fake.capture = lambda _h: (
+        list(FORM) if fake.state == "form"
+        else list(VIEWER) if fake.state == "viewer"
+        else list(rows_screen) if fake.state == "results"
+        else []
+    )
+
+    def fake_click(_h, x, y):
+        fake.clicks.append((x, y))
+        if fake.state == "form" and (x, y) == FORM[3].center:
+            fake.state = "results"
+        elif fake.state == "results" and 245 <= y <= 275 and 55 <= x <= 140:
+            fake.state = "viewer"
+        return True
+
+    fake.click = fake_click
+    window = browser_save.BrowserWindow(
+        handle=7, title="ACRIS - Chrome", executable="chrome.exe",
+        image_path=r"C:\Chrome\chrome.exe",
+    )
+    monkeypatch.setattr(browser_save, "list_windows", lambda: [window])
+    monkeypatch.setattr(browser_save, "active_window_handle", lambda: 7)
+    monkeypatch.setattr(browser_save, "available", lambda: True)
+    monkeypatch.setattr(browser_save, "window_bounds", lambda _h: (0, 0, 1600, 900))
+    ticks = itertools.count(0, 10)
+    acris_browser.open_document_image(
+        "", 3, 8799, 130,
+        doc_type="DEED",
+        doc_date=date(1998, 6, 14),
+        document_id="FT_3100000826110",
+        capture_rows_fn=fake.capture,
+        click_fn=fake.click,
+        focus_fn=lambda _h: True,
+        key_fn=fake.key,
+        ctrl_a_fn=lambda: True,
+        type_fn=fake.type_text,
+        open_form_fn=fake.open_form,
+        back_fn=fake.back,
+        sleep=lambda _s: None,
+        monotonic=lambda: next(ticks),
+    )
+    assert fake.state == "viewer"
+    assert any(245 <= y <= 275 and 55 <= x <= 140 for x, y in fake.clicks)
+
+
+def test_browser_matches_row_by_reel_pg_file():
+    rows = [
+        _row("View", (24, 150, 96, 172)),
+        _row("Reel/Pg/File", (120, 150, 240, 172)),
+        _row("1652/2258", (125, 250, 225, 272)),
+        _row("DEED", (705, 250, 760, 272)),
+    ]
+    band = acris_browser.find_document_band(rows, reel_pg_file="1652 / 2258")
+    assert band is not None
+    assert any("1652/2258" in item.text for item in band[1])
+
+
+def test_browser_switches_max_rows_to_99_scrolls_and_paginates_next(monkeypatch):
+    fake = FakeBrowser()
+    stage = {"max_rows": "10", "page": 1, "scrolled": False}
+
+    def capture(_h):
+        if fake.state == "form":
+            return list(FORM)
+        if fake.state == "viewer":
+            return list(VIEWER)
+        if fake.state != "results":
+            return []
+        base = [
+            _row("Search Results By Parcel Identifier", (30, 50, 520, 76)),
+            _row("Records 1 - 120", (30, 90, 200, 110)),
+            _row("previous", (220, 90, 290, 110)),
+            _row("next", (310, 90, 355, 110)),
+            _row("Max Rows", (880, 90, 960, 110)),
+            _row(stage["max_rows"], (975, 90, 1020, 110)),
+            _row("View", (24, 150, 96, 172)),
+            _row("CRFN", (260, 150, 340, 172)),
+            _row("Document Type", (700, 150, 840, 172)),
+        ]
+        if stage["page"] == 1:
+            return base + [
+                _row("1999000000001", (260, 210, 390, 232)),
+                _row("MORTGAGE", (705, 210, 810, 232)),
+            ]
+        if not stage["scrolled"]:
+            return base + [
+                _row("2010000000002", (260, 210, 390, 232)),
+                _row("DEED", (705, 210, 770, 232)),
+            ]
+        return base + [
+            _row("DET", (32, 300, 62, 322)),
+            _row("IMG", (70, 300, 102, 322)),
+            _row(CRFN, (260, 300, 390, 322)),
+            _row("DEED", (705, 300, 770, 322)),
+        ]
+
+    def click(_h, x, y):
+        fake.clicks.append((x, y))
+        if fake.state == "form" and (x, y) == FORM[3].center:
+            fake.state = "results"
+        elif fake.state == "results" and 970 <= x <= 1030 and 85 <= y <= 115:
+            stage["max_rows"] = "open"
+        elif fake.state == "results" and 305 <= x <= 360 and 85 <= y <= 115:
+            stage["page"] = 2
+            stage["scrolled"] = False
+        elif fake.state == "results" and 295 <= y <= 325:
+            fake.state = "viewer"
+        return True
+
+    def key(vk):
+        fake.keys.append(vk)
+        if stage["max_rows"] == "open" and vk == browser_save.VK_RETURN:
+            stage["max_rows"] = "99"
+        elif fake.state == "results" and stage["page"] == 2 and vk == browser_save.VK_NEXT:
+            stage["scrolled"] = True
+        return True
+
+    fake.capture = capture
+    fake.click = click
+    fake.key = key
+    _run(fake, monkeypatch)
+    assert fake.state == "viewer"
+    assert stage["max_rows"] == "99"
+    assert stage["page"] == 2
+    assert browser_save.VK_NEXT in fake.keys
+
+
+def test_browser_raises_rate_limited_on_http_429(monkeypatch, tmp_path):
+    fake = FakeBrowser()
+    doctor_calls = []
+
+    def capture(_h):
+        if fake.state == "form":
+            return list(FORM)
+        if fake.state == "viewer":
+            return [_row("HTTP 429 Too Many Requests", (100, 120, 480, 150))]
+        if fake.state == "results":
+            return list(RESULTS)
+        return []
+
+    fake.capture = capture
+    with pytest.raises(acris_browser.AcrisBrowserError) as exc_info:
+        _run(
+            fake,
+            monkeypatch,
+            fail_dir=tmp_path,
+            ui_doctor=lambda **kw: doctor_calls.append(kw),
+        )
+    assert exc_info.value.rate_limited is True
+    assert doctor_calls == []
+
+
+def test_borough_dropdown_matches_real_acris_form_order(monkeypatch):
+    # Порядок в реальной форме ACRIS: Select(0), BRONX(1), BROOKLYN(2), MANHATTAN(3), QUEENS(4), STATEN ISLAND(5).
+    assert acris_browser.borough_dropdown_steps(1) == 3  # Manhattan
+    assert acris_browser.borough_dropdown_steps(2) == 1  # Bronx
+    assert acris_browser.borough_dropdown_steps(3) == 2  # Brooklyn
+    assert acris_browser.borough_dropdown_steps(4) == 4  # Queens
+    assert acris_browser.borough_dropdown_steps(5) == 5  # Staten Island
+
+    fake = FakeBrowser()
+    window = browser_save.BrowserWindow(
+        handle=7, title="ACRIS - Chrome", executable="chrome.exe",
+        image_path=r"C:\Chrome\chrome.exe",
+    )
+    monkeypatch.setattr(browser_save, "list_windows", lambda: [window])
+    monkeypatch.setattr(browser_save, "active_window_handle", lambda: 7)
+    monkeypatch.setattr(browser_save, "available", lambda: True)
+    monkeypatch.setattr(browser_save, "window_bounds", lambda _h: (0, 0, 1600, 900))
+    ticks = itertools.count(0, 10)
+    acris_browser.open_document_image(
+        CRFN, 1, 731, 53,
+        capture_rows_fn=fake.capture,
+        click_fn=fake.click,
+        focus_fn=lambda _h: True,
+        key_fn=fake.key,
+        ctrl_a_fn=lambda: True,
+        type_fn=fake.type_text,
+        open_form_fn=fake.open_form,
+        back_fn=fake.back,
+        sleep=lambda _s: None,
+        monotonic=lambda: next(ticks),
+    )
+    assert fake.state == "viewer"
+    assert fake.keys.count(browser_save.VK_DOWN) == 3
+
+
+def test_form_clicks_below_labels_and_combined_ocr_labels(monkeypatch):
+    # Реальная вёрстка ACRIS: <input> и <select> стоят ПОД подписями (<br>), а не справа;
+    # причём у "Enter Lot: (Entry of 0000...)" поле <input> начинается у левого края подписи.
+    form_rows = [
+        _row("Select Borough/County:", (80, 100, 260, 118)),
+        _row("Select Borough", (80, 126, 220, 146)),
+        _row("Enter Block:", (340, 100, 440, 118)),
+        _row("Enter Lot: (Entry of 0000 and no unit number indicates all lots)", (520, 100, 960, 118)),
+        _row("Search Clear", (80, 290, 210, 316)),
+    ]
+    fake = FakeBrowser()
+    fake.capture = lambda _h: (
+        list(form_rows) if fake.state == "form"
+        else list(RESULTS) if fake.state == "results"
+        else list(VIEWER) if fake.state == "viewer"
+        else []
+    )
+
+    def click(_h, x, y):
+        fake.clicks.append((x, y))
+        if fake.state == "form" and 80 <= x <= 145 and 290 <= y <= 316:
+            fake.state = "results"
+        elif fake.state == "results" and y == RESULTS[1].center[1]:
+            fake.state = "viewer"
+        return True
+
+    fake.click = click
+    _run(fake, monkeypatch)
+    assert fake.state == "viewer"
+    # Borough попал прямо в <select> ниже подписи
+    assert fake.clicks[0] == (150, 136)
+    # Block попал под "Enter Block:" (y > 118, x внутри столбца Block 340..440)
+    assert 340 <= fake.clicks[1][0] <= 440 and fake.clicks[1][1] > 118
+    # Lot попал под левый край "Enter Lot:" (а не к концу строки "(Entry of ...)")
+    assert 520 <= fake.clicks[2][0] <= 600 and fake.clicks[2][1] > 118
+    # Search попал в левую половину склейки "Search Clear"
+    assert 80 <= fake.clicks[3][0] <= 145 and 290 <= fake.clicks[3][1] <= 316
+
+    max_rows = _row("Max Rows 10", (880, 90, 1020, 110))
+    pt = acris_browser._max_rows_dropdown_point([max_rows], max_rows)
+    assert 980 <= pt[0] <= 1020 and pt[1] == 100
+
+
+def test_cached_img_column_survives_page_down_scroll_without_header(monkeypatch):
+    # На верхнем экране есть шапка View и кнопка IMG (x=86), а после Page Down
+    # шапка ушла за экран и в нижней строке OCR не прочитал IMG/DET.
+    # Запомненный X=86 должен сработать точно в кнопку, а не слева от CRFN (x=260).
+    fake = FakeBrowser()
+    stage = {"scrolled": False}
+
+    def capture(_h):
+        if fake.state == "form":
+            return list(FORM)
+        if fake.state == "viewer":
+            return list(VIEWER)
+        if fake.state != "results":
+            return []
+        if not stage["scrolled"]:
+            return [
+                _row("Search Results By Parcel Identifier", (30, 50, 520, 76)),
+                _row("Records 1 - 12", (30, 90, 200, 110)),
+                _row("View", (24, 150, 108, 172)),
+                _row("IMG", (70, 210, 102, 232)),
+                _row("1999000000001", (260, 210, 390, 232)),
+                _row("MORTGAGE", (705, 210, 810, 232)),
+            ]
+        return [
+            _row(CRFN, (260, 300, 390, 322)),
+            _row("DEED", (705, 300, 770, 322)),
+        ]
+
+    def click(_h, x, y):
+        fake.clicks.append((x, y))
+        if fake.state == "form" and (x, y) == FORM[3].center:
+            fake.state = "results"
+        elif fake.state == "results" and 80 <= x <= 102 and 300 <= y <= 322:
+            fake.state = "viewer"
+        return True
+
+    def key(vk):
+        fake.keys.append(vk)
+        if fake.state == "results" and vk == browser_save.VK_NEXT:
+            stage["scrolled"] = True
+        return True
+
+    fake.capture = capture
+    fake.click = click
+    fake.key = key
+    _run(fake, monkeypatch)
+    assert fake.state == "viewer"
+    assert (86, 311) in fake.clicks
+
+
+def test_reuse_existing_goes_back_from_viewer_for_same_bbl_without_ctrl_t(monkeypatch):
+    fake = FakeBrowser()
+    fake.state = "viewer"  # На экране открыт предыдущий документ этого же участка
+
+    same_bbl_results = [
+        _row("Search Results By Parcel Identifier", (30, 50, 520, 76)),
+        _row("Current Search Criteria: Borough: BROOKLYN Block: 6643 Lot: 62", (30, 82, 740, 102)),
+        _row("Records 1 - 2", (30, 110, 160, 130)),
+        _row("DET", (32, 200, 62, 222)),
+        _row("IMG", (70, 200, 102, 222)),
+        _row(CRFN, (260, 200, 390, 222)),
+        _row("DEED", (705, 200, 770, 222)),
+    ]
+    ctrl_t_calls = []
+    window = browser_save.BrowserWindow(
+        handle=7, title="New York Web Public Inquiry - Chrome", executable="chrome.exe",
+        image_path=r"C:\Chrome\chrome.exe",
+    )
+    monkeypatch.setattr(browser_save, "list_windows", lambda: [window])
+    monkeypatch.setattr(browser_save, "active_window_handle", lambda: 7)
+    monkeypatch.setattr(browser_save, "available", lambda: True)
+    monkeypatch.setattr(browser_save, "window_bounds", lambda _h: (0, 0, 1600, 900))
+    monkeypatch.setattr(browser_save, "press_ctrl_t", lambda: ctrl_t_calls.append(True) or True)
+
+    def capture(_h):
+        if fake.state == "viewer":
+            return list(VIEWER)
+        if fake.state == "results":
+            return list(same_bbl_results)
+        return []
+
+    def click(_h, x, y):
+        fake.clicks.append((x, y))
+        if fake.state == "results" and 70 <= x <= 102 and 200 <= y <= 222:
+            fake.state = "viewer"
+        return True
+
+    def back():
+        if fake.state == "viewer":
+            fake.state = "results"
+        return True
+
+    ticks = itertools.count(0.0, 0.5)
+    acris_browser.open_document_image(
+        CRFN, 3, 6643, 62,
+        reuse_existing=True,
+        capture_rows_fn=capture,
+        click_fn=click,
+        focus_fn=lambda _h: True,
+        key_fn=fake.key,
+        ctrl_a_fn=lambda: True,
+        type_fn=fake.type_text,
+        back_fn=back,
+        sleep=lambda _s: None,
+        monotonic=lambda: next(ticks),
+    )
+    assert fake.state == "viewer"
+    assert ctrl_t_calls == []
+    assert (86, 211) in fake.clicks
+    assert not acris_browser.results_match_bbl(same_bbl_results, 3, 6643, 999)
+    assert not acris_browser.results_match_bbl(same_bbl_results, 1, 6643, 62)
+
+
+

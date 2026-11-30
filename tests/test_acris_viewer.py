@@ -908,4 +908,40 @@ def test_crdownload_extends_short_deadline_until_finished(tmp_path):
     assert any("докачивает PDF" in line for line in logs)
 
 
+def test_manual_step_needed_tags_reason_codes(tmp_path):
+    clock = _Clock()
+    with pytest.raises(rcclerk.ManualStepNeeded) as caught_429:
+        acris_viewer.download_pdf_via_viewer(
+            DOC_URL, tmp_path / "x.pdf",
+            downloads_dir=tmp_path,
+            open_browser=lambda _u: None,
+            windows_fn=lambda: [_window()],
+            active_fn=lambda: 7,
+            bounds_fn=lambda _h: (0, 0, 1600, 900),
+            capture_rows_fn=lambda _h: [ScreenText("HTTP 429 Too Many Requests", (40, 40, 400, 65))],
+            click_fn=lambda _h, _x, _y: True,
+            focus_fn=lambda _h: True,
+            sleep=clock.sleep, monotonic=clock.monotonic,
+            viewer_wait_sec=2, poll_sec=0.5,
+        )
+    assert caught_429.value.reason == "rate_limit"
+
+    with pytest.raises(rcclerk.ManualStepNeeded) as caught_405:
+        acris_viewer.download_pdf_via_viewer(
+            DOC_URL, tmp_path / "y.pdf",
+            downloads_dir=tmp_path,
+            open_browser=lambda _u: None,
+            windows_fn=lambda: [_window()],
+            active_fn=lambda: 7,
+            bounds_fn=lambda _h: (0, 0, 1600, 900),
+            capture_rows_fn=lambda _h: [ScreenText("HTTP ERROR 405", (40, 40, 300, 65))],
+            click_fn=lambda _h, _x, _y: True,
+            focus_fn=lambda _h: True,
+            sleep=clock.sleep, monotonic=clock.monotonic,
+            viewer_wait_sec=2, poll_sec=0.5,
+        )
+    assert caught_405.value.reason == "http_error"
+
+
+
 

@@ -5353,12 +5353,14 @@ class SurveyApp(ctk.CTk):
                 doc_secret = str(getattr(self, "_last_valid_secret", "") or "")
             if ui_doctor.enabled_in_config(doc_cfg) or (ai_doc_var is not None and ai_doc_var.get()):
                 ai_doctor_plan = (doc_cfg, doc_provider, doc_key or "", doc_secret or "")
+        acris_open_mode = deed_intake.acris_open_mode_from_config(getattr(self, "config_data", None))
         self._start_background(
             self._step0_worker,
             args=(block, lot, neighbours, folder, bool(self.step0_old_neighbour_var.get()), ocr_dpi,
                   bool(self.step0_fast_mode_var.get()), fast_pause, borough, identities,
                   self._step0_auto_stage == "intake", stream_session, self._pdf_wait_sec(),
                   include_our, early_keep_open, ai_doctor_plan),
+            kwargs={"acris_open_mode": acris_open_mode},
         )
 
     def _start_auto_stream_session(self, stream_plan: tuple[Any, ...]) -> _AutoStreamSession:
@@ -5450,6 +5452,7 @@ class SurveyApp(ctk.CTk):
         include_our: bool = True,
         early_keep_open: bool = False,
         ai_doctor_plan: tuple[Any, ...] | None = None,
+        acris_open_mode: str = "auto",
     ) -> None:
         """Фоновый сбор: сеть и OCR. Результат возвращается через очередь событий."""
         worker_generation = getattr(self._worker_context, "generation", self._generation)
@@ -5467,7 +5470,11 @@ class SurveyApp(ctk.CTk):
                 + (f" (также отслеживаю: {extra_note})" if extra_note else "")
             )
         if include_our and deed_intake.step0_source_name(borough) == "ACRIS":
-            progress("ACRIS: список — прямым запросом сразу по 99 строк; документ открою в читалке браузера и нажму дискету (Save) → OK, PDF заберу из «Загрузок»")
+            mode_norm = deed_intake.normalize_acris_open_mode(acris_open_mode)
+            if mode_norm == "list_img":
+                progress("ACRIS: список — сразу в браузере (режим list_img: BBL → список → клик IMG → Save → OK)")
+            else:
+                progress("ACRIS: список — прямым запросом сразу по 99 строк; документ открою в читалке браузера (при сбое — запасной клик IMG в списке) и нажму Save → OK")
         auto_save = None
         if browser_save.available():
             auto_save = browser_save.auto_save_hook(
@@ -5538,6 +5545,7 @@ class SurveyApp(ctk.CTk):
                 on_record=on_record,
                 pdf_wait_sec=pdf_wait_sec,
                 include_our=include_our,
+                acris_open_mode=acris_open_mode,
                 **({"ui_doctor": doctor_session} if doctor_session is not None else {}),
             )
         except deed_intake.IntakeCancelled:

@@ -6555,5 +6555,32 @@ def test_catch_hang_checkboxes_default_off_synced_and_flush_per_line(gui, tmp_pa
     assert "автономный шаг 2 — зависли тут" in step0_text
 
 
+def test_step0_forwards_acris_open_mode_from_config(gui, tmp_path, monkeypatch):
+    import json
+    import pathlib
+
+    cfg = json.loads(pathlib.Path("config.json").read_text(encoding="utf-8"))
+    assert cfg["deed_intake"]["acris_open_mode"] == "auto"
+
+    app = gui.SurveyApp()
+    _fill_step0(app, folder=tmp_path)
+    app.step0_borough_var.set("Brooklyn")
+    app.config_data = {"deed_intake": {"acris_open_mode": "list_img"}}
+
+    seen: list[dict] = []
+
+    def fake_collect(**kwargs):
+        seen.append(kwargs)
+        return gui.deed_intake.IntakeOutcome(folder=kwargs["folder"])
+
+    monkeypatch.setattr(gui.deed_intake, "collect_deeds", fake_collect)
+    app._start_step0_intake()
+    _wait_step0(app)
+    assert len(seen) == 1
+    assert seen[0]["acris_open_mode"] == "list_img"
+    app._on_close()
+
+
+
 
 

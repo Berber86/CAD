@@ -53,6 +53,13 @@ DESCR_DIR_NAME = "01_описания"
 PDF_WAIT_SEC = 45.0
 PDF_WAIT_LONG_SEC = 300.0
 
+#: Режимы открытия документов ACRIS:
+#: - ``auto`` — сначала прямая ссылка читалки, при сбое (кроме HTTP 429) —
+#:   запасной путь через общий список и клик ``IMG`` в браузере;
+#: - ``list_img`` — сначала поиск в браузере и клик ``IMG`` в списке;
+#: - ``direct`` — только прямая ссылка (кроме свежих без ``document_id``).
+ACRIS_OPEN_MODES = ("auto", "list_img", "direct")
+
 Progress = Callable[[str], None]
 StopCheck = Callable[[], bool]
 
@@ -209,6 +216,36 @@ def make_downloader(
     return download
 
 
+def normalize_acris_open_mode(value: object) -> str:
+    """Нормализует настройку открытия документов ACRIS (``auto`` / ``list_img`` / ``direct``)."""
+    raw = str(value or "").strip().lower()
+    if raw in {"list_img", "list", "img", "browser", "browser_list"}:
+        return "list_img"
+    if raw in {"direct", "url"}:
+        return "direct"
+    return "auto"
+
+
+def acris_open_mode_from_config(cfg: object) -> str:
+    """Читает ``deed_intake.acris_open_mode`` из словаря настроек."""
+    if not isinstance(cfg, dict):
+        return "auto"
+    section = cfg.get("deed_intake")
+    if not isinstance(section, dict):
+        return "auto"
+    return normalize_acris_open_mode(section.get("acris_open_mode"))
+
+
+def _is_acris_rate_limit(exc: BaseException) -> bool:
+    if getattr(exc, "reason", "") == "rate_limit" or bool(getattr(exc, "rate_limited", False)):
+        return True
+    return acris_viewer._is_rate_limit_error(str(exc))  # noqa: SLF001
+
+
+def _looks_like_acris_doc_id(value: str) -> bool:
+    return bool(re.fullmatch(r"(?:\d{16}|[A-Za-z]{1,4}_\d{6,20})", str(value or "").strip()))
+
+
 def make_acris_downloader(
     *,
     downloads_dir: str | Path | None = None,
@@ -217,6 +254,10 @@ def make_acris_downloader(
     viewer_download=None,
     warmup_url: str | None = None,
     crfn_opener=None,
+    row_opener=None,
+    row_meta: dict[str, acris.AcrisRow] | None = None,
+    browser_fallback: bool = True,
+    open_mode: str = "auto",
     download_wait_sec: float | None = None,
     fail_dir: str | Path | None = None,
     ui_doctor=None,
@@ -229,12 +270,20 @@ def make_acris_downloader(
     прямой ссылке покажет HTTP 405 (нет серверной сессии поиска), загрузчик
     сначала откроет поиск в браузере и повторит.
 
-    Если ``endorsement_id`` — не document_id, а CRFN (NYC Open Data свежего
-    документа ещё не знает), вызывается ``crfn_opener(crfn, destination,
-    options)`` — браузерный резерв (``acris_browser``): клик IMG в
-    результатах поиска и та же читалка.
+    Запасной путь (``acris_browser`` — форма BBL → список → клик ``IMG``):
+    1) включается сразу, если ``endorsement_id`` — не ``document_id``, а CRFN
+       (свежего документа ещё нет в NYC Open Data);
+    2) при ``browser_fallback=True`` (в режиме ``auto``) автоматически страхует
+       прямую ссылку: если ``DocumentImageView`` не сработал не из-за HTTP 429,
+       запускается открытие строки из общего списка кликом ``IMG``;
+    3) в режиме ``list_img`` идёт через общий список первым шагом.
     """
     download_it = viewer_download or acris_viewer.download_pdf_via_viewer
+    mode = normalize_acris_open_mode(open_mode)
+
+    def _say(message: str) -> None:
+        if progress is not None:
+            progress(message)
 
     def download(row: rcclerk.DeedRow, destination: Path) -> tuple[Path, str]:
         options: dict = {
@@ -250,17 +299,102 @@ def make_acris_downloader(
             options["fail_dir"] = fail_dir
         if ui_doctor is not None:
             options["ui_doctor"] = ui_doctor
+
         endorsement = str(row.endorsement_id or "").strip()
-        if re.fullmatch(r"(?:\d{16}|[A-Za-z]{1,4}_\d{6,20})", endorsement):
+        has_doc_id = _looks_like_acris_doc_id(endorsement)
+        meta = row_meta.get(endorsement) if isinstance(row_meta, dict) else None
+        has_list_opener = row_opener is not None or crfn_opener is not None
+
+        def run_direct() -> tuple[Path, str]:
             return download_it(
                 acris.document_image_url(endorsement), destination, **options,
             )
-        if crfn_opener is None:
+
+        def run_list_opener(fallback_from: rcclerk.ManualStepNeeded | None = None) -> tuple[Path, str]:
+            list_options = dict(options)
+            list_options.pop("warmup_url", None)
+            try:
+                if row_opener is not None:
+                    return row_opener(row, meta, destination, list_options)
+                if crfn_opener is not None:
+                    crfn_key = (
+                        meta.crfn
+                        if (meta is not None and meta.crfn)
+                        else ("" if has_doc_id else endorsement)
+                    )
+                    return crfn_opener(crfn_key, destination, list_options)
+            except rcclerk.DownloadStopped:
+                raise
+            except rcclerk.ManualStepNeeded as list_manual:
+                if _is_acris_rate_limit(list_manual):
+                    raise
+                if fallback_from is not None:
+                    raise rcclerk.ManualStepNeeded(
+                        f"{fallback_from} Запасной путь через список ACRIS тоже не сработал: {list_manual}",
+                        url=fallback_from.url,
+                        folder=fallback_from.folder,
+                        reason=fallback_from.reason,
+                    ) from list_manual
+                raise
+            except Exception as exc:  # noqa: BLE001
+                if "остановлено пользователем" in str(exc).lower():
+                    raise rcclerk.DownloadStopped(str(exc)) from exc
+                if _is_acris_rate_limit(exc):
+                    raise rcclerk.ManualStepNeeded(
+                        f"сервер ACRIS временно ограничил частоту запросов ({exc}).",
+                        url=acris.document_image_url(endorsement) if has_doc_id else acris.search_page_url(),
+                        folder=downloads_dir,
+                        reason="rate_limit",
+                    ) from exc
+                if fallback_from is not None:
+                    raise rcclerk.ManualStepNeeded(
+                        f"{fallback_from} Запасной путь через список ACRIS тоже не сработал: {exc}",
+                        url=fallback_from.url,
+                        folder=fallback_from.folder,
+                        reason=fallback_from.reason,
+                    ) from exc
+                raise rcclerk.ManualStepNeeded(
+                    f"не удалось открыть документ через список ACRIS ({exc}).",
+                    url=acris.document_image_url(endorsement) if has_doc_id else acris.search_page_url(),
+                    folder=downloads_dir,
+                    reason="browser_list",
+                ) from exc
             raise rcclerk.ManualStepNeeded(
                 f"NYC Open Data не знает CRFN {endorsement or '?'} — document_id не получить; "
                 "откройте документ в ACRIS вручную (кнопка IMG) и скачайте PDF.",
             )
-        return crfn_opener(endorsement, destination, options)
+
+        if not has_doc_id:
+            if not has_list_opener:
+                raise rcclerk.ManualStepNeeded(
+                    f"NYC Open Data не знает CRFN {endorsement or '?'} — document_id не получить; "
+                    "откройте документ в ACRIS вручную (кнопка IMG) и скачайте PDF.",
+                )
+            return run_list_opener()
+
+        if mode == "list_img" and has_list_opener:
+            try:
+                return run_list_opener()
+            except rcclerk.ManualStepNeeded as list_exc:
+                if _is_acris_rate_limit(list_exc):
+                    raise
+                _say("открытие через список ACRIS не сработало — пробую прямую ссылку документа…")
+                return run_direct()
+
+        try:
+            return run_direct()
+        except rcclerk.ManualStepNeeded as direct_exc:
+            if mode == "direct" or not browser_fallback or not has_list_opener or _is_acris_rate_limit(direct_exc):
+                raise
+            has_row_locator = bool(
+                row_opener is not None
+                or (meta is not None and (meta.crfn or meta.reel_pg_file or (meta.doc_type and (meta.doc_date or meta.recorded))))
+                or (not has_doc_id and endorsement)
+            )
+            if not has_row_locator:
+                raise
+            _say("прямая ссылка не дала документ — пробую запасной путь через общий список ACRIS и клик IMG…")
+            return run_list_opener(fallback_from=direct_exc)
 
     return download
 
@@ -320,6 +454,7 @@ def collect_deeds(
     acris_downloader: Downloader | None = None,
     acris_id_fetcher: AcrisIdFetcher | None = None,
     acris_open_data_fetcher: AcrisOpenDataFetcher | None = None,
+    acris_open_mode: str = "auto",
     auto_save=None,
     ocr_dpi: int = ocr_pages.DEFAULT_DPI,
     downloads_dir: str | Path | None = None,
@@ -386,6 +521,7 @@ def collect_deeds(
         acris_fetch_page=acris_fetch_page, acris_downloader=acris_downloader,
         acris_id_fetcher=acris_id_fetcher,
         acris_open_data_fetcher=acris_open_data_fetcher,
+        acris_open_mode=acris_open_mode,
         downloads_dir=downloads_dir,
         ocr_dpi=ocr_dpi, page_finder=page_finder,
         search_pages=search_pages, progress=progress, should_stop=should_stop,
@@ -577,6 +713,7 @@ def _collect_deeds_acris(
     acris_downloader: Downloader | None = None,
     acris_id_fetcher: AcrisIdFetcher | None = None,
     acris_open_data_fetcher: AcrisOpenDataFetcher | None = None,
+    acris_open_mode: str = "auto",
     downloads_dir: str | Path | None = None,
     ocr_dpi: int = ocr_pages.DEFAULT_DPI,
     page_finder: PageFinder | None = None,
@@ -689,14 +826,54 @@ def _collect_deeds_acris(
             continue
         # Загрузчик — на каждый лот свой: ссылка прогрева сессии поиска
         # в браузере относится именно к этому лоту (см. acris_viewer).
-        # crfn_opener — браузерный резерв для свежих документов: клик IMG
-        # в результатах вместо document_id из отстающего NYC Open Data.
-        def crfn_opener(crfn: str, destination: Path, options: dict):
+        # row_opener / crfn_opener — запасной путь в браузере: форма BBL →
+        # список → клик IMG → та же читалка (и основной шаг для свежих
+        # документов без document_id, а также при режиме list_img).
+        row_meta_by_key: dict[str, acris.AcrisRow] = {}
+        for r in rows:
+            if r.document_id:
+                row_meta_by_key[r.document_id] = r
+            if r.crfn:
+                row_meta_by_key[r.crfn] = r
+        lot_browser_state = {"opened": False}
+
+        def row_opener(
+            clerk_row_arg: rcclerk.DeedRow,
+            acris_row_arg: acris.AcrisRow | None,
+            destination: Path,
+            options: dict,
+        ):
             import acris_browser
 
-            say(f"  CRFN {crfn}: открываю документ в браузере кликом IMG (резерв для свежих)…")
+            endorsement_val = str(clerk_row_arg.endorsement_id or "").strip()
+            crfn_val = (acris_row_arg.crfn if acris_row_arg is not None else "") or (
+                "" if _looks_like_acris_doc_id(endorsement_val) else endorsement_val
+            )
+            doc_type_val = (acris_row_arg.doc_type if acris_row_arg is not None else "") or clerk_row_arg.doc_type
+            doc_date_val = (acris_row_arg.doc_date if acris_row_arg is not None else None) or clerk_row_arg.doc_date
+            rec_date_val = (
+                acris_row_arg.recorded.date()
+                if acris_row_arg is not None and acris_row_arg.recorded is not None
+                else None
+            )
+            reel_val = acris_row_arg.reel_pg_file if acris_row_arg is not None else ""
+            doc_id_val = (acris_row_arg.document_id if acris_row_arg is not None else "") or endorsement_val
+            label = (
+                f"CRFN {crfn_val}"
+                if crfn_val
+                else f"{doc_type_val or 'документ'} ({reel_val or doc_date_val or doc_id_val or '?'})"
+            )
+            reuse_tab = bool(lot_browser_state["opened"])
+            say(f"  {label}: открываю документ в браузере кликом IMG…")
+            lot_browser_state["opened"] = True
             acris_browser.open_document_image(
-                crfn, code, block_no, lot_value,
+                crfn_val, code, block_no, lot_value,
+                doc_type=doc_type_val,
+                doc_date=doc_date_val,
+                recorded_date=rec_date_val,
+                reel_pg_file=reel_val,
+                document_id=doc_id_val,
+                reuse_existing=reuse_tab,
                 progress=progress, should_stop=should_stop, fail_dir=target_dir,
                 **({"ui_doctor": ui_doctor} if ui_doctor is not None else {}),
             )
@@ -707,7 +884,9 @@ def _collect_deeds_acris(
         lot_download = acris_downloader or make_acris_downloader(
             downloads_dir=downloads_dir, progress=progress, should_stop=should_stop,
             warmup_url=acris.search_form_url(code, block_no, lot_value),
-            crfn_opener=crfn_opener, download_wait_sec=pdf_wait_sec,
+            row_opener=row_opener, row_meta=row_meta_by_key,
+            open_mode=acris_open_mode,
+            download_wait_sec=pdf_wait_sec,
             fail_dir=target_dir, ui_doctor=ui_doctor,
         )
         for clerk_row, tag in chosen:
@@ -731,6 +910,10 @@ def _collect_deeds_acris(
                     # строки в этом случае — сам CRFN).
                     say(f"лот {lot_value}: document_id по CRFN {row.crfn} не получен ({exc}) — "
                         "попробую открыть документ в браузере кликом IMG")
+            if row.document_id:
+                row_meta_by_key[row.document_id] = row
+            if row.crfn:
+                row_meta_by_key[row.crfn] = row
             outcome_item = _collect_one(
                 block_no=block_no, lot_value=lot_value, role=role,
                 row=_acris_as_clerk_row(row, 0), tag=tag,

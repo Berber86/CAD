@@ -1039,7 +1039,8 @@
     "preferred_browser": "auto",
     "downloads_dir": "",
     "ai_doctor_enabled": true,
-    "comment": "Шаг 0: preferred_browser ('auto', 'chrome', 'edge', 'yandex', 'firefox', 'brave', 'opera') задаёт приоритетный браузер для NYC Portal, ACRIS и Клерка; downloads_dir — необязательный явный каталог загрузок браузера (пусто = автоопределение из Chrome/Edge/Yandex/Firefox и Windows); ai_doctor_enabled включает ИИ-доктора браузера (Hydra gpt-6-luna, reasoning medium, до 2 раундов) в автопотоке"
+    "acris_open_mode": "auto",
+    "comment": "Шаг 0: preferred_browser ('auto', 'chrome', 'edge', 'yandex', 'firefox', 'brave', 'opera') задаёт приоритетный браузер для NYC Portal, ACRIS и Клерка; downloads_dir — необязательный явный каталог загрузок браузера (пусто = автоопределение из Chrome/Edge/Yandex/Firefox и Windows); ai_doctor_enabled включает ИИ-доктора браузера (Hydra gpt-6-luna, reasoning medium, до 2 раундов) в автопотоке; acris_open_mode ('auto', 'list_img', 'direct') — способ открытия документов ACRIS: auto = сначала прямая ссылка и автоматический запасной клик IMG в браузере при сбое (кроме HTTP 429), list_img = сразу через общий список и клик IMG, direct = только прямая ссылка"
   },
   "telemetry": {
     "enabled": true,

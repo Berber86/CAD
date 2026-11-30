@@ -478,8 +478,11 @@ def download_pdf_via_viewer(
             factor = min(3, max(1, streak))
             _set_rate_limit_cooldown(max(15.0, float(rate_limit_cooldown_sec)) * factor)
 
-    def manual(message: str) -> rcclerk.ManualStepNeeded:
-        return rcclerk.ManualStepNeeded(f"{message} " + _MANUAL_HINT.format(url=url), url, folder=folder)
+    def manual(message: str, *, reason: str = "") -> rcclerk.ManualStepNeeded:
+        return rcclerk.ManualStepNeeded(
+            f"{message} " + _MANUAL_HINT.format(url=url),
+            url, folder=folder, reason=reason,
+        )
 
     def manual_http_error(error: str) -> rcclerk.ManualStepNeeded:
         if _is_rate_limit_error(error):
@@ -490,7 +493,7 @@ def download_pdf_via_viewer(
                 "участку), обновите страницу документа в браузере (F5), нажмите дискету "
                 "(Save) и сразу OK — PDF упадёт в «Загрузки», его подберёт кнопка "
                 "«📂 Загрузки» в Шаге 0.",
-                url, folder=folder,
+                url, folder=folder, reason="rate_limit",
             )
         # Прямая ссылка при ошибке сессии (например 405) не поможет и человеку:
         # документ надо открывать из результатов поиска, где у сайта есть сессия.
@@ -500,7 +503,7 @@ def download_pdf_via_viewer(
             "значком просмотра из результатов; дождитесь страницы документа, "
             "нажмите дискету (Save) и сразу OK — PDF упадёт в «Загрузки», "
             "его подберёт кнопка «📂 Загрузки» в Шаге 0.",
-            url, folder=folder,
+            url, folder=folder, reason="http_error",
         )
 
     check_stop()
@@ -542,9 +545,7 @@ def download_pdf_via_viewer(
         try:
             rows = capture_rows(window.handle)
         except _ViewerUnavailable as exc:
-            raise manual(f"автоматика экрана недоступна ({exc}).") from exc
-        if not looks_like_viewer(rows):
-            return None
+            raise manual(f"автоматика экрана недоступна ({exc}).", reason="viewer_unavailable") from exc
         error = http_error_text(rows)
         if error:
             probe_state["error_seq"] = int(probe_state["error_seq"]) + 1
@@ -552,6 +553,8 @@ def download_pdf_via_viewer(
             probe_state["last_error"] = error
             if _is_rate_limit_error(error):
                 probe_state["saw_rate_limit"] = True
+            return None
+        if not looks_like_viewer(rows):
             return None
         probe_state["error_seq"] = 0
         return rows
@@ -598,7 +601,7 @@ def download_pdf_via_viewer(
         try:
             (open_browser or browser_save.open_url)(target_url)
         except Exception as exc:  # noqa: BLE001 - браузера может не быть вовсе
-            raise manual(f"не удалось открыть браузер ({exc}).") from exc
+            raise manual(f"не удалось открыть браузер ({exc}).", reason="open_failed") from exc
         return wait_healthy()
 
     def reload_current_tab() -> bool:
@@ -763,7 +766,7 @@ def download_pdf_via_viewer(
                 if _is_rate_limit_error(str(probe_state["last_error"])):
                     record_live_cooldown()
                 raise manual_http_error(str(probe_state["last_error"]))
-            raise manual("читалка ACRIS не открылась за отведённое время.")
+            raise manual("читалка ACRIS не открылась за отведённое время.", reason="viewer_timeout")
         say("читалка открылась — нажимаю дискету (Save)")
 
         bounds = bounds_fn(window.handle)
@@ -798,14 +801,14 @@ def download_pdf_via_viewer(
                     clicked_save = True
             if not clicked_save:
                 if bounds is None or point is None:
-                    raise manual("не нашёл на экране тулбар читалки с дискетой.")
-                raise manual("не удалось нажать дискету в окне браузера.")
+                    raise manual("не нашёл на экране тулбар читалки с дискетой.", reason="save_toolbar")
+                raise manual("не удалось нажать дискету в окне браузера.", reason="save_toolbar")
 
         def dialog_ok() -> Optional[ScreenText]:
             try:
                 current = capture_rows(window.handle)  # type: ignore[union-attr]
             except _ViewerUnavailable as exc:
-                raise manual(f"автоматика экрана недоступна ({exc}).") from exc
+                raise manual(f"автоматика экрана недоступна ({exc}).", reason="viewer_unavailable") from exc
             return ok_button(current)
 
         # Быстрый путь после первого документа: место OK уже вычислено по первому
@@ -844,17 +847,17 @@ def download_pdf_via_viewer(
                     # Доктор уже нажал OK / запустил скачивание — пропускаем ошибку диалога и идём ждать PDF
                     skip_save_dialog = True
             if ok_row is None and not skip_save_dialog:
-                raise manual("диалог Save после дискеты не появился.")
+                raise manual("диалог Save после дискеты не появился.", reason="save_dialog")
             if ok_row is not None:
                 say("диалог Save на месте — нажимаю OK (All уже выбрано)")
                 ok_bounds = bounds_fn(window.handle)
                 if ok_bounds is None:
-                    raise manual("окно браузера изменилось перед нажатием OK.")
+                    raise manual("окно браузера изменилось перед нажатием OK.", reason="save_dialog")
                 if point is not None:
                     _remember_ok_point(window, ok_bounds, point, ok_row.center)
                 ocx, ocy = ok_row.center
                 if not click(window.handle, ok_bounds[0] + ocx, ok_bounds[1] + ocy):
-                    raise manual("не удалось нажать OK в диалоге Save.")
+                    raise manual("не удалось нажать OK в диалоге Save.", reason="save_dialog")
         # Отсечка для «Загрузок» ставится после OK, а не до открытия читалки:
         # PDF предыдущего документа, оставшийся в папке, не должен приниматься
         # за результат этого клика. Секундный запас — на расхождение часов ФС.
@@ -901,7 +904,8 @@ def download_pdf_via_viewer(
                 elif dlg_res == "webpage_cancelled":
                     raise manual(
                         browser_save.last_save_note()
-                        or "браузер открыл «Сохранение» веб-страницы вместо PDF."
+                        or "браузер открыл «Сохранение» веб-страницы вместо PDF.",
+                        reason="webpage_save",
                     )
             now = monotonic()
             if fast_ok_deadline is not None and now >= fast_ok_deadline:
@@ -1030,7 +1034,10 @@ def download_pdf_via_viewer(
                     browser_save.dismiss_stale_save_dialogs()
                 except Exception:  # noqa: BLE001
                     pass
-            raise manual(f"PDF не появился в «{folder}»{extra_dirs_note} за {int(effective_download_wait)} с.{shot}")
+            raise manual(
+                f"PDF не появился в «{folder}»{extra_dirs_note} за {int(effective_download_wait)} с.{shot}",
+                reason="download_timeout",
+            )
         _clear_rate_limit_streak()
         shutil.copyfile(found, target)
         if windows_fn is browser_save.list_windows and browser_save.available():

@@ -28,6 +28,7 @@ import copy
 from contextlib import contextmanager
 import math
 import re
+import sys
 import threading
 import time
 from dataclasses import dataclass, field, replace as dc_replace
@@ -108,6 +109,7 @@ __all__ = [
     "build_polygon_points",
     "build_side_label",
     "build_side_lines",
+    "check_autocad_available",
     "closure_error",
     "compute_pob_point",
     "draw_legal_description",
@@ -1974,6 +1976,81 @@ def add_new_document(
                 _pump_com_messages()
                 sleep(max(0.0, float(delay)))
     raise last_error  # type: ignore[misc]
+
+
+def check_autocad_available(
+    *,
+    require_drawing: bool = False,
+    active_document_wait: float = 1.5,
+    sleep: Callable[[float], None] = time.sleep,
+) -> None:
+    """
+    Первоочередная проверка запущенного AutoCAD перед шагами, которым он
+    понадобится дальше (чтобы не тратить время, портал, скачивания и токены ИИ
+    вхолостую при закрытом AutoCAD).
+
+    * ``require_drawing=False`` (автопоток Шага 0, очередь «Данные»):
+      проверяет, включён ли процесс AutoCAD по COM — даже если открыт только
+      стартовый экран без DWG. Временная занятость COM
+      (``RPC_E_CALL_REJECTED`` / ``RPC_E_SERVERCALL_RETRYLATER``) означает, что
+      AutoCAD запущен, и не блокирует старт.
+    * ``require_drawing=True`` (пакетная отрисовка соседей, Шаг 2, Шаг 4,
+      прямой разбор с отрисовкой): требует запущенный AutoCAD и открытый DWG.
+    """
+    if sys.platform != "win32":
+        raise AcadConnectionError(
+            "Отрисовка возможна только в Windows с запущенным AutoCAD "
+            f"(текущая ОС: {sys.platform})"
+        )
+    co_inited = _co_initialize()
+    try:
+        try:
+            import win32com.client
+        except ImportError as exc:  # pragma: no cover
+            raise AcadConnectionError(
+                "pywin32 не установлен. В Windows выполните: pip install pywin32"
+            ) from exc
+
+        try:
+            app = win32com.client.GetActiveObject(ACAD_PROGID)
+        except Exception as exc:  # noqa: BLE001
+            if not require_drawing and _is_com_busy_error(exc):
+                return
+            raise AcadConnectionError(
+                _format_acad_unavailable_error(exc, require_drawing=require_drawing)
+            ) from exc
+
+        if not require_drawing:
+            return
+
+        deadline = time.monotonic() + max(0.0, float(active_document_wait))
+        last_error: Exception | None = None
+        while True:
+            try:
+                doc = app.ActiveDocument
+                last_error = None
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+                doc = None
+            if doc is not None:
+                return
+            if last_error is None or not _is_com_busy_error(last_error):
+                break
+            if time.monotonic() >= deadline:
+                break
+            _pump_com_messages()
+            sleep(0.25)
+        if last_error is not None and _is_com_busy_error(last_error):
+            raise AcadConnectionError(
+                "AutoCAD запущен, но занят диалоговым окном или незавершённой командой — "
+                "завершите команду / закройте окно в AutoCAD (Esc) и повторите запуск."
+            ) from last_error
+        raise AcadConnectionError(
+            "AutoCAD запущен, но активный документ недоступен — откройте DWG."
+        ) from last_error
+    finally:
+        if co_inited:
+            _co_uninitialize()
 
 
 # ---------------------------------------------------------------------------

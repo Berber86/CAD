@@ -516,6 +516,11 @@ def gui(monkeypatch, tmp_path):
     # черновика проверяем отдельно, восстанавливая метод в соответствующих тестах.
     gui_module._real_print_draft_plans = gui_module.SurveyApp._print_draft_plans
     monkeypatch.setattr(gui_module.SurveyApp, "_print_draft_plans", lambda self: [])
+    # Первоочередная COM-проверка запущенного AutoCAD проверяется отдельно в
+    # tests/test_autocad_preflight.py; остальные оффлайн-тесты не зависят от того,
+    # открыт ли AutoCAD на тестовой машине.
+    gui_module._real_check_autocad_available = gui_module.check_autocad_available
+    monkeypatch.setattr(gui_module, "check_autocad_available", lambda **_kw: None)
 
     # В старых тестах выбор роли эмулируется текстовым переключателем; тесты
     # самого диалога и независимости ролей задают явный ответ отдельно.

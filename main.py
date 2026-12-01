@@ -91,6 +91,7 @@ from acad_builder import (
     AcadConnectionError,
     DrawPlan,
     add_new_document,
+    check_autocad_available,
     make_print_draft,
     DrawResult,
     FeatureLabelResult,
@@ -4094,6 +4095,17 @@ class SurveyApp(ctk.CTk):
                 return text
         return ""
 
+    def _preflight_autocad(self, *, require_drawing: bool = False) -> str | None:
+        """Первоочередная проверка запущенного AutoCAD (и открытого DWG при ``require_drawing``).
+
+        Возвращает ``None``, если AutoCAD готов, иначе подробный текст причины.
+        """
+        try:
+            check_autocad_available(require_drawing=require_drawing)
+        except AcadBuilderError as exc:
+            return str(exc)
+        return None
+
     def _start_job_queue(self) -> None:
         if self._job_runner_active:
             return
@@ -4106,6 +4118,17 @@ class SurveyApp(ctk.CTk):
             return
         if self.step0_fast_mode_var.get():
             self._set_status("Для очереди выключите быстрый режим поиска на Шаге 0.", warn=True)
+            return
+        acad_error = self._preflight_autocad(require_drawing=False)
+        if acad_error:
+            brief = acad_error.splitlines()[0].strip()
+            msg = (
+                "Очередь не запущена (AutoCAD не запущен, дальнейшие шаги пропущены): "
+                f"{acad_error}"
+            )
+            self._log_line(msg, level=log_mode.LEVEL_ERROR)
+            self.data_status_var.set(f"Очередь пропущена: {brief}")
+            self._set_status(f"Очередь пропущена — сначала запустите AutoCAD ({brief})", error=True)
             return
         for task in self._job_tasks:
             if task["info"] and task["status"] != "готово":
@@ -4141,6 +4164,21 @@ class SurveyApp(ctk.CTk):
 
     def _job_start_task(self, task: dict[str, Any]) -> None:
         info = task["info"]
+        acad_error = self._preflight_autocad(require_drawing=False)
+        if acad_error:
+            brief = acad_error.splitlines()[0].strip()
+            self._job_stop_requested = True
+            msg = (
+                f"Очередь остановлена перед заданием {info.title} "
+                f"(AutoCAD не запущен, дальнейшие шаги пропущены): {acad_error}"
+            )
+            self._log_line(msg, level=log_mode.LEVEL_ERROR)
+            task["status"] = "пропущено"
+            task["detail"] = f"AutoCAD не запущен — шаги пропущены ({brief})"
+            self._job_finish_queue()
+            self.data_status_var.set(f"Очередь остановлена — AutoCAD не запущен ({brief})")
+            self._set_status(f"Очередь остановлена — сначала запустите AutoCAD ({brief})", error=True)
+            return
         data_dir = job_queue.data_dir_for(task["path"])
         try:
             data_dir.mkdir(parents=True, exist_ok=True)
@@ -4758,6 +4796,18 @@ class SurveyApp(ctk.CTk):
         if self.step0_fast_mode_var.get():
             self._set_status("Для автопотока выберите надёжный или оптимальный поиск: быстрый режим может не проверить адрес и CAPTCHA.", warn=True)
             return
+        acad_error = self._preflight_autocad(require_drawing=False)
+        if acad_error:
+            brief = acad_error.splitlines()[0].strip()
+            self._step0_auto_last_error = f"AutoCAD не запущен — дальнейшие шаги пропущены ({brief})"
+            msg = (
+                "Автопоток не запущен (AutoCAD не включён — дальнейшие шаги пропущены, "
+                f"поиск адреса, сбор PDF и запросы к ИИ не выполнялись): {acad_error}"
+            )
+            self._step0_log(msg, level=log_mode.LEVEL_ERROR)
+            self._log_line(msg, level=log_mode.LEVEL_ERROR)
+            self._set_status(f"Автопоток пропущен — сначала запустите AutoCAD ({brief})", error=True)
+            return
         self._step0_auto_stage = "portal"
         self._step0_auto_address = address
         self._step0_auto_identity = None
@@ -5005,6 +5055,15 @@ class SurveyApp(ctk.CTk):
         self.step0_block_var.set(str(block))
         self.step0_lot_var.set(str(lot))
         self._step0_auto_identity = (address, str(borough), str(block), str(lot))
+        acad_error = self._preflight_autocad(require_drawing=False)
+        if acad_error:
+            brief = acad_error.splitlines()[0].strip()
+            self._step0_stop.set()
+            self._step0_auto_last_error = f"AutoCAD закрыт — дальнейшие шаги пропущены ({brief})"
+            self._stop_auto_transition(
+                f"Автопоток остановлен (AutoCAD не запущен — дальнейшие шаги пропущены): {acad_error}"
+            )
+            return
         self._step0_early_active = True
         self._step0_early_phase = "our"
         self._step0_neighbour_lots = None
@@ -5129,6 +5188,14 @@ class SurveyApp(ctk.CTk):
                 )
             if not deed_intake.step0_source_name(result.borough):
                 self._stop_auto_transition("Автопоток остановлен: район не подтверждён или пока не поддерживается (нужен Staten Island, Manhattan, Bronx, Brooklyn или Queens).")
+                return
+            acad_error = self._preflight_autocad(require_drawing=False)
+            if acad_error:
+                brief = acad_error.splitlines()[0].strip()
+                self._step0_auto_last_error = f"AutoCAD не запущен — дальнейшие шаги пропущены ({brief})"
+                self._stop_auto_transition(
+                    f"Автопоток остановлен (AutoCAD не запущен — дальнейшие шаги пропущены): {acad_error}"
+                )
                 return
             self._step0_auto_identity = (self._step0_auto_address, str(result.borough), str(result.block), str(result.lot))
             self._step0_auto_stage = "intake"
@@ -5897,6 +5964,15 @@ class SurveyApp(ctk.CTk):
                 return
             self._step0_log("Автопоток: параллельный результат не подошёл к собранному набору — "
                             "разберу обычным этапом.", level=log_mode.LEVEL_WARN)
+        acad_error = self._preflight_autocad(require_drawing=False)
+        if acad_error:
+            brief = acad_error.splitlines()[0].strip()
+            self._step0_auto_last_error = f"AutoCAD не запущен — дальнейшие шаги пропущены ({brief})"
+            self._stop_auto_transition(
+                "Автопоток остановлен перед разбором PDF "
+                f"(AutoCAD не запущен — дальнейшие шаги пропущены): {acad_error}"
+            )
+            return
         self._step0_auto_stage = "parse"
         self._step0_log(
             f"Автопоток: передаю {len(items)} полных PDF на поиск всех описаний"
@@ -6647,6 +6723,14 @@ class SurveyApp(ctk.CTk):
         """Шаг 4: область берётся из выделения в AutoCAD; оффсеты ставятся в ней и пишутся в чертёж."""
         if self._busy or getattr(self, "_source_role_dialog", None) is not None:
             return
+        acad_error = self._preflight_autocad(require_drawing=True)
+        if acad_error:
+            self._log_line(
+                f"Шаг 4 пропущен (AutoCAD недоступен, дальнейшие шаги пропущены): {acad_error}",
+                level=log_mode.LEVEL_ERROR,
+            )
+            self._handle_offsets_result(None, f"{acad_error}\n\nДальнейшие шаги пропущены.")
+            return
         scale = self._current_scale()
         cfg, _provider, _model, _key, _secret = self._build_runtime_config()
         self._busy = True
@@ -6776,6 +6860,16 @@ class SurveyApp(ctk.CTk):
                 "(например 0.5) или оставьте поле пустым — тогда высота берётся по масштабу."
             )
             self._set_status("Шаг 2 не выполнен: неверная высота текста подписей", error=True)
+            return
+        acad_error = self._preflight_autocad(require_drawing=True)
+        if acad_error:
+            self._log_line(
+                f"Шаг 2 пропущен (AutoCAD недоступен, дальнейшие шаги пропущены): {acad_error}",
+                level=log_mode.LEVEL_ERROR,
+            )
+            self._handle_feature_label_result(
+                None, f"{acad_error}\n\nДальнейшие шаги пропущены.", mode,
+            )
             return
         cfg, _provider, _model, _key, _secret = self._build_runtime_config()
         self._busy = True
@@ -14123,6 +14217,20 @@ class SurveyApp(ctk.CTk):
         if self.pending_conflict is not None or self.pending_doubt is not None:
             self._set_status("Сначала разрешите конфликт или сомнение в результате разбора.", error=True)
             return
+        if draw:
+            acad_error = self._preflight_autocad(require_drawing=True)
+            if acad_error:
+                brief = acad_error.splitlines()[0].strip()
+                self._log_line(
+                    "Пакетная отрисовка соседей пропущена (AutoCAD недоступен — "
+                    f"разбор файлов и запросы к ИИ не выполнялись): {acad_error}",
+                    level=log_mode.LEVEL_ERROR,
+                )
+                self._set_status(
+                    f"Пакетная отрисовка пропущена — откройте AutoCAD и DWG ({brief})",
+                    error=True,
+                )
+                return
         # Неудача любого выбранного файла блокирует частичную схему, даже если
         # позже переключить источник или повторно разобрать другой файл.
         self._pending_neighbor_files.update(file_list)
@@ -14895,6 +15003,8 @@ class SurveyApp(ctk.CTk):
     ) -> None:
         post = self._worker_poster()
         try:
+            if not parse_only:
+                check_autocad_available(require_drawing=True)
             passes_count = (
                 int((cfg.get("api", {}).get("consensus") or {}).get("passes") or 1)
                 if use_llm

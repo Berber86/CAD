@@ -54,7 +54,7 @@ PDF_WAIT_SEC = 45.0
 PDF_WAIT_LONG_SEC = 300.0
 
 #: Режимы открытия документов ACRIS:
-#: - ``auto`` — сначала прямая ссылка читалки, при сбое (кроме HTTP 429) —
+#: - ``auto`` — сначала прямая ссылка читалки, при любом сбое (включая HTTP 429) —
 #:   запасной путь через общий список и клик ``IMG`` в браузере;
 #: - ``list_img`` — сначала поиск в браузере и клик ``IMG`` в списке;
 #: - ``direct`` — только прямая ссылка (кроме свежих без ``document_id``).
@@ -274,7 +274,7 @@ def make_acris_downloader(
     1) включается сразу, если ``endorsement_id`` — не ``document_id``, а CRFN
        (свежего документа ещё нет в NYC Open Data);
     2) при ``browser_fallback=True`` (в режиме ``auto``) автоматически страхует
-       прямую ссылку: если ``DocumentImageView`` не сработал не из-за HTTP 429,
+       прямую ссылку: если ``DocumentImageView`` не сработал (включая HTTP 429),
        запускается открытие строки из общего списка кликом ``IMG``;
     3) в режиме ``list_img`` идёт через общий список первым шагом.
     """
@@ -326,22 +326,33 @@ def make_acris_downloader(
             except rcclerk.DownloadStopped:
                 raise
             except rcclerk.ManualStepNeeded as list_manual:
-                if _is_acris_rate_limit(list_manual):
-                    raise
                 if fallback_from is not None:
+                    combined_reason = (
+                        "rate_limit"
+                        if (_is_acris_rate_limit(list_manual) or _is_acris_rate_limit(fallback_from))
+                        else (fallback_from.reason or list_manual.reason)
+                    )
                     raise rcclerk.ManualStepNeeded(
                         f"{fallback_from} Запасной путь через список ACRIS тоже не сработал: {list_manual}",
-                        url=fallback_from.url,
-                        folder=fallback_from.folder,
-                        reason=fallback_from.reason,
+                        url=list_manual.url or fallback_from.url,
+                        folder=fallback_from.folder or list_manual.folder,
+                        reason=combined_reason,
                     ) from list_manual
                 raise
             except Exception as exc:  # noqa: BLE001
                 if "остановлено пользователем" in str(exc).lower():
                     raise rcclerk.DownloadStopped(str(exc)) from exc
                 if _is_acris_rate_limit(exc):
+                    rate_msg = f"сервер ACRIS временно ограничил частоту запросов ({exc})."
+                    if fallback_from is not None:
+                        raise rcclerk.ManualStepNeeded(
+                            f"{fallback_from} Запасной путь через список ACRIS тоже упёрся в ограничение частоты: {exc}",
+                            url=fallback_from.url or (acris.document_image_url(endorsement) if has_doc_id else acris.search_page_url()),
+                            folder=fallback_from.folder or downloads_dir,
+                            reason="rate_limit",
+                        ) from exc
                     raise rcclerk.ManualStepNeeded(
-                        f"сервер ACRIS временно ограничил частоту запросов ({exc}).",
+                        rate_msg,
                         url=acris.document_image_url(endorsement) if has_doc_id else acris.search_page_url(),
                         folder=downloads_dir,
                         reason="rate_limit",
@@ -351,7 +362,7 @@ def make_acris_downloader(
                         f"{fallback_from} Запасной путь через список ACRIS тоже не сработал: {exc}",
                         url=fallback_from.url,
                         folder=fallback_from.folder,
-                        reason=fallback_from.reason,
+                        reason="rate_limit" if _is_acris_rate_limit(fallback_from) else fallback_from.reason,
                     ) from exc
                 raise rcclerk.ManualStepNeeded(
                     f"не удалось открыть документ через список ACRIS ({exc}).",
@@ -376,15 +387,26 @@ def make_acris_downloader(
             try:
                 return run_list_opener()
             except rcclerk.ManualStepNeeded as list_exc:
-                if _is_acris_rate_limit(list_exc):
-                    raise
                 _say("открытие через список ACRIS не сработало — пробую прямую ссылку документа…")
-                return run_direct()
+                try:
+                    return run_direct()
+                except rcclerk.ManualStepNeeded as direct_exc:
+                    combined_reason = (
+                        "rate_limit"
+                        if (_is_acris_rate_limit(list_exc) or _is_acris_rate_limit(direct_exc))
+                        else (direct_exc.reason or list_exc.reason)
+                    )
+                    raise rcclerk.ManualStepNeeded(
+                        f"{list_exc} Прямая ссылка документа тоже не сработала: {direct_exc}",
+                        url=direct_exc.url or list_exc.url,
+                        folder=direct_exc.folder or list_exc.folder,
+                        reason=combined_reason,
+                    ) from direct_exc
 
         try:
             return run_direct()
         except rcclerk.ManualStepNeeded as direct_exc:
-            if mode == "direct" or not browser_fallback or not has_list_opener or _is_acris_rate_limit(direct_exc):
+            if mode == "direct" or not browser_fallback or not has_list_opener:
                 raise
             has_row_locator = bool(
                 row_opener is not None
@@ -393,7 +415,10 @@ def make_acris_downloader(
             )
             if not has_row_locator:
                 raise
-            _say("прямая ссылка не дала документ — пробую запасной путь через общий список ACRIS и клик IMG…")
+            if _is_acris_rate_limit(direct_exc):
+                _say("прямая ссылка ограничена (HTTP 429) — пробую 2-й путь через общий список ACRIS и клик IMG…")
+            else:
+                _say("прямая ссылка не дала документ — пробую запасной путь через общий список ACRIS и клик IMG…")
             return run_list_opener(fallback_from=direct_exc)
 
     return download

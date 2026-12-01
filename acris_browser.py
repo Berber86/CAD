@@ -550,6 +550,35 @@ def _raise_if_browser_error(rows: Rows) -> None:
         )
 
 
+def _wait_rate_limit_cooldown(
+    say: Callable[[str], None],
+    check_stop: Callable[[], None],
+    *,
+    sleep_fn: Callable[[float], None],
+    monotonic_fn: Callable[[], float],
+    respect_cooldown: Optional[bool] = None,
+) -> None:
+    """Если недавно сработал HTTP 429 в ACRIS, выдерживает оставшуюся паузу охлаждения."""
+    use_cooldown = (
+        (sleep_fn is time.sleep and monotonic_fn is time.monotonic)
+        if respect_cooldown is None
+        else bool(respect_cooldown)
+    )
+    if not use_cooldown:
+        return
+    rem = acris_viewer._rate_limit_remaining()  # noqa: SLF001
+    if rem <= 0.5:
+        return
+    say(f"выдерживаю паузу охлаждения ACRIS ({int(round(rem))} с) перед открытием списка…")
+    deadline = monotonic_fn() + rem
+    while True:
+        check_stop()
+        left = deadline - monotonic_fn()
+        if left <= 0.0:
+            break
+        sleep_fn(min(left, 0.25))
+
+
 def open_bbl_results(
     borough_code: int,
     block: int,
@@ -610,6 +639,9 @@ def open_bbl_results(
         raise fail("Не найдено видимое окно поддерживаемого браузера для ACRIS.")
     if not browser_save.available():
         raise fail("Автоматизация окна доступна только в Windows.")
+    _wait_rate_limit_cooldown(
+        say, check_stop, sleep_fn=sleep, monotonic_fn=monotonic,
+    )
 
     def rows_now() -> list:
         check_stop()
@@ -787,6 +819,7 @@ def open_document_image(
     max_scrolls: int = 6,
     max_pages: int = 3,
     reuse_existing: bool = True,
+    respect_cooldown: Optional[bool] = None,
     progress: Progress | None = None,
     should_stop: StopCheck | None = None,
     fail_dir: str | Path | None = None,
@@ -864,6 +897,10 @@ def open_document_image(
         raise fail("Не найдено видимое окно поддерживаемого браузера для ACRIS.")
     if not browser_save.available():
         raise fail("Автоматизация окна доступна только в Windows.")
+    _wait_rate_limit_cooldown(
+        say, check_stop, sleep_fn=sleep, monotonic_fn=monotonic,
+        respect_cooldown=respect_cooldown,
+    )
 
     def rows_now() -> list:
         check_stop()

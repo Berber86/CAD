@@ -628,4 +628,28 @@ def test_reuse_existing_goes_back_from_viewer_for_same_bbl_without_ctrl_t(monkey
     assert not acris_browser.results_match_bbl(same_bbl_results, 1, 6643, 62)
 
 
+def test_browser_respects_active_rate_limit_cooldown_before_opening(monkeypatch):
+    fake = FakeBrowser()
+    now = {"t": 100.0}
+    sleeps = []
+    logs = []
+    monkeypatch.setattr(acris_viewer, "_rate_limit_remaining", lambda: 2.0)
+
+    def fake_sleep(sec):
+        sleeps.append(sec)
+        now["t"] += sec
+
+    _run(
+        fake, monkeypatch,
+        respect_cooldown=True,
+        progress=logs.append,
+        sleep=fake_sleep,
+        monotonic=lambda: now["t"],
+    )
+    assert fake.state == "viewer"
+    assert sum(sleeps) >= 2.0
+    assert any("охлаждения" in line for line in logs)
+
+
+
 

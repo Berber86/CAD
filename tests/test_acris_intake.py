@@ -381,22 +381,48 @@ def test_make_acris_downloader_falls_back_to_browser_list_img_on_non_429(tmp_pat
     ]
 
 
-def test_make_acris_downloader_skips_fallback_on_429_or_direct_mode(tmp_path):
-    called = []
+def test_make_acris_downloader_falls_back_to_list_img_on_429(tmp_path):
+    seen = []
 
     def rate_limited_viewer(url, destination, **_kw):
+        seen.append(("direct", url))
         raise rcclerk.ManualStepNeeded("HTTP 429 Too Many Requests", url, reason="rate_limit")
 
-    dl_429 = deed_intake.make_acris_downloader(
+    def rescue_row_opener(clerk_row, acris_row, destination, options):
+        seen.append(("list_img", clerk_row.endorsement_id))
+        Path(destination).write_bytes(b"%PDF-1.4 rescued via list_img")
+        return Path(destination), "browser"
+
+    logs = []
+    dl_429_ok = deed_intake.make_acris_downloader(
         downloads_dir=tmp_path,
+        progress=logs.append,
         viewer_download=rate_limited_viewer,
-        row_opener=lambda *a: called.append(a),
+        row_opener=rescue_row_opener,
     )
     row = rcclerk.DeedRow("2024101000085001", "DEED", None, "", "")
+    saved, rung = dl_429_ok(row, tmp_path / "x.pdf")
+    assert rung == "browser"
+    assert saved.read_bytes() == b"%PDF-1.4 rescued via list_img"
+    assert [step for step, _ in seen] == ["direct", "list_img"]
+    assert any("HTTP 429" in line and "2-й путь" in line for line in logs)
+
+    # Если оба пути упёрлись в 429 — возвращается ManualStepNeeded с reason='rate_limit'.
+    def both_429(*_a):
+        raise rcclerk.ManualStepNeeded("HTTP 429 на списке", reason="rate_limit")
+
+    dl_429_fail = deed_intake.make_acris_downloader(
+        downloads_dir=tmp_path,
+        viewer_download=rate_limited_viewer,
+        row_opener=both_429,
+    )
     with pytest.raises(rcclerk.ManualStepNeeded) as exc_info:
-        dl_429(row, tmp_path / "x.pdf")
+        dl_429_fail(row, tmp_path / "x2.pdf")
     assert exc_info.value.reason == "rate_limit"
-    assert called == []
+
+
+def test_make_acris_downloader_skips_fallback_in_direct_mode_or_disabled(tmp_path):
+    called = []
 
     dl_direct = deed_intake.make_acris_downloader(
         downloads_dir=tmp_path,
@@ -406,8 +432,22 @@ def test_make_acris_downloader_skips_fallback_on_429_or_direct_mode(tmp_path):
         ),
         row_opener=lambda *a: called.append(a),
     )
+    row = rcclerk.DeedRow("2024101000085001", "DEED", None, "", "")
     with pytest.raises(rcclerk.ManualStepNeeded):
         dl_direct(row, tmp_path / "y.pdf")
+    assert called == []
+
+    dl_off = deed_intake.make_acris_downloader(
+        downloads_dir=tmp_path,
+        browser_fallback=False,
+        viewer_download=lambda u, d, **k: (_ for _ in ()).throw(
+            rcclerk.ManualStepNeeded("HTTP 429", u, reason="rate_limit")
+        ),
+        row_opener=lambda *a: called.append(a),
+    )
+    with pytest.raises(rcclerk.ManualStepNeeded) as exc_info:
+        dl_off(row, tmp_path / "z.pdf")
+    assert exc_info.value.reason == "rate_limit"
     assert called == []
 
 

@@ -4,9 +4,11 @@
 исходные сегменты в ``plan.description``, сохраняя исходные подписи сторон без
 вымышленных градусных румбов и инварианты валидации ``handoff``):
 
-1. Чисто кардинальные участки (все стороны ``has_bearing=False`` и строго кратны
-   90° — ``northerly/easterly/southerly/westerly``) поворачиваются вокруг
-   собственного перекрёстка ``(0, 0)`` на угол улицы:
+1. Чисто кардинальные/интеркардинальные участки без румбов (все стороны
+   ``has_bearing=False`` и лежат в одной прямоугольной сетке номинальных сторон
+   света — либо ``0°/90°`` ``northerly/easterly/southerly/westerly``, либо
+   ``45°/135°`` ``northeasterly/southeasterly/southwesterly/northwesterly``)
+   поворачиваются вокруг собственного перекрёстка ``(0, 0)`` на угол улицы:
    * приоритетно — по эталонному участку сцены на той же ``main_street``, у
      которого есть реальные градусные румбы;
    * иначе (или если эталона нет) — по ``front_street_angle_deg`` из
@@ -78,24 +80,50 @@ _CARDINAL_WORD_DEGREES: dict[str, float] = {
 }
 
 
-def is_cardinal_only_description(description: Any) -> bool:
-    """True, если в описании нет градусных румбов и все стороны строго кратны 90°."""
+def _nominal_grid_offset_deg(description: Any) -> float | None:
+    """Возвращает 0.0 для сетки N/E/S/W или 45.0 для сетки NE/SE/SW/NW (иначе None)."""
     segments = getattr(description, "segments", None) or ()
     if len(segments) < 3:
-        return False
+        return None
+    all_ortho = True
+    all_intercardinal = True
     has_nonempty = False
     for seg in segments:
-        if getattr(seg, "has_bearing", True):
-            return False
+        if getattr(seg, "has_bearing", True) or getattr(seg, "bearing_solved", False):
+            return None
+        ia = str(getattr(seg, "interior_angle", "") or "").strip()
+        if ia:
+            m_ia = re.match(
+                r"^\s*(\d+(?:\.\d+)?)\s*(?:°|deg)?\s*(?:0+(?:\.0+)?\s*['\"]\s*)*$",
+                ia,
+                re.IGNORECASE,
+            )
+            if not m_ia or abs(float(m_ia.group(1)) - 90.0) > 1e-4:
+                return None
         vx, vy = seg.vector
         length = math.hypot(vx, vy)
         if length <= 1e-6:
             continue
         has_nonempty = True
-        # Не трогаем описания с уже заданным/решённым косым углом (например 3°33'29.5").
-        if min(abs(vx), abs(vy)) / length > 1e-4:
-            return False
-    return has_nonempty
+        az = math.degrees(math.atan2(vx, vy)) % 360.0
+        # Не трогаем описания с заданным/решённым косым углом (например 3°33'29.5"),
+        # но разрешаем как номинальную сетку 0°/90° (N/E/S/W), так и 45°/135° (NE/SE/SW/NW).
+        rem0 = az % 90.0
+        if min(rem0, 90.0 - rem0) > 1e-2:
+            all_ortho = False
+        rem45 = (az - 45.0) % 90.0
+        if min(rem45, 90.0 - rem45) > 1e-2:
+            all_intercardinal = False
+        if not all_ortho and not all_intercardinal:
+            return None
+    if not has_nonempty:
+        return None
+    return 0.0 if all_ortho else 45.0
+
+
+def is_cardinal_only_description(description: Any) -> bool:
+    """True, если в описании нет градусных румбов и все стороны в сетке 0°/90° или 45°/135°."""
+    return _nominal_grid_offset_deg(description) is not None
 
 
 def _signed_angle_diff_deg(target_deg: float, source_deg: float) -> float:
@@ -133,6 +161,27 @@ def _consensus_tax_map_angle(angles_map: dict[str, Any]) -> float | None:
     if len(by_key) == 1:
         return next(iter(by_key.values()))
     vals = list(by_key.values())
+    py_vals = [
+        by_key[k]
+        for k in ("python_hough_lines", "python_structure_tensor")
+        if k in by_key
+    ]
+    if "llm" in by_key and py_vals:
+        llm_ang = by_key["llm"]
+        py_agree = (
+            len(py_vals) == 1
+            or front_street.angle_difference(py_vals[0], py_vals[1]) <= 12.0
+        )
+        if py_agree:
+            py_mean = _circular_mean_180(py_vals)
+            if front_street.angle_difference(llm_ang, py_mean) <= 15.0:
+                return _circular_mean_180([llm_ang, *py_vals])
+            # Обе python-оценки опираются на один _parcel_anchor: если он выбрал
+            # поперечное семейство меж (+90°), а Vision прочитал название улицы на
+            # карте, переносим субградусную точность сетки на ось самой улицы.
+            py_perp = (py_mean + 90.0) % 180.0
+            if front_street.angle_difference(llm_ang, py_perp) <= 15.0:
+                return py_perp
     if len(vals) >= 3:
         pairs = (
             (vals[0], vals[1]),
@@ -337,7 +386,8 @@ def compute_cardinal_rotation_deg(
     эталона использует ``tax_map_angle_deg`` (ось фронтальной улицы в [0, 180)).
     """
     desc = cardinal_plan.description
-    if not is_cardinal_only_description(desc):
+    grid_offset = _nominal_grid_offset_deg(desc)
+    if grid_offset is None:
         return None
 
     card_out_az = _cardinal_outward_az_deg(cardinal_plan)
@@ -371,10 +421,11 @@ def compute_cardinal_rotation_deg(
         ref_candidates.sort(key=lambda item: item[0])
         _, street_label, ref_out_az = ref_candidates[0]
         ref_street_az180 = (ref_out_az - 90.0) % 180.0
-        if min(ref_street_az180 % 90.0, 90.0 - (ref_street_az180 % 90.0)) <= 0.5:
-            return None
+        rem_ref = (ref_street_az180 - grid_offset) % 90.0
         if card_out_az is None:
-            delta = ((ref_street_az180 + 45.0) % 90.0) - 45.0
+            if min(rem_ref, 90.0 - rem_ref) <= 0.5:
+                return None
+            delta = ((ref_street_az180 - grid_offset + 45.0) % 90.0) - 45.0
         else:
             perp1 = ref_out_az
             perp2 = (ref_out_az + 180.0) % 360.0
@@ -389,10 +440,11 @@ def compute_cardinal_rotation_deg(
     # 2. Фоллбэк: угол фронтальной улицы из TAX_MAP_*_angles.json.
     if tax_map_angle_deg is not None and math.isfinite(tax_map_angle_deg):
         street_az180 = float(tax_map_angle_deg) % 180.0
-        if min(street_az180 % 90.0, 90.0 - (street_az180 % 90.0)) <= 1.0:
-            return None
+        rem_tax = (street_az180 - grid_offset) % 90.0
         if card_out_az is None:
-            delta = ((street_az180 + 45.0) % 90.0) - 45.0
+            if min(rem_tax, 90.0 - rem_tax) <= 1.0:
+                return None
+            delta = ((street_az180 - grid_offset + 45.0) % 90.0) - 45.0
         else:
             perp1 = (street_az180 + 90.0) % 360.0
             perp2 = (street_az180 - 90.0) % 360.0
@@ -400,6 +452,8 @@ def compute_cardinal_rotation_deg(
             d2 = abs(_signed_angle_diff_deg(perp2, card_out_az))
             chosen = perp1 if d1 <= d2 else perp2
             delta = _signed_angle_diff_deg(chosen, card_out_az)
+            if abs(delta) <= 1.0:
+                return None
         if abs(delta) <= 0.5:
             return None
         label = tax_map_name or "TAX_MAP"

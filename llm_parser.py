@@ -1289,13 +1289,24 @@ class Segment(BaseModel):
                 and (min_f is None or abs(min_f) < 1e-9)
                 and (sec_f is None or abs(sec_f) < 1e-9)
             ):
+                m_inter = re.match(
+                    r"^\s*(?:thence\s+|running\s+)?(?:due\s+)?"
+                    r"(north|south)[-\s]*(east|west)(?:erly|ward|wardly)?\b",
+                    c_note,
+                    re.IGNORECASE,
+                )
                 m_ew = re.match(
                     r"^\s*(?:thence\s+|running\s+)?(?:due\s+)?(east(?:erly|ward)?|west(?:erly|ward)?)\b"
                     r"(?!\s*-?\s*(?:north|south))",
                     c_note,
                     re.IGNORECASE,
                 )
-                if m_ew:
+                if m_inter:
+                    item["ns"] = "N" if m_inter.group(1).lower() == "north" else "S"
+                    item["ew"] = "E" if m_inter.group(2).lower() == "east" else "W"
+                    deg_f = 45.0
+                    item["degrees"] = 45
+                elif m_ew:
                     item["ns"] = "N"
                     item["ew"] = "E" if m_ew.group(1).lower().startswith("east") else "W"
                     deg_f = 90.0

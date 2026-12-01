@@ -155,3 +155,42 @@ def test_cache_roundtrip_next_to_map(tmp_path):
     assert map_angle_cache.read_angles(map_image)["front_street_angle_deg"]["llm"] == 35.0
     assert map_angle_cache.fmt_angle(35.0) == "35°"
     assert map_angle_cache.fmt_angle(None) == "—"
+
+
+def test_tax_map_wide_neighbor_lot_does_not_steal_front_street_from_real_road():
+    """Широкий соседний участок (в ~2.4 раза крупнее нашего) сбоку от межи 150 ft
+    не должен перебивать фронтальную улицу вдоль узкого фасада 50 ft (кейс 922 83rd St).
+    """
+    theta_deg = 128.0
+    size = (1100, 800)
+    lot_fill = (218, 218, 218)
+    image = Image.new("RGB", size, lot_fill)
+    draw = ImageDraw.Draw(image)
+    theta = math.radians(theta_deg)
+    ux, uy = math.sin(theta), -math.cos(theta)
+    vx, vy = math.cos(theta), math.sin(theta)
+    cx, cy = size[0] / 2, size[1] / 2
+
+    def point(along: float, across: float) -> tuple[float, float]:
+        return (cx + ux * along + vx * across, cy + uy * along + vy * across)
+
+    def rect(along0, along1, across0, across1, **kwargs):
+        draw.polygon([point(along0, across0), point(along1, across0),
+                      point(along1, across1), point(along0, across1)], **kwargs)
+
+    # Полоса улицы по центру (через весь кадр) и ряд участков.
+    rect(-800, 800, -55, 55, fill=lot_fill)
+    # Слева от нашего узкого участка (ширина 50, глубина 160) лежит крупный сосед шириной 120 (>2x площади).
+    rect(-120, 0, -215, -55, fill=lot_fill, outline="black", width=3)
+    for i in range(1, 6):
+        rect(50 + (i - 1) * 60, 50 + i * 60, -215, -55, fill=lot_fill, outline="black", width=3)
+    for i in range(-5, 5):
+        rect(i * 80, (i + 1) * 80, 55, 215, fill=lot_fill, outline="black", width=3)
+    # Наш голубой участок: узкий фасад 50 вдоль улицы (128°), длинная боковая межа 160 вдоль 38°.
+    rect(0, 50, -215, -55, fill=(164, 227, 227), outline="black", width=3)
+
+    hough = front_street.estimate_hough_lines(image)
+    tensor = front_street.estimate_structure_tensor(image)
+    assert hough is not None and front_street.angle_difference(hough, theta_deg) <= 3.5
+    assert tensor is not None and front_street.angle_difference(tensor, theta_deg) <= 3.5
+

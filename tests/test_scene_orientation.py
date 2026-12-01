@@ -396,3 +396,132 @@ def test_gui_draw_scene_worker_and_manual_realign_end_to_end(gui, tmp_path, monk
         assert 5000.0 <= ln.StartPoint[0] <= 8000.0 and 5000.0 <= ln.EndPoint[0] <= 8000.0
         assert 5000.0 <= ln.StartPoint[1] <= 8000.0 and 5000.0 <= ln.EndPoint[1] <= 8000.0
 
+
+def _intercardinal_83rd_st_desc() -> lp.LegalDescription:
+    """Участок в сетке NE/SE/SW/NW (45°/135°, has_bearing=False) без печатных градусов."""
+    return lp.LegalDescription(
+        main_street="83rd Street",
+        cross_street="9th Avenue",
+        distance_to_corner_ft=140.0,
+        pob_direction="southeasterly",
+        front_side="NE",
+        front_segment_index=3,
+        block_number="6021",
+        lot_number="19",
+        borough_or_city="Brooklyn, NY",
+        corner_to_pob_bearing=None,
+        segments=[
+            lp.Segment(ns="S", degrees=45, minutes=0, seconds=0.0, ew="W", distance_ft=100.0, has_bearing=False),
+            lp.Segment(ns="S", degrees=45, minutes=0, seconds=0.0, ew="E", distance_ft=25.0, has_bearing=False),
+            lp.Segment(ns="N", degrees=45, minutes=0, seconds=0.0, ew="E", distance_ft=100.0, has_bearing=False),
+            lp.Segment(
+                ns="N", degrees=45, minutes=0, seconds=0.0, ew="W",
+                distance_ft=25.0, has_bearing=False, course_note="83rd Street",
+            ),
+        ],
+    )
+
+
+def test_intercardinal_45_deg_auto_stream_lot_rotates_to_tax_map_and_print_draft_matches(tmp_path):
+    """Автопоток поворачивает контур 45° (NE/SE/SW/NW) и его черновик на реальный угол Tax Map."""
+    img = tmp_path / "TAX_MAP_20261130_155107.jpg"
+    img.write_bytes(b"fakejpg")
+    # Проверяем в том числе случай, когда старый кэш содержал перпендикулярные 38.0/38.4° у CV при llm=128°.
+    map_angle_cache.write_angles(
+        img,
+        llm_angle=128.0,
+        python_angles={"python_hough_lines": 38.0, "python_structure_tensor": 38.4},
+        address="922 83rd Street, Brooklyn",
+        block="6021",
+        lot="19",
+    )
+    our_pdf = tmp_path / "OUR LOT 19 NEW.pdf"
+    our_pdf.write_bytes(b"%PDF-1.4\n")
+
+    desc = _intercardinal_83rd_st_desc()
+    assert orient.is_cardinal_only_description(desc) is True
+
+    cfg = lp.load_config()
+    builder = ab.AcadBuilder(cfg)
+    item = parse.DescriptionItem(desc, True)
+    scene = drawing.plan_scene(builder, [drawing.DescriptionSource(our_pdf, True, item, None)], scale=16.0)
+    assert not scene.failures and len(scene.plans) == 1
+
+    main_plan = scene.plans[0].plan
+    # Доворот с номинальных 135° на 128.2° составляет -6.8° (а не остаётся на 45°/135°).
+    assert main_plan.scene_rotation_deg == pytest.approx(-6.8, abs=0.1)
+    front_edge = main_plan.boundary_lines[3]
+    front_az180 = math.degrees(
+        math.atan2(front_edge.end[0] - front_edge.start[0], front_edge.end[1] - front_edge.start[1])
+    ) % 180.0
+    assert front_az180 == pytest.approx(128.2, abs=0.1)
+
+    # Печатный черновик наследует ту же ориентацию 128.2°.
+    drafts = drawing.make_scene_print_drafts(scene, builder_cfg=cfg, print_cfg={})
+    assert len(drafts.plans) == 1
+    draft_front = drafts.plans[0].boundary_lines[3]
+    draft_az180 = math.degrees(
+        math.atan2(draft_front.end[0] - draft_front.start[0], draft_front.end[1] - draft_front.start[1])
+    ) % 180.0
+    assert draft_az180 == pytest.approx(128.2, abs=0.1)
+
+
+def test_intercardinal_45_deg_rotates_onto_axis_aligned_street_and_chamfer_stays_untouched(tmp_path):
+    img = tmp_path / "TAX_MAP_20261130_000001.jpg"
+    img.write_bytes(b"fakejpg")
+    map_angle_cache.write_angles(
+        img,
+        llm_angle=90.0,
+        python_angles={"python_hough_lines": 90.0, "python_structure_tensor": 90.0},
+        block="6021",
+        lot="19",
+    )
+    our_pdf = tmp_path / "OUR LOT 19 NEW.pdf"
+    our_pdf.write_bytes(b"%PDF-1.4\n")
+    builder = ab.AcadBuilder(lp.load_config())
+    plan = builder.plan(_intercardinal_83rd_st_desc(), scale=16.0, is_neighbor=False)
+    aligned, _ = orient.align_scene_plans([plan], source_paths=[our_pdf], apply_in_place=False)
+    assert abs(aligned[0].scene_rotation_deg) == pytest.approx(45.0, abs=0.1)
+
+    # Смешанный контур (0°/90° + скос 45°) или явный косой interior_angle не считается чисто кардинальным.
+    mixed_chamfer = lp.LegalDescription(
+        main_street="Main St",
+        front_segment_index=0,
+        segments=[
+            lp.Segment(ns="N", degrees=90, minutes=0, seconds=0.0, ew="E", distance_ft=50.0, has_bearing=False),
+            lp.Segment(ns="N", degrees=0, minutes=0, seconds=0.0, ew="E", distance_ft=40.0, has_bearing=False),
+            lp.Segment(ns="N", degrees=45, minutes=0, seconds=0.0, ew="W", distance_ft=14.14, has_bearing=False),
+            lp.Segment(ns="N", degrees=90, minutes=0, seconds=0.0, ew="W", distance_ft=40.0, has_bearing=False),
+            lp.Segment(ns="S", degrees=0, minutes=0, seconds=0.0, ew="E", distance_ft=50.0, has_bearing=False),
+        ],
+    )
+    assert orient.is_cardinal_only_description(mixed_chamfer) is False
+
+
+def test_consensus_tax_map_angle_resolves_perpendicular_cv_and_rejects_outlier():
+    # Перпендикулярная пара CV (38.0/38.4°) + Vision по подписи улицы (128.0°) -> 128.2°.
+    assert orient._consensus_tax_map_angle(
+        {"llm": 128.0, "python_hough_lines": 38.0, "python_structure_tensor": 38.4}
+    ) == pytest.approx(128.2, abs=0.05)
+    # 383 Ridgewood: llm=0°, CV на поперечной оси ~81.6° -> 171.6°.
+    assert orient._consensus_tax_map_angle(
+        {"llm": 0.0, "python_hough_lines": 83.2, "python_structure_tensor": 80.0}
+    ) == pytest.approx(171.6, abs=0.05)
+    # Случайный выброс Vision (65° при 125.0/125.6°) не уводит согласованный угол.
+    assert orient._consensus_tax_map_angle(
+        {"llm": 65.0, "python_hough_lines": 125.0, "python_structure_tensor": 125.6}
+    ) == pytest.approx(125.3, abs=0.05)
+
+
+def test_intercardinal_prompt_and_segment_zero_deg_normalization():
+    instr = parse.system_instruction()
+    for word in ("northeasterly", "southeasterly", "southwesterly", "northwesterly"):
+        assert word in instr
+    seg = lp.Segment(
+        ns="N", degrees=0, minutes=0, seconds=0.0, ew="E",
+        distance_ft=100.0, has_bearing=False,
+        course_note="thence southeasterly parallel with 83rd Street",
+    )
+    assert (seg.ns, seg.degrees, seg.ew) == ("S", 45, "E")
+
+

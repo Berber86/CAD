@@ -295,3 +295,19 @@ def test_historic_v4_without_pob_direction_restored_offline(tmp_path):
     assert restored is not None and restored[0].items[0].data.pob_direction is None
     assert cache.load_result(pdf, context(pdf, filename_lot='25')) is None
 
+
+def test_historic_v4_pre_intercardinal_prompt_restored_offline_only(tmp_path):
+    pdf = tmp_path / 'OUR 53.pdf'
+    pdf.write_bytes(b'original')
+    ctx = context(pdf, filename_lot='53')
+    ctx.update(
+        response_format='multiple-legal-descriptions-v4',
+        instruction_sha256='d421e7e22c9bb513b97f427f6b0ebadac4bd5183817357364dd1e748614e3a45',
+        description_schema_sha256='4eb1b68de705f9a74a09f0e26a6b4c9ec6ff0ff18e960b5e7f5c93d869df5a51',
+    )
+    cache.save_result(pdf, ctx, parse(), portal_lot='53')
+    restored = cache.load_latest_offline(pdf)
+    assert restored is not None
+    assert cache.load_result(pdf, context(pdf, filename_lot='53')) is None
+
+

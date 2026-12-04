@@ -6586,6 +6586,55 @@ def test_step0_forwards_acris_open_mode_from_config(gui, tmp_path, monkeypatch):
     app._on_close()
 
 
+def test_freeze_diagnostics_written_next_to_session_log_and_preload_imports(gui, tmp_path):
+    import sys
+    import threading
+    import llm_parser
+
+    # Критические модули уже загружены на старте GUI, чтобы на переходе портал -> сбор
+    # не возникала гонка ленивого импорта openai / multiple_description_runtime в двух потоках.
+    assert "multiple_description_runtime" in sys.modules
+    assert "multiple_description_handoff" in sys.modules
+    assert "openai" in sys.modules
+    assert llm_parser._openai_mod is not None
+
+    app = gui.SurveyApp()
+    job_dir = tmp_path / "3895#16-65 156th STret, Queens" / "data"
+    job_dir.mkdir(parents=True)
+    app.step0_folder_var.set(str(job_dir))
+    app.step0_address_var.set("16-65 156th STret, Queens")
+    app.catch_hang_var.set(True)
+    app._on_catch_hang_changed()
+
+    # Фоновый поток не трогает Tk и сбрасывает строку на диск вне _session_log_lock.
+    err_holder: list[BaseException] = []
+
+    def bg_post() -> None:
+        try:
+            app._post("step0_progress", "[17:50:45] фоновая строка без блокировки UI")
+        except BaseException as exc:  # noqa: BLE001
+            err_holder.append(exc)
+
+    worker = threading.Thread(target=bg_post, name="test-bg-hang-log")
+    worker.start()
+    worker.join(timeout=2.0)
+    assert not err_holder
+
+    # Сторожок зависания дублирует стек всех потоков рядом с session_log.txt и в сам session_log.txt.
+    app._dump_ui_freeze(5.4)
+    freeze_stacks = job_dir / "freeze_stacks.txt"
+    session_log = job_dir / "session_log.txt"
+    assert freeze_stacks.is_file()
+    stacks_text = freeze_stacks.read_text(encoding="utf-8")
+    assert "UI FREEZE" in stacks_text
+    assert "MainThread" in stacks_text
+    session_text = session_log.read_text(encoding="utf-8")
+    assert "[зависание]" in session_text
+    assert "freeze_stacks.txt" in session_text
+    app._on_close()
+
+
+
 
 
 

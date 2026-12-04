@@ -165,13 +165,17 @@ def make_hedged_selector(primary: Callable[..., int], secondary: Callable[..., i
 
 def create_client(target: Mapping[str, str], *, timeout: float = 500) -> Any:
     """Construct an SDK client with retries disabled; no network call is made."""
-    from openai import OpenAI
+    import llm_parser
+
     if not target.get('api_key') or not target.get('base_url'):
         raise ValueError('provider endpoint and key are required')
-    return OpenAI(api_key=target['api_key'], base_url=target['base_url'],
-                  timeout=timeout, max_retries=0,
-                  default_headers={'HTTP-Referer': 'https://github.com/Berber86/CAD',
-                                   'X-Title': 'Title Survey AI'})
+    with llm_parser.CLIENT_INIT_LOCK:
+        from openai import OpenAI
+
+        return OpenAI(api_key=target['api_key'], base_url=target['base_url'],
+                      timeout=timeout, max_retries=0,
+                      default_headers={'HTTP-Referer': 'https://github.com/Berber86/CAD',
+                                       'X-Title': 'Title Survey AI'})
 
 
 def make_sender(client: Any, model: str, reasoning_effort: str | None = None,

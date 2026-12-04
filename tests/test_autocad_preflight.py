@@ -352,3 +352,38 @@ def test_direct_worker_parse_and_draw_skips_llm_when_autocad_closed_but_parse_on
     )
     assert llm_calls == ["called"]
 
+
+def test_check_autocad_available_probe_timeout_never_freezes_main_thread(monkeypatch):
+    import threading
+    import time
+
+    release = threading.Event()
+
+    def _hung_get_active_object(_progid):
+        release.wait(timeout=3.0)
+        return types.SimpleNamespace(ActiveDocument=None)
+
+    _stub_pythoncom(monkeypatch)
+    fake_win32 = types.ModuleType("win32com")
+    fake_client = types.ModuleType("win32com.client")
+    fake_client.GetActiveObject = _hung_get_active_object
+    fake_win32.client = fake_client
+    monkeypatch.setitem(sys.modules, "win32com", fake_win32)
+    monkeypatch.setitem(sys.modules, "win32com.client", fake_client)
+    monkeypatch.setattr(acad_builder.sys, "platform", "win32")
+
+    try:
+        t0 = time.monotonic()
+        acad_builder.check_autocad_available(require_drawing=False, probe_timeout=0.1)
+        assert time.monotonic() - t0 < 1.0
+
+        t1 = time.monotonic()
+        with pytest.raises(acad_builder.AcadConnectionError, match="не отвечает на COM-запрос"):
+            acad_builder.check_autocad_available(
+                require_drawing=True, active_document_wait=0.05, probe_timeout=0.1,
+            )
+        assert time.monotonic() - t1 < 1.0
+    finally:
+        release.set()
+
+

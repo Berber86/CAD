@@ -1978,31 +1978,15 @@ def add_new_document(
     raise last_error  # type: ignore[misc]
 
 
-def check_autocad_available(
+def _check_autocad_available_inner(
     *,
     require_drawing: bool = False,
     active_document_wait: float = 1.5,
     sleep: Callable[[float], None] = time.sleep,
 ) -> None:
-    """
-    Первоочередная проверка запущенного AutoCAD перед шагами, которым он
-    понадобится дальше (чтобы не тратить время, портал, скачивания и токены ИИ
-    вхолостую при закрытом AutoCAD).
-
-    * ``require_drawing=False`` (автопоток Шага 0, очередь «Данные»):
-      проверяет, включён ли процесс AutoCAD по COM — даже если открыт только
-      стартовый экран без DWG. Временная занятость COM
-      (``RPC_E_CALL_REJECTED`` / ``RPC_E_SERVERCALL_RETRYLATER``) означает, что
-      AutoCAD запущен, и не блокирует старт.
-    * ``require_drawing=True`` (пакетная отрисовка соседей, Шаг 2, Шаг 4,
-      прямой разбор с отрисовкой): требует запущенный AutoCAD и открытый DWG.
-    """
-    if sys.platform != "win32":
-        raise AcadConnectionError(
-            "Отрисовка возможна только в Windows с запущенным AutoCAD "
-            f"(текущая ОС: {sys.platform})"
-        )
     co_inited = _co_initialize()
+    app = None
+    doc = None
     try:
         try:
             import win32com.client
@@ -2049,8 +2033,80 @@ def check_autocad_available(
             "AutoCAD запущен, но активный документ недоступен — откройте DWG."
         ) from last_error
     finally:
+        # Освобождаем COM-прокси ДО CoUninitialize(), чтобы PyIDispatch::Release()
+        # не вызывался при выходе из кадра уже после закрытия COM-апартамента.
+        doc = None
+        app = None
         if co_inited:
             _co_uninitialize()
+
+
+def check_autocad_available(
+    *,
+    require_drawing: bool = False,
+    active_document_wait: float = 1.5,
+    sleep: Callable[[float], None] = time.sleep,
+    probe_timeout: float = 3.0,
+) -> None:
+    """
+    Первоочередная проверка запущенного AutoCAD перед шагами, которым он
+    понадобится дальше (чтобы не тратить время, портал, скачивания и токены ИИ
+    вхолостую при закрытом AutoCAD).
+
+    * ``require_drawing=False`` (автопоток Шага 0, очередь «Данные»):
+      проверяет, включён ли процесс AutoCAD по COM — даже если открыт только
+      стартовый экран без DWG. Временная занятость COM
+      (``RPC_E_CALL_REJECTED`` / ``RPC_E_SERVERCALL_RETRYLATER``) означает, что
+      AutoCAD запущен, и не блокирует старт.
+    * ``require_drawing=True`` (пакетная отрисовка соседей, Шаг 2, Шаг 4,
+      прямой разбор с отрисовкой): требует запущенный AutoCAD и открытый DWG.
+
+    При вызове из главного потока GUI COM-проба выполняется в отдельном
+    короткоживущем STA-потоке с жёстким таймаутом ``probe_timeout``: это не
+    трогает OLE/Tk-апартамент главного окна и гарантирует, что подвисший LRPC
+    AutoCAD никогда не заморозит интерфейс программы.
+    """
+    if sys.platform != "win32":
+        raise AcadConnectionError(
+            "Отрисовка возможна только в Windows с запущенным AutoCAD "
+            f"(текущая ОС: {sys.platform})"
+        )
+    if threading.current_thread() is not threading.main_thread():
+        _check_autocad_available_inner(
+            require_drawing=require_drawing,
+            active_document_wait=active_document_wait,
+            sleep=sleep,
+        )
+        return
+
+    outcome: list[BaseException | None] = []
+
+    def _probe() -> None:
+        try:
+            _check_autocad_available_inner(
+                require_drawing=require_drawing,
+                active_document_wait=active_document_wait,
+                sleep=sleep,
+            )
+            outcome.append(None)
+        except BaseException as exc:  # noqa: BLE001
+            outcome.append(exc)
+
+    wait_budget = max(0.05, float(probe_timeout)) + (
+        max(0.0, float(active_document_wait)) if require_drawing else 0.0
+    )
+    worker = threading.Thread(target=_probe, name="autocad-com-probe", daemon=True)
+    worker.start()
+    worker.join(timeout=wait_budget)
+    if worker.is_alive():
+        if not require_drawing:
+            return
+        raise AcadConnectionError(
+            "AutoCAD запущен, но не отвечает на COM-запрос (занят тяжёлой операцией "
+            "или модальным окном) — дождитесь отклика AutoCAD и повторите запуск."
+        )
+    if outcome and outcome[0] is not None:
+        raise outcome[0]
 
 
 # ---------------------------------------------------------------------------

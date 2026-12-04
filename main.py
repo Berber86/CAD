@@ -74,6 +74,10 @@ import folder_dialog
 import lot_identity
 import file_metadata
 import legal_page_search
+import multiple_description_errors
+import multiple_description_handoff
+import multiple_description_runtime
+import scene_orientation
 from neighbour_slide import slide_off_overlap
 
 #: Как найден сдвиг соседа — для журнала развода.
@@ -779,6 +783,9 @@ class SurveyApp(ctk.CTk):
         self._session_hang_log: list[tuple[str, str, str, str]] = []
         self._session_hang_started_at = time.strftime("%Y-%m-%d %H:%M:%S")
         self._session_log_lock = threading.Lock()
+        self._session_log_io_lock = threading.Lock()
+        self._session_log_seq = 0
+        self._session_log_written_seq = 0
         self._post_flushed_counts: dict[tuple[str, str, str], int] = {}
         self._suppress_hang_flush = False
         self._cached_session_log_path: Path | None = None
@@ -3854,6 +3861,8 @@ class SurveyApp(ctk.CTk):
         return enabled
 
     def _on_catch_hang_changed(self) -> None:
+        if threading.current_thread() is threading.main_thread():
+            self._sync_session_log_snapshot(allow_tk_read=True)
         if self._catch_hang_enabled() and (
             getattr(self, "_session_hang_log", None)
             or getattr(self, "_job_log_sink", None)
@@ -3861,9 +3870,15 @@ class SurveyApp(ctk.CTk):
             # При включении галочки сразу сбрасываем текущий журнал в session_log.txt.
             self._flush_session_log_now()
 
-    def _sync_session_log_snapshot(self, *, for_queue_task: bool = False) -> tuple[Path, str, str]:
-        """Снимает путь, адрес и модель из UI в главном потоке для безопасного чтения из воркеров."""
-        is_main = threading.current_thread() is threading.main_thread()
+    def _sync_session_log_snapshot(
+        self, *, for_queue_task: bool = False, allow_tk_read: bool = True,
+    ) -> tuple[Path, str, str]:
+        """Снимает путь, адрес и модель из UI в главном потоке для безопасного чтения из воркеров.
+
+        ВАЖНО: ``allow_tk_read=True`` разрешён ТОЛЬКО вне ``_session_log_lock``,
+        чтобы никогда не захватывать интерпретатор Tcl внутри лог-мьютекса.
+        """
+        is_main = allow_tk_read and (threading.current_thread() is threading.main_thread())
         has_valid_task = 0 <= getattr(self, "_job_current", -1) < len(getattr(self, "_job_tasks", []))
         in_queue = has_valid_task and (
             for_queue_task
@@ -3872,6 +3887,8 @@ class SurveyApp(ctk.CTk):
         )
         if in_queue:
             path = job_queue.session_log_path(self._job_tasks[self._job_current]["path"])
+            if is_main:
+                self._cached_session_log_path = path
         elif is_main:
             folder_var = getattr(self, "step0_folder_var", None)
             folder_text = str(folder_var.get() or "").strip() if folder_var is not None else ""
@@ -3912,16 +3929,26 @@ class SurveyApp(ctk.CTk):
             model_name = str(getattr(self, "_cached_session_model", "") or "")
         return path, addr, model_name
 
-    def _active_session_log_path(self, *, for_queue_task: bool = False) -> Path:
-        path, _addr, _model = self._sync_session_log_snapshot(for_queue_task=for_queue_task)
+    def _active_session_log_path(
+        self, *, for_queue_task: bool = False, allow_tk_read: bool = True,
+    ) -> Path:
+        path, _addr, _model = self._sync_session_log_snapshot(
+            for_queue_task=for_queue_task, allow_tk_read=allow_tk_read,
+        )
         return path
 
     def _build_session_log_text(
-        self, *, finished: bool = False, raw: bool = False, for_queue_task: bool = False,
+        self,
+        *,
+        finished: bool = False,
+        raw: bool = False,
+        for_queue_task: bool = False,
+        allow_tk_read: bool = True,
     ) -> str:
         now_str = time.strftime("%Y-%m-%d %H:%M:%S")
         target_path, addr_text, model_name = self._sync_session_log_snapshot(
             for_queue_task=for_queue_task,
+            allow_tk_read=allow_tk_read,
         )
         has_valid_task = 0 <= getattr(self, "_job_current", -1) < len(getattr(self, "_job_tasks", []))
         in_queue = has_valid_task and (
@@ -3975,35 +4002,74 @@ class SurveyApp(ctk.CTk):
         lines += job_queue.session_log_lines(entries, raw=True)
         return "\n".join(lines) + "\n"
 
+    def _prepare_session_log_write_unlocked(
+        self, *, finished: bool = False, raw: bool = False, for_queue_task: bool = False,
+    ) -> tuple[Path, str, int]:
+        path = self._active_session_log_path(
+            for_queue_task=for_queue_task, allow_tk_read=False,
+        )
+        payload = self._build_session_log_text(
+            finished=finished, raw=raw, for_queue_task=for_queue_task, allow_tk_read=False,
+        )
+        seq = int(getattr(self, "_session_log_seq", 0)) + 1
+        self._session_log_seq = seq
+        return path, payload, seq
+
+    def _commit_session_log_disk_write(
+        self, path: Path, payload: str, seq: int, *, force: bool = False,
+    ) -> None:
+        io_lock = getattr(self, "_session_log_io_lock", None)
+        if io_lock is None:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open("w", encoding="utf-8", errors="replace") as fh:
+                    fh.write(payload)
+                    fh.flush()
+            except OSError:
+                pass
+            return
+        with io_lock:
+            written = int(getattr(self, "_session_log_written_seq", 0))
+            if not force and seq <= written:
+                return
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open("w", encoding="utf-8", errors="replace") as fh:
+                    fh.write(payload)
+                    fh.flush()
+                if seq > written:
+                    self._session_log_written_seq = seq
+            except OSError:
+                pass
+
     def _write_session_log_unlocked(
         self, *, finished: bool = False, raw: bool = False, for_queue_task: bool = False,
     ) -> None:
-        path = self._active_session_log_path(for_queue_task=for_queue_task)
-        payload = self._build_session_log_text(
+        path, payload, seq = self._prepare_session_log_write_unlocked(
             finished=finished, raw=raw, for_queue_task=for_queue_task,
         )
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("w", encoding="utf-8", errors="replace") as fh:
-                fh.write(payload)
-                fh.flush()
-        except OSError:
-            pass
+        self._commit_session_log_disk_write(path, payload, seq, force=True)
 
     def _flush_session_log_now(self, *, finished: bool = False, for_queue_task: bool = False) -> None:
         if getattr(self, "_suppress_hang_flush", False):
             return
+        if threading.current_thread() is threading.main_thread():
+            self._sync_session_log_snapshot(
+                for_queue_task=for_queue_task, allow_tk_read=True,
+            )
         raw = self._catch_hang_enabled() or not finished
         lock = getattr(self, "_session_log_lock", None)
         if lock is None:
-            self._write_session_log_unlocked(
+            path, payload, seq = self._prepare_session_log_write_unlocked(
                 finished=finished, raw=raw, for_queue_task=for_queue_task,
             )
+            self._commit_session_log_disk_write(path, payload, seq, force=True)
             return
         with lock:
-            self._write_session_log_unlocked(
+            path, payload, seq = self._prepare_session_log_write_unlocked(
                 finished=finished, raw=raw, for_queue_task=for_queue_task,
             )
+        self._commit_session_log_disk_write(path, payload, seq, force=True)
 
     @staticmethod
     def _strip_step0_stamp(text: str) -> tuple[str, str]:
@@ -4075,16 +4141,25 @@ class SurveyApp(ctk.CTk):
             del self._session_hang_log[:-5000]
             return True
 
+        # Снимаем кэш Tk-переменных ДО захвата _session_log_lock, чтобы никогда
+        # не обращаться к Tcl внутри мьютекса журнала.
+        if threading.current_thread() is threading.main_thread():
+            self._sync_session_log_snapshot(allow_tk_read=True)
+
+        should_flush = self._catch_hang_enabled() and not getattr(self, "_suppress_hang_flush", False)
+        write_job: tuple[Path, str, int] | None = None
         lock = getattr(self, "_session_log_lock", None)
         if lock is None:
             added = _apply()
-            if added and self._catch_hang_enabled() and not getattr(self, "_suppress_hang_flush", False):
-                self._write_session_log_unlocked(finished=False, raw=True)
-            return
-        with lock:
-            added = _apply()
-            if added and self._catch_hang_enabled() and not getattr(self, "_suppress_hang_flush", False):
-                self._write_session_log_unlocked(finished=False, raw=True)
+            if added and should_flush:
+                write_job = self._prepare_session_log_write_unlocked(finished=False, raw=True)
+        else:
+            with lock:
+                added = _apply()
+                if added and should_flush:
+                    write_job = self._prepare_session_log_write_unlocked(finished=False, raw=True)
+        if write_job is not None:
+            self._commit_session_log_disk_write(write_job[0], write_job[1], write_job[2])
 
     def _sink_job(self, source: str, message: str, level: str = log_mode.LEVEL_INFO) -> None:
         self._record_session_entry(source, message, level)
@@ -5367,6 +5442,7 @@ class SurveyApp(ctk.CTk):
             block, lot, borough, neighbours, str(self.step0_address_var.get() or ""), self._step0_lookup_snapshot,
         )
         stream_session = self._auto_stream_session if continuing_early else None
+        cached_runtime_cfg: tuple[dict[str, Any], str, str, str | None, str] | None = None
         if self._step0_auto_stage == "intake":
             if continuing_early:
                 if (stream_session is not None and not stream_session.closed
@@ -5379,8 +5455,11 @@ class SurveyApp(ctk.CTk):
                     stream_session = None
             else:
                 try:
-                    stream_cfg, stream_provider, stream_model, stream_key, stream_secret = (
-                        self._build_runtime_config())
+                    cached_runtime_cfg = self._build_runtime_config()
+                    base_cfg, stream_provider, stream_model, stream_key, stream_secret = (
+                        cached_runtime_cfg
+                    )
+                    stream_cfg = copy.deepcopy(base_cfg)
                     stream_search_cfg = copy.deepcopy(
                         stream_cfg.get("multiple_description_search") or {})
                     stream_search_cfg["enabled"] = True  # только этот автопоток
@@ -5398,7 +5477,7 @@ class SurveyApp(ctk.CTk):
                     self._record_session_entry("шаг0", stream_msg, log_mode.LEVEL_KEY, to_job_sink=False)
                     self._render_step0_log()
                 except Exception as exc:  # noqa: BLE001 - конвейер необязателен, обычный этап ниже
-                    from multiple_description_errors import safe_exception_reason
+                    safe_exception_reason = multiple_description_errors.safe_exception_reason
                     stream_session = None
                     warn_msg = (
                         f"Автопоток: параллельный разбор по мере скачивания не подготовлен "
@@ -5412,7 +5491,11 @@ class SurveyApp(ctk.CTk):
         ai_doc_var = getattr(self, "step0_ai_doctor_var", None)
         if self._step0_auto_stage == "intake" and (ai_doc_var is None or ai_doc_var.get()):
             try:
-                doc_cfg, doc_provider, _doc_model, doc_key, doc_secret = self._build_runtime_config()
+                if cached_runtime_cfg is not None:
+                    base_doc_cfg, doc_provider, _doc_model, doc_key, doc_secret = cached_runtime_cfg
+                    doc_cfg = copy.deepcopy(base_doc_cfg)
+                else:
+                    doc_cfg, doc_provider, _doc_model, doc_key, doc_secret = self._build_runtime_config()
             except Exception:  # noqa: BLE001 - возьмём config_data и сохранённый секрет
                 doc_cfg = copy.deepcopy(self.config_data) if isinstance(self.config_data, dict) else {}
                 doc_provider = ""
@@ -5432,10 +5515,11 @@ class SurveyApp(ctk.CTk):
 
     def _start_auto_stream_session(self, stream_plan: tuple[Any, ...]) -> _AutoStreamSession:
         """Запускает единый поток поиска+разбора на всё время автопотока."""
-        from multiple_description_runtime import (
-            open_runtime_callbacks, prepare_runtime, provider_target,
-            run_batch_streaming, ROUTERAI_GROK_MODEL,
-        )
+        open_runtime_callbacks = multiple_description_runtime.open_runtime_callbacks
+        prepare_runtime = multiple_description_runtime.prepare_runtime
+        provider_target = multiple_description_runtime.provider_target
+        run_batch_streaming = multiple_description_runtime.run_batch_streaming
+        ROUTERAI_GROK_MODEL = multiple_description_runtime.ROUTERAI_GROK_MODEL
 
         session = _AutoStreamSession(self._generation)
 
@@ -13493,22 +13577,86 @@ class SurveyApp(ctk.CTk):
         except Exception:  # noqa: BLE001
             pass
 
+    def _collect_freeze_diagnostics(self, stalled_sec: float) -> tuple[str, str]:
+        """Формирует полный дамп стеков всех потоков Python и краткую сводку для session_log."""
+        now_stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        header = (
+            f"\n=== UI FREEZE {now_stamp} "
+            f"stalled={stalled_sec:.1f}s busy={self._busy} "
+            f"auto={self._step0_auto_stage} portal={self._step0_portal_running} "
+            f"step0={self._step0_running} ===\n"
+        )
+        watchdog_ident = threading.get_ident()
+        names_by_ident = {t.ident: t.name for t in threading.enumerate() if t.ident is not None}
+        frames = sys._current_frames()
+        dump_parts = [header]
+        short_items: list[str] = []
+
+        # Сначала MainThread, затем остальные активные потоки.
+        main_ident = threading.main_thread().ident
+        ordered_idents = sorted(
+            frames.keys(),
+            key=lambda tid: (0 if tid == main_ident else 1, str(names_by_ident.get(tid, tid))),
+        )
+        for tid in ordered_idents:
+            frame = frames.get(tid)
+            if frame is None:
+                continue
+            tname = names_by_ident.get(tid) or f"Thread-{tid}"
+            stack_lines = traceback.format_stack(frame)
+            dump_parts.append(f"--- Thread {tname} (ident={tid}) ---\n")
+            dump_parts.extend(stack_lines)
+            if tid == watchdog_ident:
+                continue
+            extracted = traceback.extract_stack(frame)
+            if extracted:
+                last_fr = extracted[-1]
+                fname = Path(last_fr.filename).name
+                short_items.append(f"{tname} @ {fname}:{last_fr.lineno} ({last_fr.name})")
+
+        summary = (
+            f"Интерфейс не отвечает {stalled_sec:.1f} с — потоки: "
+            + ("; ".join(short_items[:6]) if short_items else "нет кадров")
+        )
+        return "".join(dump_parts), summary
+
     def _dump_ui_freeze(self, stalled_sec: float) -> None:
-        log_path = Path.home() / "tsai_freeze.log"
+        full_dump, summary = self._collect_freeze_diagnostics(stalled_sec)
+        targets = [Path.home() / "tsai_freeze.log"]
         try:
-            if log_path.is_file() and log_path.stat().st_size > 1_000_000:
-                tail = log_path.read_text(encoding="utf-8", errors="replace")[-200_000:]
-                log_path.write_text(tail, encoding="utf-8", errors="replace")
-            with log_path.open("a", encoding="utf-8", errors="replace") as fh:
-                fh.write(
-                    f"\n=== UI FREEZE {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} "
-                    f"stalled={stalled_sec:.1f}s busy={self._busy} "
-                    f"auto={self._step0_auto_stage} portal={self._step0_portal_running} "
-                    f"step0={self._step0_running} ===\n"
-                )
-                faulthandler.dump_traceback(file=fh, all_threads=True)
+            session_path = self._active_session_log_path(allow_tk_read=False)
+            if session_path is not None:
+                targets.append(session_path.parent / "freeze_stacks.txt")
         except Exception:  # noqa: BLE001
             pass
+
+        for log_path in targets:
+            try:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                if log_path.is_file() and log_path.stat().st_size > 1_000_000:
+                    tail = log_path.read_text(encoding="utf-8", errors="replace")[-200_000:]
+                    log_path.write_text(tail, encoding="utf-8", errors="replace")
+                with log_path.open("a", encoding="utf-8", errors="replace") as fh:
+                    fh.write(full_dump)
+                    if log_path.name == "tsai_freeze.log":
+                        try:
+                            faulthandler.dump_traceback(file=fh, all_threads=True)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    fh.flush()
+            except Exception:  # noqa: BLE001
+                pass
+
+        if self._catch_hang_enabled():
+            try:
+                self._record_session_entry(
+                    "зависание",
+                    f"{summary} (полный стек: freeze_stacks.txt)",
+                    log_mode.LEVEL_WARN,
+                    to_job_sink=False,
+                )
+            except Exception:  # noqa: BLE001
+                pass
 
     def _drain_events(self) -> None:
         """Tkinter-поток: забирает сообщения из рабочего потока."""

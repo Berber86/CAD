@@ -416,6 +416,13 @@ def _decode_response_charset(content_type: str) -> str:
     return m.group(1).strip() if m else ""
 
 
+_TRANSIENT_ACRIS_STATUS_CODES = frozenset({405, 500, 502, 503, 504})
+
+
+class _TransientAcrisBlocked(AcrisBlocked):
+    """Разовый сбой узла/балансировщика ACRIS (405/5xx или сброс POST на форму BBL)."""
+
+
 def _fetch_results_httpx(
     post_url: str,
     form_url: str,
@@ -424,53 +431,102 @@ def _fetch_results_httpx(
     *,
     timeout: float = 45.0,
     transport=None,
+    sleep=None,
 ) -> tuple[bytes, str]:
     """
     Прямой POST результатов через httpx: держит сессионные cookies,
     прогревает ``GET /DS/DocumentSearch/BBL`` и следует 307/308-редиректам
     с сохранением метода POST и тела формы (стандартный ``urllib`` в Python
     на 307 после POST падает сразу, даже не проверяя Location и Set-Cookie).
+
+    При разовом ``HTTP 405`` / ``5xx`` или сбросе сессии на форму BBL делает
+    2 автоповтора (сначала в той же сессии с полученными sticky-cookies после
+    паузы 1.5 с, затем в полностью чистом клиенте после паузы 3.0 с).
+    При ``403`` / ``429`` или баннере блокировки выходит сразу без повторов.
     """
     import ssl
+    import time as _time
     import httpx
 
+    sleep_fn = (_time.sleep if transport is None else (lambda _s: None)) if sleep is None else sleep
+    get_headers = {
+        "User-Agent": headers["User-Agent"],
+        "Accept": headers["Accept"],
+        "Accept-Language": headers["Accept-Language"],
+    }
+
+    def _attempt_once(client: httpx.Client, *, close_conn: bool = False) -> tuple[bytes, str]:
+        req_get_headers = dict(get_headers)
+        req_post_headers = dict(headers)
+        if close_conn:
+            req_get_headers["Connection"] = "close"
+            req_post_headers["Connection"] = "close"
+        form_resp = client.get(form_url, headers=req_get_headers, timeout=min(float(timeout), 15.0))
+        form_charset = _decode_response_charset(form_resp.headers.get("content-type", ""))
+        form_head = rcclerk._decode_html(form_resp.content[:8192], form_charset).lower()  # noqa: SLF001
+        if any(mark in form_head for mark in BLOCKED_MARKS):
+            raise AcrisBlocked(
+                "ACRIS показал страницу отказа для автоматических запросов — "
+                f"откройте поиск в браузере: {form_url}"
+            )
+        if form_resp.status_code in _TRANSIENT_ACRIS_STATUS_CODES:
+            raise _TransientAcrisBlocked(_format_blocked_status(
+                form_resp.status_code, form_resp.headers.get("location", ""), form_url,
+            ))
+        if form_resp.status_code in (403, 429) or form_resp.status_code >= 400:
+            raise AcrisBlocked(_format_blocked_status(
+                form_resp.status_code, form_resp.headers.get("location", ""), form_url,
+            ))
+
+        resp = client.post(post_url, content=body, headers=req_post_headers)
+        if resp.status_code in _TRANSIENT_ACRIS_STATUS_CODES:
+            raise _TransientAcrisBlocked(_format_blocked_status(
+                resp.status_code, resp.headers.get("location", ""), form_url,
+            ))
+        if resp.status_code >= 300:
+            raise AcrisBlocked(_format_blocked_status(
+                resp.status_code, resp.headers.get("location", ""), form_url,
+            ))
+        resp_charset = _decode_response_charset(resp.headers.get("content-type", ""))
+        if resp.url.path.rstrip("/") == BBL_PAGE_PATH and resp.history:
+            head = rcclerk._decode_html(resp.content[:8192], resp_charset).lower()  # noqa: SLF001
+            if "records 1" not in head and "no records" not in head and "crfn" not in head:
+                prev_code = getattr(resp.history[-1], "status_code", 307)
+                raise _TransientAcrisBlocked(
+                    _format_blocked_status(int(prev_code), str(resp.url), form_url)
+                )
+        return resp.content, resp_charset
+
     def _run(verify):
+        last_transient: AcrisBlocked | None = None
+        # Раунды 0 и 1 — в одном клиенте (сохраняем sticky-cookies балансировщика после 307/405).
         with httpx.Client(
             follow_redirects=True,
             timeout=float(timeout),
             verify=verify,
             transport=transport,
         ) as client:
-            # Сначала прогреваем форму поиска: получаем сессионные cookies (ASP.NET / WAF).
-            get_headers = {
-                "User-Agent": headers["User-Agent"],
-                "Accept": headers["Accept"],
-                "Accept-Language": headers["Accept-Language"],
-            }
-            form_resp = client.get(form_url, headers=get_headers, timeout=min(float(timeout), 15.0))
-            form_charset = _decode_response_charset(form_resp.headers.get("content-type", ""))
-            form_head = rcclerk._decode_html(form_resp.content[:8192], form_charset).lower()  # noqa: SLF001
-            if any(mark in form_head for mark in BLOCKED_MARKS):
-                raise AcrisBlocked(
-                    "ACRIS показал страницу отказа для автоматических запросов — "
-                    f"откройте поиск в браузере: {form_url}"
-                )
-            if form_resp.status_code in (403, 429, 503):
-                raise AcrisBlocked(_format_blocked_status(
-                    form_resp.status_code, form_resp.headers.get("location", ""), form_url,
-                ))
-            resp = client.post(post_url, content=body, headers=headers)
-            if resp.status_code >= 300:
-                raise AcrisBlocked(_format_blocked_status(
-                    resp.status_code, resp.headers.get("location", ""), form_url,
-                ))
-            resp_charset = _decode_response_charset(resp.headers.get("content-type", ""))
-            if resp.url.path.rstrip("/") == BBL_PAGE_PATH and resp.history:
-                head = rcclerk._decode_html(resp.content[:8192], resp_charset).lower()  # noqa: SLF001
-                if "records 1" not in head and "no records" not in head and "crfn" not in head:
-                    prev_code = getattr(resp.history[-1], "status_code", 307)
-                    raise AcrisBlocked(_format_blocked_status(int(prev_code), str(resp.url), form_url))
-            return resp.content, resp_charset
+            for idx, delay in enumerate((0.0, 1.5)):
+                if idx > 0:
+                    sleep_fn(delay)
+                try:
+                    return _attempt_once(client)
+                except _TransientAcrisBlocked as exc:
+                    last_transient = exc
+
+        # Раунд 2 — полностью чистая сессия и новое соединение (как при новом запуске).
+        sleep_fn(3.0)
+        with httpx.Client(
+            follow_redirects=True,
+            timeout=float(timeout),
+            verify=verify,
+            transport=transport,
+        ) as fresh_client:
+            try:
+                return _attempt_once(fresh_client, close_conn=True)
+            except _TransientAcrisBlocked as exc:
+                last_transient = exc
+        raise AcrisBlocked(str(last_transient))
 
     try:
         try:

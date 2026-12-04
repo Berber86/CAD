@@ -405,3 +405,98 @@ def test_open_data_retries_twice_on_transient_503_before_succeeding(monkeypatch)
     assert [r.document_id for r in rows] == ["2020022600961001"]
 
 
+def test_fetch_results_httpx_retries_transient_405_with_sticky_cookie_and_fresh_session(results_html):
+    import httpx
+
+    base_headers = {
+        "User-Agent": "Mozilla/5.0",
+        "Accept": "text/html",
+        "Accept-Language": "en-US",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Origin": "https://a836-acris.nyc.gov",
+        "Referer": "https://a836-acris.nyc.gov/DS/DocumentSearch/BBL",
+    }
+
+    # Сценарий 1: первый POST -> 307 на /BBL -> IIS отвечает 405, но выдаёт sticky-cookie;
+    # повтор №1 с паузой 1.5 с в том же клиенте успешно получает таблицу результатов.
+    delays_1: list[float] = []
+    posts_1 = {"n": 0}
+
+    def sticky_405_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/DS/DocumentSearch/BBL":
+            return httpx.Response(200, text="<html>form</html>", headers={"set-cookie": "ASP.NET_SessionId=s1; Path=/"})
+        if request.method == "POST" and request.url.path == "/DS/DocumentSearch/BBLResult":
+            posts_1["n"] += 1
+            if posts_1["n"] == 1:
+                return httpx.Response(
+                    307,
+                    headers={"location": "/DS/DocumentSearch/BBL", "set-cookie": "BIGipServer=node2; Path=/"},
+                )
+            assert "BIGipServer=node2" in request.headers.get("cookie", "")
+            return httpx.Response(200, text=results_html)
+        if request.method == "POST" and request.url.path == "/DS/DocumentSearch/BBL":
+            return httpx.Response(405, text="Method Not Allowed")
+        return httpx.Response(404)
+
+    payload_1, _ = acris._fetch_results_httpx(
+        "https://a836-acris.nyc.gov/DS/DocumentSearch/BBLResult",
+        "https://a836-acris.nyc.gov/DS/DocumentSearch/BBL",
+        b"hid_borough=4&hid_block=4728&hid_lot=33",
+        base_headers,
+        transport=httpx.MockTransport(sticky_405_handler),
+        sleep=delays_1.append,
+    )
+    assert posts_1["n"] == 2
+    assert delays_1 == [1.5]
+    assert acris.parse_result_rows(payload_1.decode("utf-8"))[0].crfn == "2026000324679"
+
+    # Сценарий 2: первые две попытки в первой сессии дают 405, а третья в свежем клиенте
+    # (Connection: close, после паузы 3.0 с) проходит успешно.
+    delays_2: list[float] = []
+    posts_2 = {"n": 0}
+
+    def fresh_client_405_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, text="<html>form</html>")
+        posts_2["n"] += 1
+        if posts_2["n"] <= 2:
+            return httpx.Response(405, text="Method Not Allowed")
+        assert request.headers.get("connection") == "close"
+        return httpx.Response(200, text=results_html)
+
+    payload_2, _ = acris._fetch_results_httpx(
+        "https://a836-acris.nyc.gov/DS/DocumentSearch/BBLResult",
+        "https://a836-acris.nyc.gov/DS/DocumentSearch/BBL",
+        b"hid_borough=4&hid_block=4728&hid_lot=33",
+        base_headers,
+        transport=httpx.MockTransport(fresh_client_405_handler),
+        sleep=delays_2.append,
+    )
+    assert posts_2["n"] == 3
+    assert delays_2 == [1.5, 3.0]
+    assert acris.parse_result_rows(payload_2.decode("utf-8"))[0].crfn == "2026000324679"
+
+    # Сценарий 3: на 429 (лимит частоты) повторов НЕ делаем — сразу AcrisBlocked.
+    delays_429: list[float] = []
+    posts_429 = {"n": 0}
+
+    def rate_limit_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, text="<html>form</html>")
+        posts_429["n"] += 1
+        return httpx.Response(429, text="Too Many Requests")
+
+    with pytest.raises(acris.AcrisBlocked, match="429"):
+        acris._fetch_results_httpx(
+            "https://a836-acris.nyc.gov/DS/DocumentSearch/BBLResult",
+            "https://a836-acris.nyc.gov/DS/DocumentSearch/BBL",
+            b"hid_borough=4&hid_block=4728&hid_lot=33",
+            base_headers,
+            transport=httpx.MockTransport(rate_limit_handler),
+            sleep=delays_429.append,
+        )
+    assert posts_429["n"] == 1
+    assert delays_429 == []
+
+
+

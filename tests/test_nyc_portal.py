@@ -1794,6 +1794,34 @@ def test_type_into_address_clicks_field_content_in_dirty_reused_tab(monkeypatch)
     assert clicks[-1] == ((25 + 400) // 2, (160 + 180) // 2)
 
 
+def test_type_into_address_ignores_terms_disclaimer_for_field_text(monkeypatch):
+    """Пустое поле перед Terms of Use: field_text не должен кликать в юридический текст под Terms of Use."""
+    rows = [
+        nyc_portal.ScreenText("Address (Enter an Address, Intersection or Common Place Name)",
+                              (40, 250, 400, 266)),
+        nyc_portal.ScreenText("Terms of Use:", (40, 333, 120, 349)),
+        nyc_portal.ScreenText("The City of New York makes no warranties...", (40, 352, 580, 378)),
+    ]
+    clicks = []
+    monkeypatch.setattr(nyc_portal.browser_save, "window_bounds", lambda _h: (0, 0, 1000, 800))
+    monkeypatch.setattr(nyc_portal, "_focus", lambda _h: None)
+    monkeypatch.setattr(nyc_portal.browser_save, "click_browser_window",
+                        lambda _h, x, y: clicks.append((x, y)) or True)
+    monkeypatch.setattr(nyc_portal.browser_save, "press_ctrl_a", lambda: True)
+    monkeypatch.setattr(nyc_portal.browser_save, "type_text", lambda _t: True)
+    monkeypatch.setattr(nyc_portal.browser_save, "press_key", lambda _k: True)
+    monkeypatch.setattr(nyc_portal, "_save_window_capture", lambda _h, p: p)
+    screens = iter([
+        [nyc_portal.ScreenText("Terms of Use:", (40, 333, 120, 349))],  # label missed in mock
+        [nyc_portal.ScreenText("18 Princewood Avenue, Staten Island", (45, 298, 350, 315))],
+    ])
+    monkeypatch.setattr(nyc_portal, "_screen_ocr_region", lambda _p, _r: next(screens))
+    monkeypatch.setattr(nyc_portal.time, "sleep", lambda _s: None)
+    strategy = nyc_portal._type_into_address(1, "18 Princewood Avenue, Staten Island", rows)
+    assert strategy == "label_low"
+    assert all(y < 333 for _, y in clicks)  # never clicked The City of New York disclaimer!
+
+
 # ------------------------------------------- гонка моделей про соседей и ранний BBL
 
 
@@ -2062,3 +2090,521 @@ def test_type_into_address_survives_failed_click_without_ctrl_a(monkeypatch):
         nyc_portal.ScreenText("1769 Stillwell Avenue, Brooklyn, NY", (25, 130, 300, 155))])
     strategy = nyc_portal._type_into_address(1, "1769 Stillwell Avenue, Brooklyn", rows)
     assert strategy == "placeholder" and len(clicks) == 2 and len(typed) == 1
+
+
+def test_losing_neighbour_race_thread_stops_retrying_and_logging_after_winner(tmp_path, monkeypatch):
+    import threading
+
+    winner_done = threading.Event()
+    loser_exited = threading.Event()
+    calls = []
+    messages = []
+
+    def ask(system, user_text, cfg, **kwargs):
+        model = kwargs["model"]
+        calls.append(model)
+        if model == nyc_portal.NEIGHBOUR_RACE_MODEL:
+            return {"left_neighbor_lot": "51", "right_neighbor_lot": "53", "confidence": "high", "notes": ""}, None
+        assert winner_done.wait(5)
+        try:
+            raise RuntimeError("Request timed out.")
+        finally:
+            loser_exited.set()
+
+    _race_setup(monkeypatch, tmp_path, ask)
+    monkeypatch.setenv("HYDRA_API_KEY", "hydra-secret")
+    result = nyc_portal.lookup_parcel(
+        "11 Mosel Loop", tmp_path, cfg={"api": {}}, provider="hydra",
+        model="claude-haiku-5.5", api_key="hydra-secret", progress=messages.append)
+    winner_done.set()
+    assert loser_exited.wait(5)
+    # Give the losing thread a moment to unwind its exception handler.
+    for t in threading.enumerate():
+        if t.name == "portal-neighbour-race":
+            t.join(timeout=2)
+    assert result.left_neighbour == "51" and result.right_neighbour == "53"
+    assert calls.count("claude-haiku-5.5") == 1  # no retries 2 or 3 after terra won
+    assert not any("повторяю — попытка" in line for line in messages)
+
+
+def test_portal_window_respects_preferred_browser_and_errors_cleanly_if_absent(monkeypatch):
+    chrome = nyc_portal.browser_save.BrowserWindow(
+        10, "Property Information Portal - Chrome", "chrome.exe", r"C:\Chrome\chrome.exe",
+    )
+    edge = nyc_portal.browser_save.BrowserWindow(
+        20, "New Tab - Microsoft Edge", "msedge.exe", r"C:\Edge\msedge.exe",
+    )
+    monkeypatch.setattr(nyc_portal.browser_save, "list_windows", lambda: [chrome, edge])
+    monkeypatch.setattr(nyc_portal.browser_save, "active_window_handle", lambda: 10)
+    prev = nyc_portal.browser_save.get_preferred_browser()
+    try:
+        nyc_portal.browser_save.set_preferred_browser("edge")
+        assert nyc_portal._portal_window() == edge
+
+        nyc_portal.browser_save.set_preferred_browser("firefox")
+        with pytest.raises(nyc_portal.PortalLookupError, match="Mozilla Firefox"):
+            nyc_portal._portal_window()
+    finally:
+        nyc_portal.browser_save.set_preferred_browser(prev)
+        nyc_portal.browser_save.reset_auto_browser_pin()
+
+
+def test_new_tab_polls_when_chrome_takes_longer_than_single_delay(tmp_path, monkeypatch):
+    window = nyc_portal.browser_save.BrowserWindow(
+        77, "Previous Page - Google Chrome", "chrome.exe", r"C:\Chrome\chrome.exe",
+    )
+    titles = iter(("Previous Page - Google Chrome", "Previous Page - Google Chrome", "Новая вкладка - Google Chrome"))
+    typed: list[str] = []
+    monkeypatch.setattr(nyc_portal.browser_save, "available", lambda: True)
+    monkeypatch.setattr(nyc_portal, "_portal_window", lambda: window)
+    monkeypatch.setattr(nyc_portal, "_focus", lambda _handle: None)
+    monkeypatch.setattr(nyc_portal.ocr_pages, "available", lambda: True)
+    monkeypatch.setattr(nyc_portal.browser_save, "maximize_browser_window", lambda _handle: True)
+    monkeypatch.setattr(nyc_portal.browser_save, "window_bounds", lambda _handle: (0, 0, 1000, 800))
+    monkeypatch.setattr(nyc_portal.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(nyc_portal.browser_save, "press_ctrl_t", lambda: True)
+    monkeypatch.setattr(nyc_portal.browser_save, "active_window_title", lambda: next(titles, "Новая вкладка - Google Chrome"))
+    monkeypatch.setattr(nyc_portal.browser_save, "press_ctrl_l", lambda: True)
+    monkeypatch.setattr(nyc_portal.browser_save, "press_ctrl_a", lambda: True)
+    monkeypatch.setattr(nyc_portal.browser_save, "type_text", lambda text: typed.append(text) or True)
+    monkeypatch.setattr(nyc_portal, "_key", lambda *_a: None)
+    monkeypatch.setattr(nyc_portal, "_click_text", lambda _h, rows, _t: rows[0])
+    monkeypatch.setattr(nyc_portal, "_click_row", lambda _h, row: row)
+    monkeypatch.setattr(nyc_portal, "_type_into_address", lambda *_args: None)
+    ocr_calls = iter([
+        [nyc_portal.ScreenText("Select", (20, 100, 80, 130))],
+        [nyc_portal.ScreenText("Address", (20, 130, 80, 150))],
+        [nyc_portal.ScreenText("Address (Enter an Address)", (20, 160, 550, 180))],
+        [nyc_portal.ScreenText("859 Father Capodanno Boulevard, Staten Island, NY", (30, 255, 500, 275))],
+        [nyc_portal.ScreenText("Find Another Property", (10, 90, 180, 115)),
+         nyc_portal.ScreenText("Borough Staten Island", (20, 260, 180, 280)),
+         nyc_portal.ScreenText("Block 5712", (20, 300, 150, 330)),
+         nyc_portal.ScreenText("Lot 10", (300, 300, 400, 330))],
+        [nyc_portal.ScreenText("Borough Staten Island", (20, 260, 180, 280)),
+         nyc_portal.ScreenText("Block 5712", (20, 300, 150, 330)),
+         nyc_portal.ScreenText("Lot 10", (300, 300, 400, 330))],
+    ])
+    monkeypatch.setattr(nyc_portal, "_screen_ocr", lambda _path: next(ocr_calls))
+
+    def capture(_handle, destination):
+        path = Path(destination)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _write_portal_screen(path)
+        return path
+
+    monkeypatch.setattr(nyc_portal, "_save_window_capture", capture)
+
+    capture_result = nyc_portal._drive_portal("859 Father Capodanno Boulevard", tmp_path / "map.png")
+    assert capture_result.block == "5712" and capture_result.lot == "10"
+    assert nyc_portal.PORTAL_URL in typed
+
+
+def test_ctrl_t_failure_includes_actual_active_title(tmp_path, monkeypatch):
+    window = nyc_portal.browser_save.BrowserWindow(
+        77, "Some Tab - Google Chrome", "chrome.exe", r"C:\Chrome\chrome.exe",
+    )
+    monkeypatch.setattr(nyc_portal.browser_save, "available", lambda: True)
+    monkeypatch.setattr(nyc_portal, "_portal_window", lambda: window)
+    monkeypatch.setattr(nyc_portal, "_focus", lambda _handle: None)
+    monkeypatch.setattr(nyc_portal.ocr_pages, "available", lambda: True)
+    monkeypatch.setattr(nyc_portal.browser_save, "maximize_browser_window", lambda _handle: True)
+    monkeypatch.setattr(nyc_portal.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(nyc_portal.browser_save, "press_ctrl_t", lambda: True)
+    monkeypatch.setattr(nyc_portal.browser_save, "active_window_title", lambda: "Some Tab - Google Chrome")
+    with pytest.raises(nyc_portal.PortalLookupError, match="some tab - google chrome"):
+        nyc_portal._drive_portal("859 Father Capodanno", tmp_path / "parcel.png")
+
+
+def _make_yandex_screen_pair():
+    from PIL import Image, ImageDraw
+
+    before = Image.new("RGB", (1600, 900), (248, 248, 248))
+    db = ImageDraw.Draw(before)
+    db.rectangle((0, 0, 1600, 92), fill=(224, 222, 232))
+    for x in range(180, 620, 6):
+        db.rectangle((x, 54, x + 3, 72), fill=(35, 35, 45))
+
+    after = Image.new("RGB", (1600, 900), (195, 160, 210))
+    da = ImageDraw.Draw(after)
+    da.rectangle((0, 0, 1600, 92), fill=(224, 222, 232))
+    for x in range(180, 360, 8):
+        da.rectangle((x, 56, x + 3, 70), fill=(110, 110, 125))
+    da.rounded_rectangle((360, 340, 1240, 405), radius=24, fill=(255, 255, 255))
+    return before, after
+
+
+def test_ctrl_t_yandex_accepts_tablo_overlay_with_unchanged_title(tmp_path, monkeypatch):
+    before_img, tablo_img = _make_yandex_screen_pair()
+    typed: list[str] = []
+    window = nyc_portal.browser_save.BrowserWindow(
+        88, "viewer — Яндекс\xa0Браузер", "browser.exe",
+        r"C:\Users\User\AppData\Local\Yandex\YandexBrowser\Application\browser.exe",
+    )
+    monkeypatch.setattr(nyc_portal.browser_save, "available", lambda: True)
+    monkeypatch.setattr(nyc_portal.browser_save, "active_window_handle", lambda: 88)
+    monkeypatch.setattr(nyc_portal, "_portal_window", lambda: window)
+    monkeypatch.setattr(nyc_portal, "_focus", lambda _handle: None)
+    monkeypatch.setattr(nyc_portal.ocr_pages, "available", lambda: True)
+    monkeypatch.setattr(nyc_portal.browser_save, "maximize_browser_window", lambda _handle: True)
+    monkeypatch.setattr(nyc_portal.browser_save, "window_bounds", lambda _handle: (0, 0, 1600, 900))
+    monkeypatch.setattr(nyc_portal.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(nyc_portal.browser_save, "press_ctrl_t", lambda: True)
+    monkeypatch.setattr(nyc_portal.browser_save, "active_window_title", lambda: "viewer — Яндекс\xa0Браузер")
+    monkeypatch.setattr(nyc_portal.browser_save, "press_ctrl_l", lambda: True)
+    monkeypatch.setattr(nyc_portal.browser_save, "press_ctrl_a", lambda: True)
+    monkeypatch.setattr(nyc_portal.browser_save, "type_text", lambda text: typed.append(text) or True)
+    monkeypatch.setattr(nyc_portal, "_key", lambda *_a: None)
+    monkeypatch.setattr(nyc_portal, "_click_text", lambda _h, rows, _t: rows[0])
+    monkeypatch.setattr(nyc_portal, "_click_row", lambda _h, row: row)
+    monkeypatch.setattr(nyc_portal, "_type_into_address", lambda *_args: None)
+
+    cap_n = {"i": 0}
+
+    def capture(_handle, destination):
+        cap_n["i"] += 1
+        path = Path(destination)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if cap_n["i"] == 1:
+            before_img.save(path, format="PNG")
+        elif cap_n["i"] == 2:
+            tablo_img.save(path, format="PNG")
+        else:
+            _write_portal_screen(path)
+        return path
+
+    monkeypatch.setattr(nyc_portal, "_save_window_capture", capture)
+    ocr_calls = iter([
+        [],  # Tablo omnibox/body OCR optional when before->after visual transition proves Ctrl+T
+        [nyc_portal.ScreenText("Select", (20, 100, 80, 130))],
+        [nyc_portal.ScreenText("Address", (20, 130, 80, 150))],
+        [nyc_portal.ScreenText("Address (Enter an Address)", (20, 160, 550, 180))],
+        [nyc_portal.ScreenText("18 Princewood Avenue, Staten Island, NY", (30, 255, 500, 275))],
+        [nyc_portal.ScreenText("Find Another Property", (10, 90, 180, 115)),
+         nyc_portal.ScreenText("Borough Staten Island", (20, 260, 180, 280)),
+         nyc_portal.ScreenText("Block 6652", (20, 300, 150, 330)),
+         nyc_portal.ScreenText("Lot 41", (300, 300, 400, 330))],
+        [nyc_portal.ScreenText("Borough Staten Island", (20, 260, 180, 280)),
+         nyc_portal.ScreenText("Block 6652", (20, 300, 150, 330)),
+         nyc_portal.ScreenText("Lot 41", (300, 300, 400, 330))],
+    ])
+    monkeypatch.setattr(nyc_portal, "_screen_ocr", lambda _path: next(ocr_calls))
+
+    res = nyc_portal._drive_portal("18 Princewood Avenue", tmp_path / "map.png")
+    assert res.block == "6652" and res.lot == "41"
+    assert nyc_portal.PORTAL_URL in typed
+
+
+def test_ctrl_t_yandex_fails_closed_when_viewer_did_not_change(tmp_path, monkeypatch):
+    before_img, _ = _make_yandex_screen_pair()
+    typed: list[str] = []
+    window = nyc_portal.browser_save.BrowserWindow(
+        88, "viewer — Яндекс\xa0Браузер", "browser.exe",
+        r"C:\Users\User\AppData\Local\Yandex\YandexBrowser\Application\browser.exe",
+    )
+    monkeypatch.setattr(nyc_portal.browser_save, "available", lambda: True)
+    monkeypatch.setattr(nyc_portal.browser_save, "active_window_handle", lambda: 88)
+    monkeypatch.setattr(nyc_portal, "_portal_window", lambda: window)
+    monkeypatch.setattr(nyc_portal, "_focus", lambda _handle: None)
+    monkeypatch.setattr(nyc_portal.ocr_pages, "available", lambda: True)
+    monkeypatch.setattr(nyc_portal.browser_save, "maximize_browser_window", lambda _handle: True)
+    monkeypatch.setattr(nyc_portal.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(nyc_portal.browser_save, "press_ctrl_t", lambda: True)
+    monkeypatch.setattr(nyc_portal.browser_save, "active_window_title", lambda: "viewer — Яндекс\xa0Браузер")
+    monkeypatch.setattr(nyc_portal.browser_save, "type_text", lambda text: typed.append(text) or True)
+    monkeypatch.setattr(nyc_portal, "_screen_ocr", lambda _path: [])
+
+    def capture(_handle, destination):
+        path = Path(destination)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        before_img.save(path, format="PNG")
+        return path
+
+    monkeypatch.setattr(nyc_portal, "_save_window_capture", capture)
+    with pytest.raises(nyc_portal.PortalLookupError, match="не новая вкладка"):
+        nyc_portal._drive_portal("18 Princewood Avenue", tmp_path / "map.png")
+    assert typed == []
+
+
+def test_neighbour_race_waits_for_second_model_when_first_returns_empty(tmp_path, monkeypatch):
+    import threading
+
+    usage = nyc_portal.TokenUsage(prompt_tokens=10, total_tokens=10)
+    terra_started = threading.Event()
+
+    def ask(system, user_text, cfg, **kwargs):
+        if kwargs["model"] == "main-model":
+            # Основная отвечает пусто и быстро
+            return {"left_neighbor_lot": None, "right_neighbor_lot": None,
+                    "confidence": "low"}, usage
+        terra_started.set()
+        return {"left_neighbor_lot": "27", "right_neighbor_lot": "98",
+                "confidence": "high"}, usage
+
+    _race_setup(monkeypatch, tmp_path, ask)
+    result = nyc_portal.lookup_parcel(
+        "383 Ridgewood Ave", tmp_path, cfg=dict(_RACE_CFG),
+        provider="hydra", model="main-model", api_key="hydra-key")
+    assert terra_started.is_set()
+    assert result.neighbours == ["27", "98"]
+    assert result.neighbour_model.endswith(nyc_portal.NEIGHBOUR_RACE_MODEL)
+
+
+def test_neighbour_race_keeps_empty_fallback_when_second_model_fails(tmp_path, monkeypatch):
+    usage = nyc_portal.TokenUsage(prompt_tokens=10, total_tokens=10)
+
+    def ask(system, user_text, cfg, **kwargs):
+        if kwargs["model"] == "main-model":
+            return {"left_neighbor_lot": None, "right_neighbor_lot": None,
+                    "confidence": "low"}, usage
+        raise RuntimeError("second model failed")
+
+    _race_setup(monkeypatch, tmp_path, ask)
+    monkeypatch.setattr(nyc_portal.time, "sleep", lambda _s: None)
+    result = nyc_portal.lookup_parcel(
+        "15 Algonkin St", tmp_path, cfg=dict(_RACE_CFG),
+        provider="hydra", model="main-model", api_key="hydra-key")
+    assert result.neighbours == []
+    assert result.neighbour_model == "hydra: main-model"
+
+
+def test_type_into_address_skips_ctrl_a_on_empty_field_and_clears_when_needed(monkeypatch):
+    """На пустом поле Ctrl+A не жмём (страница не синеет); на грязном или со склейкой — жмём."""
+    rows = [
+        nyc_portal.ScreenText("Address (Enter an Address, Intersection or Common Place Name)",
+                              (40, 253, 420, 270)),
+        nyc_portal.ScreenText("Terms of Use:", (40, 326, 120, 342)),
+    ]
+    ctrl_a_calls = []
+    clicks = []
+    monkeypatch.setattr(nyc_portal.browser_save, "window_bounds", lambda _h: (0, 0, 1600, 900))
+    monkeypatch.setattr(nyc_portal, "_focus", lambda _h: None)
+    monkeypatch.setattr(nyc_portal.browser_save, "click_browser_window",
+                        lambda _h, x, y: clicks.append((x, y)) or True)
+    monkeypatch.setattr(nyc_portal.browser_save, "press_ctrl_a", lambda: ctrl_a_calls.append(True) or True)
+    monkeypatch.setattr(nyc_portal.browser_save, "type_text", lambda _t: True)
+    monkeypatch.setattr(nyc_portal.browser_save, "press_key", lambda _k: True)
+    monkeypatch.setattr(nyc_portal, "_save_window_capture", lambda _h, p: p)
+    monkeypatch.setattr(nyc_portal.time, "sleep", lambda _s: None)
+
+    # 1) На чистой форме все клики промахиваются — Ctrl+A не вызывается ни разу!
+    empty_screen = [nyc_portal.ScreenText("Terms of Use:", (40, 326, 120, 342))]
+    monkeypatch.setattr(nyc_portal, "_screen_ocr_region", lambda _p, _r: empty_screen)
+    with pytest.raises(nyc_portal.PortalLookupError, match="Не удалось ввести адрес"):
+        nyc_portal._type_into_address(1, "18 Princewood Avenue, Staten Island", rows)
+    assert ctrl_a_calls == []
+    assert len(clicks) == 3
+
+    # 2) Если в пустом на вид поле после ввода обнаружился приклеенный старый префикс,
+    # фокус уже в <input>, поэтому Ctrl+A безопасно перезаписывает только это поле.
+    ctrl_a_calls.clear()
+    monkeypatch.setattr(
+        nyc_portal, "_screen_ocr_region",
+        lambda _p, _r: [
+            nyc_portal.ScreenText("Address (Enter an Address, Intersection or Common Place Name)",
+                                  (40, 253, 420, 270)),
+            nyc_portal.ScreenText("99 old18 Princewood Avenue, Staten Island", (42, 295, 400, 310)),
+            nyc_portal.ScreenText("Terms of Use:", (40, 326, 120, 342)),
+        ],
+    )
+    strategy = nyc_portal._type_into_address(1, "18 Princewood Avenue, Staten Island", rows)
+    assert strategy == "label"
+    assert len(ctrl_a_calls) == 1
+
+
+def test_detect_horizontal_input_bands_and_blank_map_match_portal_layout(tmp_path, monkeypatch):
+    """Полосы под Address и пустая серая карта Esri распознаются точно по снимку окна."""
+    from PIL import Image, ImageDraw
+
+    shot = tmp_path / "portal_stuck.png"
+    img = Image.new("RGB", (1616, 876), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    # Правая половина карты залита однородным светло-серым фоном Esri
+    draw.rectangle((630, 140, 1615, 875), fill=(220, 220, 220))
+    # Две горизонтальные серые линии под Address (y=287..288 и y=313) даже при синей подписи
+    draw.rectangle((41, 253, 420, 270), fill=(51, 103, 209))
+    draw.rectangle((41, 287, 613, 288), fill=(204, 204, 204))
+    draw.line([(41, 313), (613, 313)], fill=(204, 204, 204), width=1)
+    img.save(shot)
+
+    assert nyc_portal._map_pane_looks_blank(shot) is True
+    bands = nyc_portal._detect_horizontal_input_bands(shot, (41, 253, 420, 270), 326)
+    assert bands == [(289, 312), (272, 286)]
+
+    # Если карта отрисована (улицы/блоки), _map_pane_looks_blank == False
+    draw.rectangle((700, 200, 1400, 750), fill=(180, 230, 255))
+    img.save(shot)
+    assert nyc_portal._map_pane_looks_blank(shot) is False
+
+    # С кэшированными полосами label бьёт в 300, а label_low — в 279 (над line1, не в Terms!)
+    rows = [
+        nyc_portal.ScreenText("Address (Enter an Address, Intersection or Common Place Name)",
+                              (41, 253, 420, 270)),
+        nyc_portal.ScreenText("Terms of Use:", (41, 326, 120, 342)),
+    ]
+    nyc_portal._THREAD_STATE.last_capture_meta = {
+        "handle": 7,
+        "label_box": (41, 253, 420, 270),
+        "input_bands": bands,
+    }
+    try:
+        clicks = []
+        monkeypatch.setattr(nyc_portal.browser_save, "window_bounds", lambda _h: (0, 0, 1616, 876))
+        monkeypatch.setattr(nyc_portal, "_focus", lambda _h: None)
+        monkeypatch.setattr(nyc_portal.browser_save, "click_browser_window",
+                            lambda _h, x, y: clicks.append((x, y)) or True)
+        monkeypatch.setattr(nyc_portal.browser_save, "type_text", lambda _t: True)
+        monkeypatch.setattr(nyc_portal, "_save_window_capture", lambda _h, p: p)
+        monkeypatch.setattr(nyc_portal.time, "sleep", lambda _s: None)
+        screens = iter([
+            [nyc_portal.ScreenText("Terms of Use:", (41, 326, 120, 342))],
+            [nyc_portal.ScreenText("18 Princewood Avenue, Staten Island", (45, 274, 380, 285))],
+        ])
+        monkeypatch.setattr(nyc_portal, "_screen_ocr_region", lambda _p, _r: next(screens))
+        strategy = nyc_portal._type_into_address(7, "18 Princewood Avenue, Staten Island", rows)
+        assert strategy == "label_low"
+        assert clicks == [(161, 300), (161, 279)]
+    finally:
+        nyc_portal._THREAD_STATE.last_capture_meta = None
+
+
+def test_address_form_ready_waits_for_widget_when_map_blank_and_no_markers(tmp_path, monkeypatch):
+    """Если видна только подпись Common Place при серой карте без плейсхолдера, ждём 2-ю проверку."""
+    from PIL import Image, ImageDraw
+
+    q, clicks, keys, waits, captures, scans = _optimal_setup(monkeypatch, tmp_path)
+
+    def blank_capture(_h, path):
+        captures.append(True)
+        img = Image.new("RGB", (1000, 800), (255, 255, 255))
+        draw = ImageDraw.Draw(img)
+        if len(captures) <= 3:
+            draw.rectangle((520, 130, 980, 740), fill=(220, 220, 220))
+        else:
+            draw.rectangle((520, 130, 980, 740), fill=(120, 190, 240))
+        img.save(Path(path))
+
+    monkeypatch.setattr(nyc_portal, "_save_window_capture", blank_capture)
+    static_only = [
+        nyc_portal.ScreenText("Select", (40, 200, 120, 230)),
+        nyc_portal.ScreenText("Address (Enter an Address, Intersection or Common Place Name)",
+                              (40, 250, 420, 268)),
+        nyc_portal.ScreenText("Terms of Use:", (40, 326, 120, 342)),
+    ]
+    with_placeholder = static_only + [
+        nyc_portal.ScreenText("Enter an address", (45, 290, 250, 310)),
+    ]
+    q.extend([
+        [nyc_portal.ScreenText("Select", (40, 200, 120, 230))],
+        [nyc_portal.ScreenText("Address", (40, 230, 120, 250))],
+        static_only,      # 1-я проверка поля Address: карта серая, плейсхолдера нет -> ждём повтор!
+        with_placeholder, # 2-я проверка: виджет догрузился
+        [nyc_portal.ScreenText("18 Princewood Avenue, Staten Island, NY, USA", (45, 320, 420, 340))],
+        _optimal_card(),
+        _optimal_card(),
+    ])
+    cap = nyc_portal._drive_portal("18 Princewood Avenue", tmp_path / "map.png")
+    assert cap.block == "5712"
+    assert not q
+    assert len(captures) == 7  # добавилась 1 честная проверка догрузки виджета
+
+
+def test_drive_portal_reloads_stuck_tab_once_on_input_failure(tmp_path, monkeypatch):
+    """Если все стратегии _type_into_address провалились на зависшей вкладке, портал 1 раз перезагружается."""
+    q, clicks, keys, waits, captures, scans = _optimal_setup(monkeypatch, tmp_path)
+    ctrl_l_calls = []
+    typed_urls = []
+    monkeypatch.setattr(nyc_portal.browser_save, "press_ctrl_l", lambda: ctrl_l_calls.append(True) or True)
+    monkeypatch.setattr(nyc_portal.browser_save, "press_ctrl_a", lambda: True)
+    monkeypatch.setattr(nyc_portal.browser_save, "type_text", lambda text: typed_urls.append(text) or True)
+
+    input_attempts = {"n": 0}
+
+    def flaky_type(handle, address, rows, *_rest):
+        input_attempts["n"] += 1
+        if input_attempts["n"] == 1:
+            raise nyc_portal.PortalLookupError("Не удалось ввести адрес: текст не появился")
+        clicks.append((address, rows[0].box))
+        return "label"
+
+    monkeypatch.setattr(nyc_portal, "_type_into_address", flaky_type)
+    label_screen = [nyc_portal.ScreenText("Address (Enter an Address, Intersection or Common Place Name)",
+                                          (40, 250, 420, 268))]
+    q.extend([
+        label_screen,  # начальный снимок: уже на форме Address
+        [nyc_portal.ScreenText("Select", (40, 200, 120, 230))],  # после перезагрузки
+        [nyc_portal.ScreenText("Address", (40, 230, 120, 250))],
+        label_screen,
+        [nyc_portal.ScreenText("18 Princewood Avenue, Staten Island, NY, USA", (45, 320, 420, 340))],
+        _optimal_card(),
+        _optimal_card(),
+    ])
+    logs = []
+    cap = nyc_portal._drive_portal("18 Princewood Avenue", tmp_path / "map.png", logs.append)
+    assert cap.block == "5712"
+    assert input_attempts["n"] == 2
+    assert ctrl_l_calls == [True]
+    assert typed_urls == [nyc_portal.PORTAL_URL]
+    assert any("перезагружаю портал" in line for line in logs)
+
+
+def test_vision_prompt_handles_through_lots_and_street_line_angle():
+    prompt = nyc_portal.VISION_SYSTEM_PROMPT
+    assert "through-lot" in prompt
+    assert "SAME front street" in prompt
+    assert "NOT along the parcel's perpendicular depth" in prompt
+
+
+def test_portal_window_dismisses_lingering_save_dialog_and_never_picks_save_dialog(monkeypatch):
+    """Регрессия 3890#: зависший 'Сохранение' закрывается до выбора и никогда не становится окном портала."""
+    save_dlg = nyc_portal.browser_save.BrowserWindow(
+        20, "Сохранение", "msedge.exe", r"C:\Edge\msedge.exe",
+    )
+    edge_main = nyc_portal.browser_save.BrowserWindow(
+        10, "New Tab - Microsoft Edge", "msedge.exe", r"C:\Edge\msedge.exe",
+    )
+    dismissed: list[object] = []
+    monkeypatch.setattr(nyc_portal.browser_save, "available", lambda: True)
+    monkeypatch.setattr(
+        nyc_portal.browser_save,
+        "dismiss_stale_save_dialogs",
+        lambda preferred=None: dismissed.append(preferred) or 1,
+    )
+    # Даже если диалог всё ещё в списке окон и отмечен как active_handle, _portal_window его игнорирует.
+    monkeypatch.setattr(nyc_portal.browser_save, "list_windows", lambda: [save_dlg, edge_main])
+    monkeypatch.setattr(nyc_portal.browser_save, "active_window_handle", lambda: 20)
+    prev = nyc_portal.browser_save.get_preferred_browser()
+    try:
+        nyc_portal.browser_save.set_preferred_browser("edge")
+        assert nyc_portal._portal_window() == edge_main
+        assert dismissed == ["edge"]
+    finally:
+        nyc_portal.browser_save.set_preferred_browser(prev)
+        nyc_portal.browser_save.reset_auto_browser_pin()
+
+
+def test_focus_dismisses_blocking_save_dialog_and_retries_foreground(monkeypatch):
+    """Если активации мешает запоздавший диалог 'Сохранение' браузера, _focus закрывает его и повторяет."""
+    save_dlg = nyc_portal.browser_save.BrowserWindow(
+        20, "Сохранение", "msedge.exe", r"C:\Edge\msedge.exe",
+    )
+    edge_main = nyc_portal.browser_save.BrowserWindow(
+        10, "Property Information Portal - Microsoft Edge", "msedge.exe", r"C:\Edge\msedge.exe",
+    )
+    state = {"dlg_open": True}
+    monkeypatch.setattr(nyc_portal.browser_save, "available", lambda: True)
+    monkeypatch.setattr(
+        nyc_portal.browser_save,
+        "list_windows",
+        lambda: ([save_dlg, edge_main] if state["dlg_open"] else [edge_main]),
+    )
+    monkeypatch.setattr(nyc_portal.browser_save, "foreground", lambda h: h == 10 and not state["dlg_open"])
+    monkeypatch.setattr(nyc_portal.browser_save, "foreground_is_acceptable", lambda h: h == 10 and not state["dlg_open"])
+    monkeypatch.setattr(
+        nyc_portal.browser_save,
+        "dismiss_stale_save_dialogs",
+        lambda **_kw: state.__setitem__("dlg_open", False) or 1,
+    )
+    nyc_portal._focus(10)
+    assert state["dlg_open"] is False
+
+

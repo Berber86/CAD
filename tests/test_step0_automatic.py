@@ -9,6 +9,7 @@ import deed_pages
 import test_gui_smoke as smoke
 import test_step0_intake_flow as intake
 from test_multiple_description_gui_flow import setup_app
+from test_print_draft import fake_autocad  # noqa: F401
 
 gui = smoke.gui
 
@@ -383,3 +384,380 @@ def test_auto_early_our_failure_still_draws_the_neighbour(gui, tmp_path, monkeyp
     _drain_until(app, lambda: bool(submitted))
     assert [(item.path.name, item.is_main) for item in submitted[0]] == [
         ("LOT 30 NEW.pdf", False)]
+
+
+def test_auto_early_plus_neighbours_keeps_single_stream_and_never_reruns_step1(
+        gui, tmp_path, monkeypatch):
+    import threading
+
+    our_parse_entered = threading.Event()
+    release_our_parse = threading.Event()
+    phase2_collect_started = threading.Event()
+
+    def slow_parse(images, context):
+        if context.get("filename_lot") == "32":
+            our_parse_entered.set()
+            assert release_our_parse.wait(5)
+        from test_multiple_description_parse import answer
+        from test_multiple_description_runtime import described
+        return answer([described(context.get("filename_lot") or "32", 55.42)], complete=True)
+
+    app, calls = setup_app(gui, monkeypatch, tmp_path, parse=slow_parse)
+    app.step0_address_var.set("Staten Island test address")
+    app.step0_folder_var.set(str(tmp_path / "docs"))
+    fake_portal(app, monkeypatch)
+    seen = []
+    actual_collect = gui.deed_intake.collect_deeds
+
+    def collect(**kwargs):
+        seen.append(dict(kwargs))
+        if len(seen) == 2:
+            phase2_collect_started.set()
+        kwargs.update(fetch_list=intake._fetch(),
+                      downloader=intake._downloader(tmp_path),
+                      page_finder=lambda _: pytest.fail("legacy page finder"))
+        return actual_collect(**kwargs)
+
+    monkeypatch.setattr(gui.deed_intake, "collect_deeds", collect)
+    monkeypatch.setattr(app, "_submit_pdf_set", lambda *a, **kw: pytest.fail("must not rerun Step 1"))
+    app._start_step0_auto()
+    app._handle_step0_portal_identified(
+        ("Staten Island test address", "Staten Island", "6323", "32", "ocr", "map.png"))
+    # Phase 1 AI parsing starts in background while Phase 1 download finishes without blocking Phase 2.
+    assert our_parse_entered.wait(5)
+    _drain_until(app, lambda: not app._step0_running and app._step0_our_outcome is not None)
+    app._finish_step0_portal_lookup("ok", parcel(gui))
+    # Phase 2 starts downloading immediately while Phase 1 AI is STILL blocked on release_our_parse!
+    assert phase2_collect_started.wait(5)
+    release_our_parse.set()
+    wait_all(app)
+    assert len(seen) == 2
+    assert {item.path.name: item.is_main for item in app.pdf_set} == {
+        "OUR LOT 32 NEW.pdf": True, "LOT 30 NEW.pdf": False}
+    assert calls["search"] == 2 and calls["parse"] == 2
+    assert app._step0_auto_stage is None and app._multi_scene_handoff is not None
+    assert not any("не подошёл" in line for _lvl, line in app._step0_lines)
+
+
+def test_auto_early_without_neighbours_waits_for_running_stream_without_rerun(
+        gui, tmp_path, monkeypatch):
+    import threading
+
+    our_parse_entered = threading.Event()
+    release_our_parse = threading.Event()
+
+    def slow_parse(images, context):
+        our_parse_entered.set()
+        assert release_our_parse.wait(5)
+        from test_multiple_description_parse import answer
+        from test_multiple_description_runtime import described
+        return answer([described("32", 55.42)], complete=True)
+
+    app, calls = setup_app(gui, monkeypatch, tmp_path, parse=slow_parse)
+    app.step0_address_var.set("Staten Island test address")
+    app.step0_folder_var.set(str(tmp_path / "docs"))
+    fake_portal(app, monkeypatch)
+    seen = []
+    _collect_spy(gui, monkeypatch, tmp_path, seen)
+    monkeypatch.setattr(app, "_submit_pdf_set", lambda *a, **kw: pytest.fail("must not rerun Step 1"))
+    app._start_step0_auto()
+    app._handle_step0_portal_identified(
+        ("Staten Island test address", "Staten Island", "6323", "32", "ocr", "map.png"))
+    assert our_parse_entered.wait(5)
+    _drain_until(app, lambda: not app._step0_running and app._step0_our_outcome is not None)
+    app._finish_step0_portal_lookup("error", "PortalLookupError: failed")
+    assert app._step0_auto_stage == "parse" and app._busy
+    release_our_parse.set()
+    wait_all(app)
+    assert calls["search"] == 1 and calls["parse"] == 1
+    assert app._multi_scene_handoff is not None and len(app._scene_plans()) == 1
+
+
+def test_auto_falls_back_to_our_old_when_our_new_fails_and_writes_old_label_to_dwg(
+        gui, tmp_path, monkeypatch, fake_autocad):
+    import types
+    from test_multiple_description_parse import answer
+    from test_multiple_description_runtime import described
+
+    parse_calls = []
+
+    def parse(images, context):
+        parse_calls.append(context.get("filename_lot"))
+        # First call for OUR NEW fails badly (empty descriptions); OUR OLD & neighbour succeed!
+        if len(parse_calls) == 1:
+            return answer([], complete=True)
+        return answer([described(context.get("filename_lot") or "30", 55.42)], complete=True)
+
+    app, calls = setup_app(gui, monkeypatch, tmp_path, parse=parse)
+    app.step0_address_var.set("Staten Island test address")
+    app.step0_folder_var.set(str(tmp_path / "docs"))
+    fake_portal(app, monkeypatch)
+    _collect_spy(gui, monkeypatch, tmp_path, [])
+    app._start_step0_auto()
+    app._finish_step0_portal_lookup("ok", parcel(gui))
+    wait_all(app)
+    assert {item.path.name: item.is_main for item in app.pdf_set} == {
+        "OUR LOT 32 OLD.pdf": True, "LOT 30 NEW.pdf": False}
+    # Neighbour LOT 30 NEW.pdf came from cache on the fallback pass!
+    assert len(parse_calls) == 3  # OUR NEW (1) + LOT 30 (2) + OUR OLD (3)
+    assert app._auto_dwg_context is not None
+
+    builder, doc = fake_autocad(None)
+    doc.SaveAs = lambda path: Path(path).write_bytes(b"DWG simulated")
+    monkeypatch.setattr(gui, "AcadBuilder", lambda cfg: builder)
+    monkeypatch.setattr(gui.sys, "platform", "win32")
+    app._start_draw_scene()
+    smoke._wait_for_gui_worker(app)
+    texts = [t.TextString for t in doc.ModelSpace.texts]
+    assert "OLD 32" in texts and "LOT 30" in texts
+    dwg, = (tmp_path / "docs").glob("lot_32_*.dwg")
+    warnings_text = gui.auto_dwg_save.warnings_path_for(dwg).read_text(encoding="utf-8")
+    assert "OUR OLD" in warnings_text and "OLD 32" in warnings_text
+
+
+def test_auto_promotes_our_old_when_our_new_missing_from_download(gui, tmp_path, monkeypatch):
+    app, calls = setup_app(gui, monkeypatch, tmp_path)
+    app.step0_address_var.set("Staten Island test address")
+    app.step0_folder_var.set(str(tmp_path / "docs"))
+    fake_portal(app, monkeypatch)
+
+    actual_collect = gui.deed_intake.collect_deeds
+    def collect(**kwargs):
+        kwargs.update(fetch_list=intake._fetch(),
+                      downloader=intake._downloader(tmp_path, fail_ids=(str(intake.OUR_NEW),)),
+                      page_finder=lambda _: pytest.fail("legacy page finder"))
+        return actual_collect(**kwargs)
+    monkeypatch.setattr(gui.deed_intake, "collect_deeds", collect)
+    app._start_step0_auto()
+    app._finish_step0_portal_lookup("ok", parcel(gui))
+    wait_all(app)
+    assert {item.path.name: item.is_main for item in app.pdf_set} == {
+        "OUR LOT 32 OLD.pdf": True, "LOT 30 NEW.pdf": False}
+    assert any("OLD 32" in line for _lvl, line in app._step0_lines)
+
+
+def test_two_phase_autoflow_never_logs_false_missing_our_or_mode_prompt(
+        gui, tmp_path, monkeypatch, fake_autocad):
+    app, _calls = setup_app(gui, monkeypatch, tmp_path)
+    app.step0_address_var.set("Staten Island test address")
+    app.step0_folder_var.set(str(tmp_path / "docs"))
+    fake_portal(app, monkeypatch)
+    _collect_spy(gui, monkeypatch, tmp_path, [])
+    seen_logs: list[str] = []
+    orig_log = app._log_line
+    monkeypatch.setattr(app, "_log_line", lambda text, **kw: (seen_logs.append(text), orig_log(text, **kw)))
+
+    app._start_step0_auto()
+    app._handle_step0_portal_identified(
+        ("Staten Island test address", "Staten Island", "6323", "32", "ocr", "map.png"))
+    _drain_until(app, lambda: not app._step0_running and app._step0_our_outcome is not None)
+    app._finish_step0_portal_lookup("ok", parcel(gui))
+    wait_all(app)
+
+    assert not any("наш участок не собран" in line for line in seen_logs)
+    assert not any("Для обработки выберите PDF или запустите разбор заново" in line for line in seen_logs)
+    assert not any("наш участок не собран" in text for _lvl, text in app._step0_lines)
+    assert not any("обработка PDF остановилась" in text for _lvl, text in app._step0_lines)
+    assert any("разбор PDF завершён" in text for _lvl, text in app._step0_lines)
+
+    builder, doc = fake_autocad(None)
+    doc.SaveAs = lambda path: Path(path).write_bytes(b"DWG simulated")
+    monkeypatch.setattr(gui, "AcadBuilder", lambda cfg: builder)
+    monkeypatch.setattr(gui.sys, "platform", "win32")
+    seen_logs.clear()
+    app._start_draw_scene()
+    smoke._wait_for_gui_worker(app)
+    dwg_saved_lines = [line for line in seen_logs if "DWG сохранён:" in line]
+    assert len(dwg_saved_lines) == 1
+
+
+def test_autoflow_logs_stopped_when_multi_pdf_scene_fails(gui, tmp_path, monkeypatch):
+    app, _calls = setup_app(gui, monkeypatch, tmp_path)
+    app._step0_auto_stage = "parse"
+    app._handle_multi_pdf_done(None, app._source_signature(mode="📄 PDF"), "Не удалось выполнить разбор (HTTP 502).")
+    assert any("обработка PDF остановилась" in text and "HTTP 502" in text for _lvl, text in app._step0_lines)
+
+
+def test_auto_2ft_threshold_triggers_our_old_and_restores_backup_if_our_old_gives_no_contour(
+        gui, tmp_path, monkeypatch):
+    """2.3: При невязке OUR NEW > 2.0 ft запускается OUR OLD; если OUR OLD пустой — возвращается исходный контур, а при <= 2.0 ft OUR OLD не нужен."""
+    from test_multiple_description_parse import answer
+    from test_multiple_description_runtime import described
+
+    def gap_item(lot, gap_ft):
+        raw = described(lot, 55.42)
+        raw['data']['segments'][-1]['distance_ft'] = round(
+            raw['data']['segments'][-1]['distance_ft'] + gap_ft, 3
+        )
+        return raw
+
+    # Case 1: OUR NEW gap = 1.5 ft <= 2.0 ft -> OUR OLD fallback MUST NOT run.
+    app1, _ = setup_app(gui, monkeypatch, tmp_path / "case1",
+                        parse=lambda imgs, ctx: answer([gap_item(ctx.get("filename_lot") or "30", 1.5)]))
+    app1.step0_address_var.set("Staten Island test address")
+    app1.step0_folder_var.set(str(tmp_path / "case1" / "docs"))
+    fake_portal(app1, monkeypatch)
+    _collect_spy(gui, monkeypatch, tmp_path / "case1", [])
+    app1._start_step0_auto()
+    app1._finish_step0_portal_lookup("ok", parcel(gui))
+    wait_all(app1)
+    assert not app1._step0_our_old_tried
+    assert {item.path.name for item in app1.pdf_set} == {"OUR LOT 32 NEW.pdf", "LOT 30 NEW.pdf"}
+
+    # Case 2: OUR NEW gap = 2.5 ft > 2.0 ft AND OUR OLD returns empty -> OUR NEW contour is preserved!
+    parse_calls = []
+    def parse_gap_then_empty(imgs, ctx):
+        parse_calls.append(ctx.get("filename_lot"))
+        if len(parse_calls) == 1:
+            return answer([gap_item("32", 2.5)], complete=True)
+        if len(parse_calls) == 2:
+            return answer([described("30", 55.42)], complete=True)
+        return answer([], complete=True)  # OUR OLD has no descriptions!
+
+    app2, _ = setup_app(gui, monkeypatch, tmp_path / "case2", parse=parse_gap_then_empty)
+    app2.step0_address_var.set("Staten Island test address")
+    app2.step0_folder_var.set(str(tmp_path / "case2" / "docs"))
+    fake_portal(app2, monkeypatch)
+    _collect_spy(gui, monkeypatch, tmp_path / "case2", [])
+    app2._start_step0_auto()
+    app2._finish_step0_portal_lookup("ok", parcel(gui))
+    wait_all(app2)
+    assert app2._step0_our_old_tried
+    assert len(app2._scene_plans()) == 2
+    assert any("OUR OLD не дал контура" in text for _lvl, text in app2._step0_lines)
+
+
+def test_auto_fallback_skips_already_failed_neighbours_and_queue_reports_zero_contours(
+        gui, tmp_path, monkeypatch):
+    parse_calls = []
+
+    def always_bad_envelope(imgs, ctx):
+        parse_calls.append(ctx.get("filename_lot"))
+        return '{"unexpected": "envelope"}'
+
+    app, _calls = setup_app(gui, monkeypatch, tmp_path, parse=always_bad_envelope)
+    app.step0_address_var.set("Staten Island test address")
+    data_dir = tmp_path / "3887#383 Ridgewood Ave" / "data"
+    app.step0_folder_var.set(str(data_dir))
+    fake_portal(app, monkeypatch)
+    _collect_spy(gui, monkeypatch, tmp_path, [])
+    app._start_step0_auto()
+    app._finish_step0_portal_lookup("ok", parcel(gui))
+    wait_all(app)
+    assert app._step0_our_old_tried
+    # OUR NEW (3 попытки) + сосед LOT 30 (3 попытки) + OUR OLD (3 попытки);
+    # повторного разбора уже упавшего LOT 30 на откате OUR OLD быть не должно!
+    assert parse_calls == ["32", "32", "32", "30", "30", "30", "32", "32", "32"]
+
+    # Проверяем, что очередь показывает ошибку именно про 0 контуров после разбора,
+    # а не ложное «автопоток остановился до разбора».
+    failed_details = []
+    app._job_tasks = [{
+        "path": tmp_path / "3887#383 Ridgewood Ave",
+        "info": object(),
+        "status": "выполняется",
+        "detail": "",
+    }]
+    app._job_current = 0
+    app._job_log_sink = []
+    monkeypatch.setattr(app, "_job_fail_task", lambda msg: failed_details.append(msg))
+    app._job_after_autoflow(app._job_tasks[0])
+    assert failed_details == ["после разбора PDF нет пригодных контуров для отрисовки"]
+
+
+def test_drain_events_coalesces_step0_log_redraws_and_caps_buffer(gui, tmp_path, monkeypatch):
+    app, _calls = setup_app(gui, monkeypatch, tmp_path)
+    renders = []
+    orig_set_report = app._set_step0_report
+    monkeypatch.setattr(app, "_set_step0_report", lambda text: (renders.append(text), orig_set_report(text))[1])
+
+    for i in range(25):
+        app._post("step0_progress", f"строка прогресса {i}")
+    app._drain_events()
+    assert len(renders) == 1
+    assert "строка прогресса 0" in renders[0]
+    assert "строка прогресса 24" in renders[0]
+
+    for i in range(600):
+        app._step0_log(f"буфер {i}")
+    assert len(app._step0_lines) == 500
+    assert "буфер 599" in app._step0_lines[-1][1]
+
+
+def test_ui_freeze_watchdog_dumps_stack_to_home_log(gui, tmp_path, monkeypatch):
+    app, _calls = setup_app(gui, monkeypatch, tmp_path)
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
+    app._dump_ui_freeze(6.2)
+    freeze_log = tmp_path / "tsai_freeze.log"
+    assert freeze_log.is_file()
+    text = freeze_log.read_text(encoding="utf-8")
+    assert "UI FREEZE" in text
+    assert "stalled=6.2s" in text
+    assert "Thread" in text or "Current thread" in text
+
+
+def test_continue_after_neighbours_does_not_claim_our_collected_when_empty(gui, tmp_path, monkeypatch):
+    import deed_intake
+
+    app, _calls = setup_app(gui, monkeypatch, tmp_path)
+    app._step0_our_outcome = deed_intake.IntakeOutcome(folder=tmp_path)
+    app._step0_neighbour_lots = [7, 9]
+    app._step0_running = True  # чтобы тест только проверил честный текст без запуска потока
+    monkeypatch.setattr(app, "_start_step0_intake", lambda **_k: None)
+    app._continue_after_neighbours()
+    log_text = "\n".join(msg for _lvl, msg in app._step0_lines)
+    assert "наш участок не собран; докачиваю соседей: 7, 9." in log_text
+    assert "наш участок уже собран" not in log_text
+
+
+def test_queue_session_log_is_clear_and_has_no_manual_autocad_contradictions(
+        gui, tmp_path, monkeypatch):
+    import job_queue
+
+    app, _calls = setup_app(gui, monkeypatch, tmp_path)
+    folder = tmp_path / "3887#383 Ridgewood Ave"
+    folder.mkdir()
+    app._data_add_folders([folder])
+    fake_portal(app, monkeypatch)
+    _collect_spy(gui, monkeypatch, tmp_path, [])
+
+    # Эмулируем запуск задания из очереди с автопотоком:
+    # _job_start_task -> _start_step0_auto -> portal identified + lookup -> wait_all
+    app._job_runner_active = True
+    app._job_current = 0
+    app._job_tasks[0]["status"] = "выполняется"
+    app._job_start_task(app._job_tasks[0])
+    app._handle_step0_portal_identified(
+        ("383 Ridgewood Ave", "Staten Island", "6323", "32", "ocr", "map.png"))
+    _drain_until(app, lambda: not app._step0_running and app._step0_our_outcome is not None)
+    from dataclasses import replace as dc_replace
+    parcel_res = dc_replace(
+        parcel(gui),
+        usage=gui.TokenUsage(
+            prompt_tokens=200, completion_tokens=50, total_tokens=250,
+            provider="hydra", provider_label="Hydra AI", model="claude-haiku-5.5",
+        ),
+    )
+    app._finish_step0_portal_lookup("ok", parcel_res)
+    wait_all(app)
+
+    lines = job_queue.session_log_lines(app._job_log_sink or [])
+    joined = "\n".join(lines)
+    assert "Расчёт сброшен" not in joined
+    assert "AutoCAD не запускается автоматически" not in joined
+    assert "AutoCAD не запускался" not in joined
+    assert "После ручной отрисовки" not in joined
+    assert "поиск страниц пропущен" not in joined
+    assert joined.count("Сбор завершён") == 1
+    assert "перехожу к построению в AutoCAD" in joined
+    assert any("[разбор]" in ln and "OUR LOT 32 NEW.pdf: разбор выполнен" in ln for ln in lines)
+    assert any("[ии]" in ln and "[Токены прохода]" in ln for ln in lines)
+    assert not any("[шаг1] Шаг 0:" in ln for ln in lines)
+
+
+
+
+
+
+
+

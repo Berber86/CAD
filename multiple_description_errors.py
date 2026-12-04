@@ -43,4 +43,63 @@ def describe_failure(kind: str) -> str:
     return {'timeout': 'тайм-аут', 'connection_error': 'ошибка соединения',
             'provider_refusal': 'отказ модели', 'empty_response': 'пустой ответ модели',
             'invalid_provider_response': 'неверный формат ответа провайдера',
+            'invalid_json': 'некорректный JSON от модели',
+            'invalid_envelope': 'неверная структура JSON-ответа',
+            'invalid_item': 'повреждены данные описания',
+            'no_usable_result': 'пригодные описания в ответе не найдены',
+            'inconsistent_completeness': 'противоречивый признак полноты',
+            'invalid_response': 'некорректный тип ответа модели',
+            'request_failed': 'сбой запроса к модели',
+            'size_rejected': 'размер запроса отклонён провайдером',
             'other': 'причину определить не удалось'}.get(kind, 'причину определить не удалось')
+
+
+def describe_parse_failure(parse_result: Any) -> str:
+    """Best safe Russian explanation of why a ParseResult failed."""
+    if parse_result is None:
+        return 'причину определить не удалось'
+    error = str(getattr(parse_result, 'error', None) or '')
+    attempts = getattr(parse_result, 'attempts', ()) or ()
+    last = attempts[-1] if attempts else None
+    if error in ('request_failed', 'size_rejected', 'other', '') and last is not None:
+        failure_kind = getattr(last, 'failure_kind', None)
+        if isinstance(failure_kind, str) and failure_kind and failure_kind != 'other':
+            return describe_failure(failure_kind)
+    label = describe_failure(error) if error else 'причину определить не удалось'
+    detail = getattr(last, 'issue_detail', None) if last is not None else None
+    if isinstance(detail, str) and detail and error in (
+            'invalid_json', 'invalid_envelope', 'invalid_item', 'invalid_response'):
+        return f'{label}: {detail}'
+    return label
+
+
+_KNOWN_CODE_LABELS: dict[str, str] = {
+    'api_key_missing': 'не найден или не разблокирован ключ API',
+    'provider_key_unavailable': 'не найден или не разблокирован ключ провайдера',
+    'invalid_provider_endpoint': 'некорректный адрес провайдера',
+    'provider_or_model_unavailable': 'не выбран провайдер или модель',
+    'unsupported_provider': 'неподдерживаемый провайдер',
+    'model_missing': 'не выбрана модель',
+    'invalid_vision_reserve': 'некорректные настройки резервной Vision-модели',
+    'invalid_image_limit': 'некорректный лимит изображений модели',
+    'offline_cache_unavailable': 'подходящий офлайн-кэш не найден',
+    'multiple_description_disabled': 'многодокументный режим отключён',
+}
+
+
+def safe_exception_reason(exc: BaseException) -> str:
+    """Short, secret-free diagnostic label for logs/UI (never exception text or HTTP bodies)."""
+    kind = classify_exception(exc)
+    if kind != 'other':
+        return describe_failure(kind)
+    raw = exc.args[0] if len(exc.args) == 1 and isinstance(exc.args[0], str) else ''
+    if raw in _KNOWN_CODE_LABELS:
+        return _KNOWN_CODE_LABELS[raw]
+    if isinstance(exc, FileNotFoundError):
+        return 'файл не найден'
+    if isinstance(exc, PermissionError):
+        return 'нет доступа к файлу'
+    if isinstance(exc, OSError):
+        return f'ошибка файла ({type(exc).__name__})'
+    return type(exc).__name__
+

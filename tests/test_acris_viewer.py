@@ -41,8 +41,10 @@ WARM_URL = ("https://a836-acris.nyc.gov/DS/DocumentSearch/"
 @pytest.fixture(autouse=True)
 def _clear_fast_ok_cache():
     acris_viewer._OK_POINT_CACHE.clear()
+    acris_viewer.reset_rate_limit_cooldown()
     yield
     acris_viewer._OK_POINT_CACHE.clear()
+    acris_viewer.reset_rate_limit_cooldown()
 
 
 def test_looks_like_viewer_and_dialog():
@@ -487,3 +489,459 @@ def test_fast_ok_miss_is_rescued_by_one_dialog_capture_and_recalibrated(tmp_path
     point = acris_viewer._cached_ok_point(
         _window(), (0, 0, 1600, 900), (425, 103))
     assert point == (296, 204)
+
+
+def test_pick_window_and_url_open_use_preferred_browser(tmp_path, monkeypatch):
+    chrome = browser_save.BrowserWindow(1, "ACRIS", "chrome.exe", r"C:\Chrome\chrome.exe")
+    edge = browser_save.BrowserWindow(2, "Edge", "msedge.exe", r"C:\Edge\msedge.exe")
+    prev = browser_save.get_preferred_browser()
+    opened: list[str] = []
+    try:
+        browser_save.set_preferred_browser("edge")
+        assert acris_viewer._pick_window(lambda: [chrome, edge], lambda: 1) == edge
+
+        monkeypatch.setattr(browser_save, "open_url", lambda url: opened.append(url) or True)
+        clock = _Clock()
+        with pytest.raises(rcclerk.ManualStepNeeded):
+            acris_viewer.download_pdf_via_viewer(
+                "https://example.invalid/vtu", tmp_path / "out.pdf",
+                downloads_dir=tmp_path,
+                windows_fn=lambda: [edge],
+                active_fn=lambda: 2,
+                focus_fn=lambda _h: True,
+                capture_rows_fn=lambda _h: [],
+                sleep=clock.sleep, monotonic=clock.monotonic,
+                viewer_wait_sec=0.2, poll_sec=0.1,
+            )
+        assert opened == ["https://example.invalid/vtu"]
+    finally:
+        browser_save.set_preferred_browser(prev)
+        browser_save.reset_auto_browser_pin()
+
+
+def test_acris_viewer_confirms_chrome_ask_where_to_save_dialog(tmp_path, monkeypatch):
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    target = tmp_path / "out" / "OUR LOT 53 NEW.pdf"
+    clock = _Clock()
+    clicks: list[tuple[int, int]] = []
+    state = {"dialog": False, "save_as": False}
+
+    def capture(_handle):
+        return DIALOG_ROWS if state["dialog"] else READY_ROWS
+
+    def click(_handle, x, y):
+        clicks.append((x, y))
+        if len(clicks) == 1:
+            state["dialog"] = True
+        else:
+            # Instead of immediately writing the PDF, Chrome opens "Сохранение".
+            state["save_as"] = True
+        return True
+
+    monkeypatch.setattr(browser_save, "available", lambda: True)
+
+    def fake_confirm(handle, *, seen_dialogs=None, **_kwargs):
+        assert handle == 7
+        if not state["save_as"]:
+            return ""
+        state["save_as"] = False
+        (downloads / "DocumentImageView.pdf").write_bytes(b"%PDF-1.4 confirmed")
+        return "confirmed"
+
+    monkeypatch.setattr(browser_save, "confirm_open_save_dialog", fake_confirm)
+    saved, rung = acris_viewer.download_pdf_via_viewer(
+        "https://a836-acris.nyc.gov/DS/DocumentSearch/DocumentImageView?doc_id=2024101000085001",
+        target,
+        downloads_dir=downloads,
+        open_browser=lambda _u: None,
+        windows_fn=lambda: [_window()],
+        active_fn=lambda: 7,
+        bounds_fn=lambda _h: (0, 0, 1600, 900),
+        capture_rows_fn=capture,
+        click_fn=click,
+        focus_fn=lambda _h: True,
+        sleep=clock.sleep, monotonic=clock.monotonic,
+        viewer_wait_sec=5, dialog_wait_sec=5, download_wait_sec=5, poll_sec=0.1,
+    )
+    assert (saved, rung) == (target, "browser")
+    assert target.read_bytes() == b"%PDF-1.4 confirmed"
+
+
+def test_looks_like_viewer_recognizes_russian_translation_and_429_variants():
+    ru_rows = [
+        ScreenText("ИДЕНТИФИКАТОР ДОКУМЕНТА:", (40, 180, 220, 195)),
+        ScreenText("2023120800648030", (80, 196, 200, 210)),
+    ]
+    assert acris_viewer.looks_like_viewer(ru_rows)
+    assert acris_viewer._is_rate_limit_error(
+        acris_viewer.http_error_text(READY_ROWS + [ScreenText("HTTP 429 Too Many Requests", (20, 280, 220, 300))])
+    )
+    assert acris_viewer._is_rate_limit_error(
+        acris_viewer.http_error_text(READY_ROWS + [ScreenText("429 Too Many Requests", (20, 280, 220, 300))])
+    )
+    assert acris_viewer._is_rate_limit_error(
+        acris_viewer.http_error_text(READY_ROWS + [ScreenText("Too Many Requests", (20, 280, 200, 300))])
+    )
+    assert acris_viewer._is_rate_limit_error(
+        acris_viewer.http_error_text(READY_ROWS + [ScreenText("HTTP429TooManyRequestsNYC", (20, 280, 260, 300))])
+    )
+    # Обычное число 429 в адресе/документе не является HTTP-ошибкой.
+    assert acris_viewer.http_error_text([ScreenText("429 MAIN STREET", (0, 0, 120, 20))]) is None
+    acris_viewer._set_rate_limit_cooldown(10.0)
+    assert acris_viewer._rate_limit_remaining() > 0.0
+    acris_viewer.reset_rate_limit_cooldown()
+    assert acris_viewer._rate_limit_remaining() == 0.0
+
+
+def test_wait_healthy_survives_ocr_blink_on_429_and_recovers_after_cooldown(tmp_path):
+    """Регрессия [14:09:00]->[14:09:15]: 1-й кадр 429, 2-й OCR моргнул, 3-й снова 429.
+    Программа НЕ должна нажимать Save на битой странице — должна выждать охлаждение,
+    перезагрузить вкладку (F5) без новых вкладок и затем скачать PDF."""
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    target = tmp_path / "out" / "LOT 7 NEW.pdf"
+    clock = _Clock()
+    opened: list[str] = []
+    reloads: list[int] = []
+    clicks: list[tuple[int, int]] = []
+    state = {"reloaded": False, "dialog": False, "probe_n": 0}
+    err_429 = READY_ROWS + [ScreenText("HTTP 429 Too Many Requests", (20, 290, 220, 310))]
+
+    def capture(_handle):
+        if not state["reloaded"]:
+            state["probe_n"] += 1
+            # Кадр 1: 429, Кадр 2: OCR моргнул, Кадр 3: снова 429
+            return READY_ROWS if state["probe_n"] == 2 else err_429
+        return DIALOG_ROWS if state["dialog"] else READY_ROWS
+
+    def reload_tab(hwnd):
+        reloads.append(hwnd)
+        state["reloaded"] = True
+        return True
+
+    def click(_handle, x, y):
+        assert state["reloaded"] is True  # На битой странице кликов Save быть не должно!
+        clicks.append((x, y))
+        if len(clicks) == 1:
+            state["dialog"] = True
+        else:
+            (downloads / "doc.pdf").write_bytes(b"%PDF-1.4 ok after 429")
+        return True
+
+    saved, rung = acris_viewer.download_pdf_via_viewer(
+        DOC_URL, target,
+        downloads_dir=downloads,
+        warmup_url=WARM_URL,
+        open_browser=opened.append,
+        windows_fn=lambda: [_window()],
+        active_fn=lambda: 7,
+        bounds_fn=lambda _h: (0, 0, 1600, 900),
+        capture_rows_fn=capture,
+        click_fn=click,
+        focus_fn=lambda _h: True,
+        reload_fn=reload_tab,
+        sleep=clock.sleep, monotonic=clock.monotonic,
+        viewer_wait_sec=20, dialog_wait_sec=5, download_wait_sec=5,
+        rate_limit_cooldown_sec=3.0, max_rate_limit_retries=1, poll_sec=0.1,
+    )
+    assert (saved, rung) == (target, "browser")
+    assert target.read_bytes() == b"%PDF-1.4 ok after 429"
+    # Открывали только 1 раз (warmup_url НЕ дёргался), повтор — через reload_fn (F5)
+    assert opened == [DOC_URL]
+    assert reloads == [7]
+    assert clock.now >= 3.0
+
+
+def test_http_429_after_ok_at_pdf_deadline_skips_ui_doctor_cools_down_and_retries(tmp_path):
+    """Регрессия [14:04:44]->[14:05:31]: HTTP 429 появляется на экране после OK перед таймаутом.
+    Не вызываем ИИ-доктора для повторного Save/OK, ждём охлаждение, обновляем вкладку и качаем."""
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    target = tmp_path / "out" / "OUR LOT 8 NEW.pdf"
+    clock = _Clock()
+    doctor_calls: list[str] = []
+    reloads: list[int] = []
+    clicks: list[tuple[int, int]] = []
+    state = {"attempt": 1, "dialog": False, "ok_clicked": False}
+    err_429 = READY_ROWS + [ScreenText("HTTP 429 Too Many Requests", (20, 290, 220, 310))]
+
+    def capture(_handle):
+        if state["attempt"] == 1 and state["ok_clicked"]:
+            return err_429
+        return DIALOG_ROWS if state["dialog"] else READY_ROWS
+
+    def reload_tab(hwnd):
+        reloads.append(hwnd)
+        state["attempt"] = 2
+        state["dialog"] = False
+        state["ok_clicked"] = False
+        return True
+
+    def click(_handle, x, y):
+        clicks.append((x, y))
+        if not state["dialog"]:
+            state["dialog"] = True
+        else:
+            state["ok_clicked"] = True
+            if state["attempt"] == 2:
+                (downloads / "2023120800648030.pdf").write_bytes(b"%PDF-1.4 rescued 429")
+        return True
+
+    saved, rung = acris_viewer.download_pdf_via_viewer(
+        DOC_URL, target,
+        downloads_dir=downloads,
+        open_browser=lambda _u: None,
+        windows_fn=lambda: [_window()],
+        active_fn=lambda: 7,
+        bounds_fn=lambda _h: (0, 0, 1600, 900),
+        capture_rows_fn=capture,
+        click_fn=click,
+        focus_fn=lambda _h: True,
+        reload_fn=reload_tab,
+        sleep=clock.sleep, monotonic=clock.monotonic,
+        viewer_wait_sec=5, dialog_wait_sec=5, download_wait_sec=0.5,
+        rate_limit_cooldown_sec=4.0, max_rate_limit_retries=1, poll_sec=0.1,
+        ui_doctor=lambda **kw: doctor_calls.append(kw.get("symptom", "")),
+    )
+    assert (saved, rung) == (target, "browser")
+    assert target.read_bytes() == b"%PDF-1.4 rescued 429"
+    assert doctor_calls == []
+    assert reloads == [7]
+
+
+def test_http_429_persistent_after_retry_reports_rate_limit_not_timeout(tmp_path):
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    clock = _Clock()
+    doctor_calls = []
+    err_429 = READY_ROWS + [ScreenText("HTTP 429 Too Many Requests", (20, 290, 220, 310))]
+
+    with pytest.raises(rcclerk.ManualStepNeeded) as caught:
+        acris_viewer.download_pdf_via_viewer(
+            DOC_URL, tmp_path / "x.pdf",
+            downloads_dir=downloads,
+            warmup_url=WARM_URL,
+            open_browser=lambda _u: None,
+            windows_fn=lambda: [_window()],
+            active_fn=lambda: 7,
+            bounds_fn=lambda _h: (0, 0, 1600, 900),
+            capture_rows_fn=lambda _h: err_429,
+            click_fn=lambda _h, _x, _y: True,
+            focus_fn=lambda _h: True,
+            reload_fn=lambda _h: True,
+            sleep=clock.sleep, monotonic=clock.monotonic,
+            viewer_wait_sec=5, dialog_wait_sec=5, download_wait_sec=1,
+            rate_limit_cooldown_sec=2.0, max_rate_limit_retries=1, poll_sec=0.1,
+            ui_doctor=lambda **kw: doctor_calls.append(kw),
+        )
+    msg = str(caught.value)
+    assert "429" in msg and "Подождите" in msg
+    assert "VPN" in msg
+    assert "0 документов" in msg
+    assert "Block/Lot" not in msg
+    assert doctor_calls == []
+
+
+def test_rate_limit_streak_escalates_cooldown_and_resets_on_success():
+    acris_viewer.reset_rate_limit_cooldown()
+    assert acris_viewer._current_rate_limit_streak() == 0
+    assert acris_viewer._bump_rate_limit_streak() == 1
+    assert acris_viewer._bump_rate_limit_streak() == 2
+    acris_viewer._set_rate_limit_cooldown(30.0 * min(3, acris_viewer._current_rate_limit_streak()))
+    assert acris_viewer._rate_limit_remaining() > 35.0
+    acris_viewer._clear_rate_limit_streak()
+    assert acris_viewer._current_rate_limit_streak() == 0
+    acris_viewer.reset_rate_limit_cooldown()
+
+
+def test_wait_healthy_does_not_click_save_when_429_frame_blanks_out(tmp_path):
+    """Живой сбой [19:02:13]->[19:02:34] / [19:07:58]: 1-й кадр показал HTTP 429,
+    затем фрейм VTU побелел (тулбар без текста ошибки). Раньше wait_healthy
+    обнулял ошибку через 3 кадра и жал Save->OK, вызывая потом ИИ-доктора.
+    Теперь программа сразу прерывает wait_healthy, не нажимает Save и не жжёт ИИ-доктора."""
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    clock = _Clock()
+    clicks: list[tuple[int, int]] = []
+    doctor_calls: list[dict] = []
+    state = {"probe_n": 0}
+    err_429 = READY_ROWS + [ScreenText("HTTP429TooManyRequests", (20, 290, 240, 310))]
+
+    def capture(_handle):
+        state["probe_n"] += 1
+        # На каждой попытке: только 1-й кадр с 429, остальные 10 кадров — белый лист (READY_ROWS)
+        return err_429 if state["probe_n"] in (1, 10) else READY_ROWS
+
+    def reload_tab(_hwnd):
+        state["probe_n"] = 9  # после F5 следующий кадр (10) снова 429
+        return True
+
+    with pytest.raises(rcclerk.ManualStepNeeded) as caught:
+        acris_viewer.download_pdf_via_viewer(
+            DOC_URL, tmp_path / "out.pdf",
+            downloads_dir=downloads,
+            open_browser=lambda _u: None,
+            windows_fn=lambda: [_window()],
+            active_fn=lambda: 7,
+            bounds_fn=lambda _h: (0, 0, 1600, 900),
+            capture_rows_fn=capture,
+            click_fn=lambda _h, x, y: clicks.append((x, y)) or True,
+            focus_fn=lambda _h: True,
+            reload_fn=reload_tab,
+            sleep=clock.sleep, monotonic=clock.monotonic,
+            viewer_wait_sec=20, dialog_wait_sec=5, download_wait_sec=5,
+            rate_limit_cooldown_sec=2.0, max_rate_limit_retries=1, poll_sec=0.1,
+            ui_doctor=lambda **kw: doctor_calls.append(kw),
+        )
+    assert clicks == []
+    assert doctor_calls == []
+    assert "429" in str(caught.value)
+    assert "VPN" in str(caught.value)
+
+
+def test_large_145_page_document_scales_wait_and_waits_for_crdownload(tmp_path):
+    """Большие документы (145 стр. как 2023120800648030):
+    1) по надписи «of 145» увеличивается лимит ожидания (> 45 с);
+    2) если к концу ожидания браузер ещё качает .crdownload, загрузка дожидается окончания."""
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    target = tmp_path / "out" / "LOT 7 NEW.pdf"
+    clock = _Clock()
+    large_rows = [
+        ScreenText("DOCUMENT ID:", (127, 48, 225, 63)),
+        ScreenText("2023120800648030", (117, 62, 235, 79)),
+        ScreenText("of 145", (122, 95, 165, 113)),
+        ScreenText("73%", (256, 94, 291, 113)),
+    ]
+    large_dialog = large_rows + [
+        ScreenText("Save", (128, 130, 169, 150)),
+        ScreenText("Cancel", (152, 194, 207, 214)),
+        ScreenText("OK", (242, 194, 270, 214)),
+    ]
+    state = {"dialog": False, "ok": False, "finalized": False}
+    logs: list[str] = []
+
+    def capture(_handle):
+        return large_dialog if state["dialog"] else large_rows
+
+    def click(_handle, _x, _y):
+        if not state["dialog"]:
+            state["dialog"] = True
+        else:
+            state["ok"] = True
+            # Браузер начал качать большой файл во временный .crdownload
+            (downloads / "Unconfirmed.crdownload").write_bytes(b"partial")
+        return True
+
+    def fake_sleep(sec):
+        clock.sleep(sec)
+        # Файл догружается после 120-й секунды (сильно позже стандартных 45 с!)
+        if state["ok"] and not state["finalized"] and clock.now >= 120.0:
+            state["finalized"] = True
+            (downloads / "Unconfirmed.crdownload").unlink(missing_ok=True)
+            (downloads / "2023120800648030.pdf").write_bytes(b"%PDF-1.4 145pages")
+
+    assert acris_viewer.viewer_page_count(large_rows) == 145
+    saved, rung = acris_viewer.download_pdf_via_viewer(
+        DOC_URL, target,
+        downloads_dir=downloads,
+        open_browser=lambda _u: None,
+        windows_fn=lambda: [_window()],
+        active_fn=lambda: 7,
+        bounds_fn=lambda _h: (0, 0, 1600, 900),
+        capture_rows_fn=capture,
+        click_fn=click,
+        focus_fn=lambda _h: True,
+        sleep=fake_sleep, monotonic=clock.monotonic,
+        progress=logs.append,
+        viewer_wait_sec=5, dialog_wait_sec=5, download_wait_sec=45.0, poll_sec=1.0,
+    )
+    assert (saved, rung) == (target, "browser")
+    assert target.read_bytes() == b"%PDF-1.4 145pages"
+    assert any("145 стр." in line for line in logs)
+    assert clock.now >= 120.0
+
+
+def test_crdownload_extends_short_deadline_until_finished(tmp_path):
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    target = tmp_path / "out" / "OUR LOT 8 NEW.pdf"
+    clock = _Clock()
+    state = {"dialog": False, "ok": False, "done": False}
+    logs: list[str] = []
+
+    def capture(_handle):
+        return DIALOG_ROWS if state["dialog"] else READY_ROWS
+
+    def click(_handle, _x, _y):
+        if not state["dialog"]:
+            state["dialog"] = True
+        else:
+            state["ok"] = True
+            (downloads / "doc.pdf.crdownload").write_bytes(b"loading")
+        return True
+
+    def fake_sleep(sec):
+        clock.sleep(sec)
+        # Загрузилось на 4-й секунде при коротком deadline=1.0 с
+        if state["ok"] and not state["done"] and clock.now >= 4.0:
+            state["done"] = True
+            (downloads / "doc.pdf.crdownload").unlink(missing_ok=True)
+            (downloads / "doc.pdf").write_bytes(b"%PDF-1.4 slow")
+
+    saved, _ = acris_viewer.download_pdf_via_viewer(
+        DOC_URL, target,
+        downloads_dir=downloads,
+        open_browser=lambda _u: None,
+        windows_fn=lambda: [_window()],
+        active_fn=lambda: 7,
+        bounds_fn=lambda _h: (0, 0, 1600, 900),
+        capture_rows_fn=capture,
+        click_fn=click,
+        focus_fn=lambda _h: True,
+        sleep=fake_sleep, monotonic=clock.monotonic,
+        progress=logs.append,
+        viewer_wait_sec=5, dialog_wait_sec=5, download_wait_sec=1.0, poll_sec=0.25,
+    )
+    assert saved.read_bytes() == b"%PDF-1.4 slow"
+    assert any("докачивает PDF" in line for line in logs)
+
+
+def test_manual_step_needed_tags_reason_codes(tmp_path):
+    clock = _Clock()
+    with pytest.raises(rcclerk.ManualStepNeeded) as caught_429:
+        acris_viewer.download_pdf_via_viewer(
+            DOC_URL, tmp_path / "x.pdf",
+            downloads_dir=tmp_path,
+            open_browser=lambda _u: None,
+            windows_fn=lambda: [_window()],
+            active_fn=lambda: 7,
+            bounds_fn=lambda _h: (0, 0, 1600, 900),
+            capture_rows_fn=lambda _h: [ScreenText("HTTP 429 Too Many Requests", (40, 40, 400, 65))],
+            click_fn=lambda _h, _x, _y: True,
+            focus_fn=lambda _h: True,
+            sleep=clock.sleep, monotonic=clock.monotonic,
+            viewer_wait_sec=2, poll_sec=0.5,
+        )
+    assert caught_429.value.reason == "rate_limit"
+
+    with pytest.raises(rcclerk.ManualStepNeeded) as caught_405:
+        acris_viewer.download_pdf_via_viewer(
+            DOC_URL, tmp_path / "y.pdf",
+            downloads_dir=tmp_path,
+            open_browser=lambda _u: None,
+            windows_fn=lambda: [_window()],
+            active_fn=lambda: 7,
+            bounds_fn=lambda _h: (0, 0, 1600, 900),
+            capture_rows_fn=lambda _h: [ScreenText("HTTP ERROR 405", (40, 40, 300, 65))],
+            click_fn=lambda _h, _x, _y: True,
+            focus_fn=lambda _h: True,
+            sleep=clock.sleep, monotonic=clock.monotonic,
+            viewer_wait_sec=2, poll_sec=0.5,
+        )
+    assert caught_405.value.reason == "http_error"
+
+
+
+

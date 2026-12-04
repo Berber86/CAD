@@ -21,12 +21,20 @@ class _Var:
 
     def __init__(self, value=None):
         self._value = value
+        self._traces = []
 
     def get(self):
         return self._value
 
     def set(self, value):
         self._value = value
+        for cb in list(self._traces):
+            cb()
+
+    def trace_add(self, mode, callback):
+        if mode == "write" and callable(callback):
+            self._traces.append(callback)
+        return f"trace-{len(self._traces)}"
 
 
 # CustomTkinter разрешает прозрачность только для отдельных цветовых параметров.
@@ -129,6 +137,18 @@ class _Widget:
 
     def delete(self, *args, **kwargs):
         self._value = ""
+        return None
+
+    def see(self, index):
+        if not hasattr(self, "_scroll_calls"):
+            self._scroll_calls = []
+        self._scroll_calls.append(("see", index))
+        return None
+
+    def yview_moveto(self, fraction):
+        if not hasattr(self, "_scroll_calls"):
+            self._scroll_calls = []
+        self._scroll_calls.append(("yview_moveto", float(fraction)))
         return None
 
     def after(self, *args, **kwargs):
@@ -496,6 +516,11 @@ def gui(monkeypatch, tmp_path):
     # черновика проверяем отдельно, восстанавливая метод в соответствующих тестах.
     gui_module._real_print_draft_plans = gui_module.SurveyApp._print_draft_plans
     monkeypatch.setattr(gui_module.SurveyApp, "_print_draft_plans", lambda self: [])
+    # Первоочередная COM-проверка запущенного AutoCAD проверяется отдельно в
+    # tests/test_autocad_preflight.py; остальные оффлайн-тесты не зависят от того,
+    # открыт ли AutoCAD на тестовой машине.
+    gui_module._real_check_autocad_available = gui_module.check_autocad_available
+    monkeypatch.setattr(gui_module, "check_autocad_available", lambda **_kw: None)
 
     # В старых тестах выбор роли эмулируется текстовым переключателем; тесты
     # самого диалога и независимости ролей задают явный ответ отдельно.
@@ -6188,6 +6213,47 @@ def test_job_queue_draw_phase_saves_dwg_and_closes_document(gui, tmp_path):
     assert app._job_runner_active is False
 
 
+def test_job_queue_skips_autocad_when_zero_contours_and_closes_leaked_doc(gui, tmp_path, monkeypatch):
+    from multiple_description_drawing import SceneResult
+    from multiple_description_handoff import SceneHandoff
+
+    folder = tmp_path / "3889#11 MOSEL LOOP"
+    folder.mkdir()
+    data_dir = folder / "data"
+    data_dir.mkdir()
+    app = gui.SurveyApp()
+    app._data_add_folders([folder])
+    app._job_current = 0
+    app._job_log_sink = []
+    app._job_runner_active = True
+
+    acad_calls = []
+    app._job_new_acad_document = lambda: acad_calls.append(1) or object()
+    # 0 contours from autoflow -> _auto_dwg_context must not open AutoCAD.
+    empty_view = SceneHandoff((), SceneResult((), ()))
+    app._auto_dwg_context = (("11 MOSEL LOOP", "Staten Island", "2882", "52"),
+                             data_dir, ("sig",), empty_view)
+    app._input_incomplete = True
+    app.after = lambda *_a, **_kw: None
+    app._job_after_autoflow(app._job_tasks[0])
+    assert acad_calls == []
+    assert app._job_tasks[0]["status"] == "ошибка"
+    assert "нет пригодных контуров" in app._job_tasks[0]["detail"]
+
+    # When AutoCAD created a document before draw failure, _job_close_task closes it without saving.
+    closed_args = []
+
+    class _LeakDoc:
+        def Close(self, save_changes=True):
+            closed_args.append(save_changes)
+
+    app._job_current = 0
+    app._job_created_doc = _LeakDoc()
+    app._job_fail_task("отрисовка не запустилась")
+    assert closed_args == [False] and app._job_created_doc is None
+
+
+
 def test_data_add_folder_native_multiselect_adds_all(gui, tmp_path, monkeypatch):
     # Нативный диалог Windows возвращает сразу несколько папок (Ctrl/Shift):
     # все попадают в список одним нажатием «Папки…», а следующий диалог
@@ -6301,3 +6367,225 @@ def test_model_test_window_grades_and_stats(gui):
     app._on_close()
     assert page._closed is True
     assert stats._closed is True
+
+
+def test_image_format_toggles_stay_synced_between_step1_and_data_tab(gui, monkeypatch):
+    saved = []
+    monkeypatch.setattr(gui, "save_config", lambda cfg: saved.append(cfg["api"]["vision_output_format"]))
+    app = gui.SurveyApp()
+    assert app._current_vision_format_code() == "auto"
+    assert app.step1_image_format_switch.cget("variable") is app.vision_format_var
+    assert app.data_image_format_switch.cget("variable") is app.vision_format_var
+    app._on_vision_format_changed("PNG")
+    assert app._current_vision_format_code() == "png"
+    assert app.config_data["api"]["vision_output_format"] == "png"
+    assert app.vision_format_var.get() == "PNG"
+    app._on_vision_format_changed("JPEG")
+    assert app._current_vision_format_code() == "jpeg"
+    assert app.config_data["api"]["vision_output_format"] == "jpeg"
+    assert saved == ["png", "jpeg"]
+
+
+def test_preferred_browser_setting_syncs_step0_and_settings_and_persists(gui, tmp_path, monkeypatch):
+    import json
+    import llm_parser
+
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(json.dumps({"deed_intake": {"preferred_browser": "chrome"}}), encoding="utf-8")
+    monkeypatch.setattr(gui, "CONFIG_PATH", cfg_path)
+    monkeypatch.setattr(gui, "load_config", lambda path=cfg_path: llm_parser.load_config(path))
+    prev = gui.browser_save.get_preferred_browser()
+    try:
+        app = gui.SurveyApp()
+        assert gui.browser_save.get_preferred_browser() == "chrome"
+        assert app.preferred_browser_var.get() == "Google Chrome"
+        assert app.step0_browser_menu.cget("variable") is app.preferred_browser_var
+        assert app.preferred_browser_menu.cget("variable") is app.preferred_browser_var
+
+        app.step0_browser_menu.cget("command")("Яндекс Браузер")
+        assert gui.browser_save.get_preferred_browser() == "yandex"
+        assert app.preferred_browser_var.get() == "Яндекс Браузер"
+        assert json.loads(cfg_path.read_text(encoding="utf-8"))["deed_intake"]["preferred_browser"] == "yandex"
+    finally:
+        gui.browser_save.set_preferred_browser(prev)
+        gui.browser_save.reset_auto_browser_pin()
+
+
+def test_page_search_threshold_slider_snaps_persists_and_reaches_runtime(gui):
+    import json
+    import llm_parser
+
+    app = gui.SurveyApp()
+    slider = app.page_search_threshold_slider
+    assert slider.cget("from_") == pytest.approx(0.30)
+    assert slider.cget("to") == pytest.approx(0.95)
+    assert slider.cget("number_of_steps") == 13
+    assert app.page_search_threshold_var.get() == "0.30"
+
+    # Dragging snaps to nearest 0.05 step, updates config_data, and persists locally.
+    slider.cget("command")(0.64999999999)
+    assert app._page_search_threshold == pytest.approx(0.65)
+    assert app.page_search_threshold_var.get() == "0.65"
+    assert app.config_data["multiple_description_search"]["threshold"] == pytest.approx(0.65)
+    local_data = json.loads(gui.LOCAL_CONFIG_PATH.read_text(encoding="utf-8"))
+    assert local_data["multiple_description_search"]["threshold"] == pytest.approx(0.65)
+
+    # Full config build and reload preserve the chosen threshold cleanly.
+    runtime_cfg, *_ = app._build_runtime_config()
+    assert runtime_cfg["multiple_description_search"]["threshold"] == pytest.approx(0.65)
+    reloaded = llm_parser.load_config()
+    assert reloaded["multiple_description_search"]["threshold"] == pytest.approx(0.65)
+
+
+def test_log_windows_append_chronologically_and_scroll_to_end(gui):
+    app = gui.SurveyApp()
+    app.log_mode_var.set(True)
+
+    # Журнал Шага 0: первая строка, затем дозапись — старые остаются вверху,
+    # новые дописываются в конец, прокрутка всегда уходит вниз к последним строкам.
+    app.step0_report_box._scroll_calls = []
+    app._step0_log("первый шаг")
+    first_calls = list(app.step0_report_box._scroll_calls)
+    assert ("see", "end") in first_calls and ("yview_moveto", 1.0) in first_calls
+
+    app.step0_report_box._scroll_calls.clear()
+    insert_calls = []
+    delete_calls = []
+    orig_insert = app.step0_report_box.insert
+    orig_delete = app.step0_report_box.delete
+    app.step0_report_box.insert = lambda idx, txt: (insert_calls.append((idx, txt)), orig_insert(idx, txt))[1]
+    app.step0_report_box.delete = lambda *a: (delete_calls.append(a), orig_delete(*a))[1]
+
+    app._step0_log("второй шаг")
+    app._step0_log("третий шаг")
+
+    # При обычном добавлении строк бокс не стирает весь текст (что раньше сбрасывало
+    # скролл наверх), а дописывает суффикс в "end" и удерживает прокрутку внизу.
+    assert delete_calls == []
+    assert [idx for idx, _ in insert_calls] == ["end", "end"]
+    report_lines = app.step0_report_box.get("1.0", "end").splitlines()
+    assert "первый шаг" in report_lines[0]
+    assert "третий шаг" in report_lines[-1]
+    assert app.step0_report_box._scroll_calls.count(("see", "end")) >= 2
+    assert app.step0_report_box._scroll_calls.count(("yview_moveto", 1.0)) >= 2
+
+    # При переполнении свыше 500 строк старые сверху обрезаются, прокрутка всё равно внизу.
+    app.step0_report_box._scroll_calls.clear()
+    for i in range(505):
+        app._step0_log(f"строка #{i}")
+    trimmed_lines = app.step0_report_box.get("1.0", "end").splitlines()
+    assert len(trimmed_lines) == 500
+    assert "строка #504" in trimmed_lines[-1]
+    assert ("see", "end") in app.step0_report_box._scroll_calls
+    assert ("yview_moveto", 1.0) in app.step0_report_box._scroll_calls
+
+    # Вкладка «Журнал» (правая колонка): прямой хронологический порядок + прокрутка вниз.
+    app.log_box._scroll_calls = []
+    app.result_tab_var.set("🧾 Журнал")
+    app._switch_result_tab()
+    app._log_line("старая запись")
+    app._log_line("свежая запись")
+    log_lines = app.log_box.get("1.0", "end").splitlines()
+    old_idx = next(i for i, ln in enumerate(log_lines) if "старая запись" in ln)
+    new_idx = next(i for i, ln in enumerate(log_lines) if "свежая запись" in ln)
+    assert old_idx < new_idx
+    assert ("see", "end") in app.log_box._scroll_calls
+    assert ("yview_moveto", 1.0) in app.log_box._scroll_calls
+
+
+def test_catch_hang_checkboxes_default_off_synced_and_flush_per_line(gui, tmp_path, monkeypatch):
+    import job_queue
+
+    monkeypatch.chdir(tmp_path)
+    app = gui.SurveyApp()
+
+    # На обеих вкладках («Данные» и «Шаг 0») чекбокс по умолчанию выключен и синхронизирован.
+    assert app.catch_hang_var.get() is False
+    assert "зависание" in app.data_catch_hang_check.cget("text").lower()
+    assert "зависание" in app.step0_catch_hang_check.cget("text").lower()
+    assert app.data_catch_hang_check.cget("variable") is app.catch_hang_var
+    assert app.step0_catch_hang_check.cget("variable") is app.catch_hang_var
+
+    # 1. Когда галочка выключена — в очереди session_log.txt не создаётся на каждую строку.
+    job_off = tmp_path / "100#10 MAIN ST"
+    job_off.mkdir()
+    app._data_add_folders([job_off])
+    app._job_runner_active = True
+    app._job_current = 0
+    app._job_tasks[0]["status"] = "выполняется"
+    app._job_log_sink = []
+    app._job_started_at = "2026-11-30 12:00:00"
+    app._sink_job("очередь", "Старт задачи")
+    app._step0_log("1/3 пробую скачать напрямую…")
+    off_log_path = job_queue.session_log_path(job_off)
+    assert not off_log_path.exists()
+
+    # 2. Когда галочка включена (на Данные или Шаге 0) — файл перезаписывается на каждую новую строку.
+    app.catch_hang_var.set(True)
+    app._on_catch_hang_changed()
+    assert off_log_path.is_file()
+    content_1 = off_log_path.read_text(encoding="utf-8")
+    assert "Старт задачи" in content_1
+    assert "1/3 пробую скачать напрямую…" in content_1
+
+    # Каждая следующая строка тут же перезаписывает файл — включая события из фонового _post
+    # ещё до обработки _drain_events(), без дублирования после _drain_events().
+    app._post("step0_progress", "[12:00:05] открываю NYC Portal…")
+    content_2 = off_log_path.read_text(encoding="utf-8")
+    assert content_2.count("открываю NYC Portal…") == 1
+    app._drain_events()
+    content_3 = off_log_path.read_text(encoding="utf-8")
+    assert content_3.count("открываю NYC Portal…") == 1
+
+    app._log_line("шаг 1: проверяю контур")
+    content_4 = off_log_path.read_text(encoding="utf-8")
+    assert "шаг 1: проверяю контур" in content_4
+
+    # 3. Автономная работа на Шаге 0 (без очереди «Данные»): лог тоже пишется на каждую строку.
+    app._job_log_sink = None
+    app._job_runner_active = False
+    app._job_current = -1
+    app._reset_session()
+    step0_dir = tmp_path / "step0_only"
+    app.step0_folder_var.set(str(step0_dir))
+    app.step0_address_var.set("2721 BATCHELDER ST")
+    app._step0_log("автономный шаг 1")
+    step0_log_path = step0_dir / job_queue.SESSION_LOG_NAME
+    assert step0_log_path.is_file()
+    assert "автономный шаг 1" in step0_log_path.read_text(encoding="utf-8")
+
+    app._step0_log("автономный шаг 2 — зависли тут")
+    step0_text = step0_log_path.read_text(encoding="utf-8")
+    assert "автономный шаг 1" in step0_text
+    assert "автономный шаг 2 — зависли тут" in step0_text
+
+
+def test_step0_forwards_acris_open_mode_from_config(gui, tmp_path, monkeypatch):
+    import json
+    import pathlib
+
+    cfg = json.loads(pathlib.Path("config.json").read_text(encoding="utf-8"))
+    assert cfg["deed_intake"]["acris_open_mode"] == "auto"
+
+    app = gui.SurveyApp()
+    _fill_step0(app, folder=tmp_path)
+    app.step0_borough_var.set("Brooklyn")
+    app.config_data = {"deed_intake": {"acris_open_mode": "list_img"}}
+
+    seen: list[dict] = []
+
+    def fake_collect(**kwargs):
+        seen.append(kwargs)
+        return gui.deed_intake.IntakeOutcome(folder=kwargs["folder"])
+
+    monkeypatch.setattr(gui.deed_intake, "collect_deeds", fake_collect)
+    app._start_step0_intake()
+    _wait_step0(app)
+    assert len(seen) == 1
+    assert seen[0]["acris_open_mode"] == "list_img"
+    app._on_close()
+
+
+
+
+

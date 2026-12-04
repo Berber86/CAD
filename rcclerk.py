@@ -25,11 +25,12 @@
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Iterable, Optional, Sequence
 from urllib.parse import urlencode
 
 #: Адрес сайта (можно переопределить в тестах и настройках).
@@ -47,12 +48,15 @@ KIND_SATISFACTION = "SATISFACTION"
 KIND_OTHER = "OTHER"
 
 #: Русские названия: страницу часто сохраняют с переводом браузера (см. §5 плана).
-DEED_WORDS = ("ПОСТУПОК", "КУПЧ", "АКТ КУПЛИ", "ДАРСТВЕНН", "ЗАВЕЩАНИ", "DEED")
+DEED_WORDS = (
+    "ПОСТУПОК", "КУПЧ", "АКТ КУПЛИ", "ДАРСТВЕНН", "ЗАВЕЩАНИ",
+    "DEED", "DEEDO", "DEEDP", "CORRD",
+)
 MORTGAGE_WORDS = ("ИПОТЕК", "ЗАКЛАДН", "MORTGAGE", "MTGE")
 #: Погашение ипотеки и переуступка — **не** описание участка, хотя в них есть слово «ипотека».
 SATISFACTION_WORDS = (
     "ПОГАШЕН", "ПРЕКРАЩЕН", "РАСПИСК", "SATISFACTION", "DISCHARGE", "RELEASE",
-    "ASSIGNMENT", "ПЕРЕУСТУП", "A/MTG", "A/MTGE",
+    "ASSIGNMENT", "ASST", "ПЕРЕУСТУП", "A/MTG", "A/MTGE",
 )
 
 
@@ -117,10 +121,18 @@ _SERVER_ERROR_MARKERS = (
 class ManualStepNeeded(RcclerkError):
     """Автоматические ступени не сработали: нужен ручной шаг человека."""
 
-    def __init__(self, message: str, url: str = "", *, folder: str | Path | None = None):
+    def __init__(
+        self,
+        message: str,
+        url: str = "",
+        *,
+        folder: str | Path | None = None,
+        reason: str = "",
+    ):
         super().__init__(message)
         self.url = url
         self.folder = Path(folder) if folder is not None else None
+        self.reason = str(reason or "")
 
 
 @dataclass(frozen=True)
@@ -531,18 +543,49 @@ PARTIAL_SUFFIXES = (".crdownload", ".part", ".tmp", ".download")
 
 
 def _default_downloads_dir() -> Path:
-    return Path.home() / "Downloads"
+    import downloads_locator
+
+    return downloads_locator.primary_downloads_dir()
+
+
+_BUILTIN_DEFAULT_DOWNLOADS_DIR = _default_downloads_dir
 
 
 def default_downloads_dir() -> Path:
-    """Папка «Загрузки» текущего пользователя (куда браузер сохраняет файлы)."""
+    """Папка «Загрузки» активного браузера или текущего пользователя."""
     return _default_downloads_dir()
 
 
-def _open_in_browser(url: str) -> None:
-    import webbrowser
+def _iter_dirs(folder: str | Path | Sequence[str | Path]) -> tuple[Path, ...]:
+    if isinstance(folder, (str, Path)):
+        return (Path(folder),)
+    return tuple(Path(item) for item in folder)
 
-    webbrowser.open(url)
+
+def candidate_downloads_dirs(downloads_dir: str | Path | None = None) -> tuple[Path, ...]:
+    """
+    Упорядоченный список папок загрузок: главная + резервные папки других браузеров/профилей.
+
+    Если в тестах передана сторонняя ``downloads_dir`` или подменена ``_default_downloads_dir``,
+    возвращает строго одну указанную папку без выхода в файловую систему ПК.
+    """
+    import downloads_locator
+
+    if _default_downloads_dir is not _BUILTIN_DEFAULT_DOWNLOADS_DIR:
+        return (Path(downloads_dir) if downloads_dir is not None else _default_downloads_dir(),)
+    builtin = _default_downloads_dir()
+    if downloads_dir is not None:
+        given = Path(downloads_dir)
+        if os.path.normcase(str(given)) != os.path.normcase(str(builtin)):
+            return (given,)
+        return downloads_locator.candidate_downloads_dirs(given)
+    return downloads_locator.candidate_downloads_dirs(builtin)
+
+
+def _open_in_browser(url: str) -> None:
+    import browser_save
+
+    browser_save.open_url(url)
 
 
 def _is_pdf_file(path: Path) -> bool:
@@ -553,28 +596,63 @@ def _is_pdf_file(path: Path) -> bool:
         return False
 
 
-def find_new_pdf(folder: str | Path, *, since: float | None = None) -> Optional[Path]:
+def _pdf_snapshot(folder: str | Path | Sequence[str | Path]) -> dict[Path, tuple[int, int]]:
+    """Снимок уже лежащих в папке(ах) PDF: ``resolved_path -> (mtime_ns, size)``."""
+    snapshot: dict[Path, tuple[int, int]] = {}
+    for dir_path in _iter_dirs(folder):
+        try:
+            paths = list(dir_path.glob("*.pdf"))
+        except OSError:
+            continue
+        for path in paths:
+            if path.suffix.lower() in PARTIAL_SUFFIXES:
+                continue
+            try:
+                st = path.stat()
+                snapshot[path.resolve()] = (int(st.st_mtime_ns), int(st.st_size))
+            except OSError:
+                continue
+    return snapshot
+
+
+def find_new_pdf(
+    folder: str | Path | Sequence[str | Path],
+    *,
+    since: float | None = None,
+    ignore_snapshot: dict[Path, tuple[int, int]] | None = None,
+) -> Optional[Path]:
     """
-    Самый свежий готовый PDF в папке, появившийся после ``since`` (время в секундах).
+    Самый свежий готовый PDF в папке (или нескольких папках), появившийся после ``since``.
 
     Недокачанные файлы (``.crdownload`` и подобные) и файлы без сигнатуры ``%PDF-``
     пропускаются: принять недокачанный документ за документ хуже, чем подождать.
     """
     candidates: list[tuple[float, Path]] = []
-    try:
-        paths = list(Path(folder).glob("*.pdf"))
-    except OSError:
-        return None
-    for path in paths:
-        if path.suffix.lower() in PARTIAL_SUFFIXES:
-            continue
+    seen_files: set[str] = set()
+    for dir_path in _iter_dirs(folder):
         try:
-            mtime = path.stat().st_mtime
+            paths = list(dir_path.glob("*.pdf"))
         except OSError:
             continue
-        if since is not None and mtime < since:
-            continue
-        candidates.append((mtime, path))
+        for path in paths:
+            if path.suffix.lower() in PARTIAL_SUFFIXES:
+                continue
+            try:
+                resolved = path.resolve()
+                st = path.stat()
+                mtime = st.st_mtime
+            except OSError:
+                continue
+            key = os.path.normcase(str(resolved))
+            if key in seen_files:
+                continue
+            seen_files.add(key)
+            if ignore_snapshot is not None:
+                if ignore_snapshot.get(resolved) == (int(st.st_mtime_ns), int(st.st_size)):
+                    continue
+            if since is not None and mtime < since:
+                continue
+            candidates.append((mtime, path))
     # Не открываем каждый PDF в папке на каждом опросе: сначала самые свежие,
     # и первая же настоящая сигнатура PDF — ответ. Недействительный свежий
     # файл не мешает проверить следующий по времени.
@@ -582,6 +660,31 @@ def find_new_pdf(folder: str | Path, *, since: float | None = None) -> Optional[
         if _is_pdf_file(path):
             return path
     return None
+
+
+def has_active_download(
+    folder: str | Path | Sequence[str | Path],
+    *,
+    since: float | None = None,
+) -> bool:
+    """True, если в папке(ах) загрузок прямо сейчас докачивается временный файл браузера."""
+    for dir_path in _iter_dirs(folder):
+        try:
+            entries = list(dir_path.iterdir())
+        except OSError:
+            continue
+        for path in entries:
+            if path.suffix.lower() not in PARTIAL_SUFFIXES:
+                continue
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            if since is not None and st.st_mtime < since:
+                continue
+            if path.is_file():
+                return True
+    return False
 
 
 def _drop_our_pending(path: Path, downloads_dir: Path) -> None:
@@ -628,7 +731,7 @@ def _default_failure_shot(folder: Path, endorsement_id: int | str) -> str:
 
 
 def browser_doctor(endorsement_id: int | str, *, folder: str | Path | None = None,
-                   emit=None, windows_fn=None) -> list[str]:
+                   emit=None, windows_fn=None, target_handle: int | None = None) -> list[str]:
     """«Доктор» браузера: вслух фиксирует, что реально видит автоматика.
 
     Живой прогон 25.11.2026: четыре документа подряд не скачались, а журнал
@@ -655,6 +758,9 @@ def browser_doctor(endorsement_id: int | str, *, folder: str | Path | None = Non
     except Exception:  # noqa: BLE001
         note("доктор: не удалось перечислить окна браузера")
         return lines
+    preferred = browser_save.get_preferred_browser()
+    if preferred != "auto":
+        note(f"доктор: приоритетный браузер — {browser_save.preferred_browser_label(preferred)}")
     browsers = [
         window for window in windows
         if browser_save.is_supported_browser(window.executable, window.image_path)
@@ -668,16 +774,27 @@ def browser_doctor(endorsement_id: int | str, *, folder: str | Path | None = Non
             verdict = "заголовок опознан как загруженный PDF"
         elif browser_save.looks_like_cloudflare_page(window.title):
             verdict = "идёт проверка Cloudflare — отметьте «я не робот» прямо в этой вкладке"
+        elif browser_save.looks_like_loading_viewer(window.title):
+            verdict = "просмотрщик PDF ещё загружается (заголовок пока как URL, ждём «viewer»)"
         else:
             verdict = "заголовок не похож на PDF"
+        if preferred != "auto" and not browser_save.matches_browser(window, preferred):
+            verdict += " (пропущено: выбран другой приоритетный браузер)"
         note(f"доктор: окно [{window.executable}] «{window.title}» — {verdict}")
     if folder is not None:
         try:
             import acris_viewer
             from nyc_portal import _save_window_capture, _screen_ocr_region
 
-            window = acris_viewer._pick_window(  # noqa: SLF001 - общий выбор окна браузера
-                browser_save.list_windows, browser_save.active_window_handle)
+            window = None
+            if target_handle is not None:
+                window = next(
+                    (item for item in browsers if int(item.handle) == int(target_handle)),
+                    None,
+                )
+            if window is None:
+                window = acris_viewer._pick_window(  # noqa: SLF001 - общий выбор окна браузера
+                    browser_save.list_windows, browser_save.active_window_handle)
             if window is not None:
                 from datetime import datetime
 
@@ -686,6 +803,15 @@ def browser_doctor(endorsement_id: int | str, *, folder: str | Path | None = Non
                     f"{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")
                 _save_window_capture(window.handle, shot)
                 note(f"доктор: снимок окна браузера: {shot}")
+                try:
+                    from PIL import Image
+
+                    with Image.open(shot) as shot_img:
+                        adobe_pt = browser_save.find_adobe_download_point(shot_img)
+                    if adobe_pt is not None:
+                        note(f"доктор: активен просмотрщик Adobe Acrobat (кнопка скачивания ↓ на {adobe_pt})")
+                except Exception:  # noqa: BLE001 - диагностика необязательна
+                    pass
                 try:
                     rows = _screen_ocr_region(shot, (0.0, 0.0, 1.0, 1.0))
                     texts = [row.text.strip() for row in rows if row.text.strip()]
@@ -714,6 +840,7 @@ def download_with_fallback(
     fail_dir: str | Path | None = None,
     shot_fn=None,
     prompt_operator=None,
+    ui_doctor=None,
 ) -> tuple[Path, str]:
     """
     Скачивает документ, спускаясь по лестнице: прямо → браузер → человек.
@@ -767,7 +894,9 @@ def download_with_fallback(
             step("прямое скачивание закрыто проверкой Cloudflare — открываю браузер")
             break
 
-    folder = Path(downloads_dir) if downloads_dir is not None else _default_downloads_dir()
+    watch_dirs = candidate_downloads_dirs(downloads_dir)
+    folder = watch_dirs[0]
+    extra_dirs_note = f" (а также: {', '.join(str(p) for p in watch_dirs[1:])})" if len(watch_dirs) > 1 else ""
     open_it = open_browser or _open_in_browser
     # Запоминаем существующие окна до открытия URL: даже если в другом браузерном
     # окне уже открыт PDF, не будем посылать ему Ctrl+S вместо новой вкладки.
@@ -777,7 +906,10 @@ def download_with_fallback(
             prepare_save(endorsement_id)
         except Exception:  # noqa: BLE001 - безопасность важнее необязательной автоматики
             pass
-    # Небольшой запас: время файла может оказаться чуть раньше времени открытия.
+    # Небольшой запас: время файла может оказаться чуть раньше времени открытия,
+    # но файлы, уже лежавшие в «Загрузках» до открытия текущей ссылки, не берём
+    # повторно (например RCC-*.pdf от предыдущего документа в той же серии).
+    seen_before = _pdf_snapshot(watch_dirs)
     since = time.time() - 1.0
     try:
         open_it(url)
@@ -794,14 +926,23 @@ def download_with_fallback(
         f"пока проверка идёт, автоматика вкладку не трогает"
     )
 
+    def _cleanup_save() -> None:
+        cleanup_fn = getattr(auto_save, "cleanup", None)
+        if callable(cleanup_fn):
+            try:
+                cleanup_fn(endorsement_id)
+            except Exception:  # noqa: BLE001 - очистка не должна ломать ручной шаг/остановку
+                pass
+
     def wait_wave(seconds: float) -> Optional[tuple[Path, str]]:
         deadline = time.monotonic() + max(0.0, float(seconds))
         while True:
             check_stop()
-            found = find_new_pdf(folder, since=since)
+            found = find_new_pdf(watch_dirs, since=since, ignore_snapshot=seen_before)
             if found is not None:
                 shutil.copyfile(found, target)
-                _drop_our_pending(found, folder)
+                _drop_our_pending(found, found.parent)
+                _cleanup_save()
                 step(f"файл взят из загрузок: {found.name}")
                 return target, "browser"
             if auto_save is not None:
@@ -812,44 +953,170 @@ def download_with_fallback(
                     saved = None
                 if saved is not None and Path(saved).is_file():
                     shutil.copyfile(saved, target)
-                    _drop_our_pending(Path(saved), folder)
+                    _drop_our_pending(Path(saved), Path(saved).parent)
+                    _cleanup_save()
                     step("PDF сохранён через Ctrl+S в окне браузера")
                     return target, "browser"
             if time.monotonic() >= deadline:
                 return None
             time.sleep(max(0.05, float(poll)))
 
-    result = wait_wave(watch_timeout)
-    if result is not None:
-        return result
-    doctor_note = ""
-    if prompt_operator is not None:
-        # Вторая волна: сначала «доктор» вслух говорит, что видит автоматика
-        # (окна, заголовки, снимок, OCR экрана), затем ждём ещё — человек
-        # успевает пройти капчу, а просмотрщик с незнакомым заголовком
-        # получает слепую попытку Ctrl+S от хука.
-        second = min(float(watch_timeout), 60.0)
-        step(f"первая волна ({int(watch_timeout)} с) пуста — зову «доктора» браузера "
-             f"и жду ещё {int(second)} с")
+    def _hook_shows_loading_viewer() -> bool:
+        if auto_save is None:
+            return False
+        state_fn = getattr(auto_save, "state", None)
+        if callable(state_fn):
+            try:
+                if "ещё загружается просмотрщик PDF" in str(state_fn(endorsement_id) or ""):
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
         try:
-            prompt_operator(endorsement_id)
-        except Exception:  # noqa: BLE001 - диагностика не ломает ожидание
+            import browser_save
+
+            handle_fn = getattr(auto_save, "window_handle", None)
+            if callable(handle_fn):
+                hwnd = handle_fn(endorsement_id)
+                if hwnd is not None and browser_save.available():
+                    win = next(
+                        (w for w in browser_save.list_windows() if int(w.handle) == int(hwnd)),
+                        None,
+                    )
+                    if win is not None and browser_save.looks_like_loading_viewer(win.title):
+                        return True
+        except Exception:  # noqa: BLE001
             pass
-        if auto_save is not None:
-            state_fn = getattr(auto_save, "state", None)
-            if callable(state_fn):
-                try:
-                    doctor_note = f" Автоматика браузера докладывает: {state_fn(endorsement_id)}."
-                    step(doctor_note.strip())
-                except Exception:  # noqa: BLE001
-                    doctor_note = ""
-        result = wait_wave(second)
+        return False
+
+    try:
+        result = wait_wave(watch_timeout)
         if result is not None:
             return result
+        loading_grace = min(25.0, float(watch_timeout) * 0.6)
+        if loading_grace > 0.0 and _hook_shows_loading_viewer():
+            step(
+                f"просмотрщик в браузере ещё догружается — жду до "
+                f"{int(round(loading_grace))} с перед вызовом доктора…"
+            )
+            result = wait_wave(loading_grace)
+            if result is not None:
+                return result
+        doctor_note = ""
+        shot_dir = Path(fail_dir) if fail_dir is not None else target.parent
+        if prompt_operator is not None or ui_doctor is not None:
+            # Вторая волна: сначала «доктор» вслух говорит, что видит автоматика
+            # (окна, заголовки, снимок, OCR экрана), при наличии ИИ-доктора пробуем
+            # точечно устранить проблему на экране, затем ждём ещё — человек
+            # успевает пройти капчу, а просмотрщик с незнакомым заголовком
+            # получает повторный шанс Ctrl+S от хука.
+            second = min(float(watch_timeout), 60.0)
+            step(f"первая волна ({int(watch_timeout)} с) пуста — зову «доктора» браузера "
+                 f"и жду ещё {int(second)} с")
+            if prompt_operator is not None:
+                try:
+                    prompt_operator(endorsement_id)
+                except Exception:  # noqa: BLE001 - диагностика не ломает ожидание
+                    pass
+            hook_state = ""
+            if auto_save is not None:
+                state_fn = getattr(auto_save, "state", None)
+                if callable(state_fn):
+                    try:
+                        hook_state = str(state_fn(endorsement_id) or "")
+                        doctor_note = f" Автоматика браузера докладывает: {hook_state}."
+                        step(doctor_note.strip())
+                    except Exception:  # noqa: BLE001
+                        doctor_note = ""
+            if ui_doctor is not None:
+                pinned_hwnd = None
+                handle_fn = getattr(auto_save, "window_handle", None)
+                if callable(handle_fn):
+                    try:
+                        pinned_hwnd = handle_fn(endorsement_id)
+                    except Exception:  # noqa: BLE001
+                        pinned_hwnd = None
+                verify_calls = {"n": 0}
+
+                def verify_pdf_ready() -> Optional[Path]:
+                    verify_calls["n"] += 1
+                    found_now = find_new_pdf(watch_dirs, since=since, ignore_snapshot=seen_before)
+                    if found_now is not None:
+                        return found_now
+                    if verify_calls["n"] > 1 and auto_save is not None:
+                        # Пробуем подтвердить уже открытый диалог или повторный Ctrl+S
+                        reset_fn = getattr(auto_save, "reset_retry", None)
+                        if callable(reset_fn):
+                            try:
+                                reset_fn(endorsement_id)
+                            except Exception:  # noqa: BLE001
+                                pass
+                        try:
+                            saved_now = auto_save(endorsement_id)
+                            if saved_now is not None and Path(saved_now).is_file():
+                                return Path(saved_now)
+                            if watch_timeout >= 5.0:
+                                time.sleep(1.1)
+                                check_stop()
+                                saved_now = auto_save(endorsement_id)
+                                if saved_now is not None and Path(saved_now).is_file():
+                                    return Path(saved_now)
+                        except DownloadStopped:
+                            raise
+                        except Exception:  # noqa: BLE001
+                            pass
+                    return None
+
+                try:
+                    doc_res = ui_doctor(
+                        stage="rcclerk",
+                        item_id=str(endorsement_id),
+                        hwnd=pinned_hwnd,
+                        folder=shot_dir,
+                        goal=(
+                            f"Скачать PDF документа №{endorsement_id} (Richmond County Clerk) в папку «Загрузки». "
+                            "Если PDF открыт в браузере — нажать кнопку скачивания/сохранения (например ↓ в правом верхнем углу); "
+                            "если область документа ещё пустая и видна синяя полоса загрузки — сделать паузу 6 с "
+                            "(а при застрявшей загрузке во 2-м раунде обновить страницу F5); "
+                            "если открыто всплывающее окно или подтверждение — подтвердить/закрыть баннер; "
+                            "при Cloudflare или HTTP 429/ошибке сервера — сразу вернуть status='give_up'."
+                        ),
+                        symptom=(
+                            f"После {int(watch_timeout)} с ожидания PDF в «Загрузках» не появился. "
+                            f"Хук автосохранения: {hook_state or 'без состояния'}"
+                        ),
+                        verify_fn=verify_pdf_ready,
+                    )
+                except DownloadStopped:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    if "DoctorStopped" in type(exc).__name__:
+                        raise DownloadStopped(str(exc) or "остановлено пользователем") from exc
+                else:
+                    if getattr(doc_res, "resolved", False):
+                        verified_path = getattr(doc_res, "verify_result", None)
+                        if verified_path is not None and Path(verified_path).is_file():
+                            saved_src = Path(verified_path)
+                            shutil.copyfile(saved_src, target)
+                            _drop_our_pending(saved_src, saved_src.parent)
+                            _cleanup_save()
+                            step("ИИ-доктор помог получить PDF документа")
+                            return target, "browser"
+                    if getattr(doc_res, "acted", False) and auto_save is not None:
+                        reset_fn = getattr(auto_save, "reset_retry", None)
+                        if callable(reset_fn):
+                            try:
+                                reset_fn(endorsement_id)
+                            except Exception:  # noqa: BLE001
+                                pass
+            result = wait_wave(second)
+            if result is not None:
+                return result
+    except DownloadStopped:
+        _cleanup_save()
+        raise
     # Аварийный снимок окна браузера в папку задания: без него не видно, что
     # было на экране вместо скачивания (капча, не та страница, зависший
     # просмотрщик). Сбой снимка ручной шаг не отменяет.
-    shot_dir = Path(fail_dir) if fail_dir is not None else target.parent
     try:
         shot_dir.mkdir(parents=True, exist_ok=True)
     except OSError:
@@ -865,9 +1132,11 @@ def download_with_fallback(
                 doctor_note = f" Автоматика браузера докладывает: {state_fn(endorsement_id)}."
             except Exception:  # noqa: BLE001
                 doctor_note = ""
+    _cleanup_save()
+    waited_doctor = prompt_operator is not None or ui_doctor is not None
     raise ManualStepNeeded(
-        f"PDF не появился в «{folder}» за {int(watch_timeout)} с ожидания"
-        f"{' плюс вторая волна после «доктора»' if prompt_operator is not None else ''}. "
+        f"PDF не появился в «{folder}»{extra_dirs_note} за {int(watch_timeout)} с ожидания"
+        f"{' плюс вторая волна после «доктора»' if waited_doctor else ''}. "
         f"Ссылка: {url}. Если во вкладке висит проверка Cloudflare — отметьте "
         "«я не робот» и дайте PDF догрузиться, затем нажмите Ctrl+S в его окне; "
         "либо сохраните файл в папку описаний вручную."

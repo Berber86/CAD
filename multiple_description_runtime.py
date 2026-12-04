@@ -9,8 +9,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
+import threading
+import time
 from typing import Any, Callable, Iterable, Mapping, Sequence
 from urllib.parse import urlsplit
 
@@ -21,6 +24,7 @@ import multiple_description_pipeline as pipeline
 import multiple_description_transport as transport
 import multiple_description_drawing as drawing
 import multiple_description_cache as cache
+import multiple_description_errors as md_errors
 import file_metadata
 from multiple_description_cancel import Cancelled, check
 from multiple_description_progress import emit
@@ -112,11 +116,89 @@ def provider_target(cfg: Mapping[str, Any], provider: str, model: str, *,
     return ResolvedTarget(provider, model.strip(), base_url, key, image_limit, capability)
 
 
-def fetch_hydra_catalog() -> Any:
+_HYDRA_CATALOG_LOCK = threading.Lock()
+_HYDRA_CATALOG_CACHE: tuple[float, Any] | None = None
+_HYDRA_CATALOG_TTL_SEC = 7 * 24 * 3600.0
+
+
+def _hydra_catalog_cache_path() -> Path:
+    base = os.environ.get('LOCALAPPDATA', '').strip()
+    root = Path(base) / 'TitleSurveyAI' if base else Path.home() / '.cache' / 'titlesurveyai'
+    return root / 'hydra_models_cache.json'
+
+
+def _compact_catalog(payload: Any) -> dict[str, Any] | None:
+    if not isinstance(payload, Mapping) or not isinstance(payload.get('data'), list):
+        return None
+    entries = []
+    for entry in payload['data']:
+        if not isinstance(entry, Mapping) or not isinstance(entry.get('id'), str):
+            continue
+        item: dict[str, Any] = {'id': entry['id']}
+        if isinstance(entry.get('input_modalities'), list):
+            item['input_modalities'] = list(entry['input_modalities'])
+        if 'max_file_count' in entry:
+            item['max_file_count'] = entry['max_file_count']
+        entries.append(item)
+    return {'data': entries}
+
+
+def _read_hydra_catalog_fallback(cache_path: Path | None = None) -> Any | None:
+    now = time.time()
+    with _HYDRA_CATALOG_LOCK:
+        if _HYDRA_CATALOG_CACHE is not None and 0 <= now - _HYDRA_CATALOG_CACHE[0] <= _HYDRA_CATALOG_TTL_SEC:
+            return _HYDRA_CATALOG_CACHE[1]
+    path = cache_path or _hydra_catalog_cache_path()
+    try:
+        stored = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(stored, Mapping):
+        return None
+    cached_at = stored.get('cached_at')
+    catalog = stored.get('catalog')
+    if (isinstance(cached_at, (int, float)) and not isinstance(cached_at, bool)
+            and 0 <= now - float(cached_at) <= _HYDRA_CATALOG_TTL_SEC
+            and isinstance(catalog, Mapping) and isinstance(catalog.get('data'), list)):
+        return catalog
+    return None
+
+
+def fetch_hydra_catalog(*, attempts: int = 3, timeout: float = 15.0,
+                        cache_path: Path | None = None,
+                        sleep: Callable[[float], None] = time.sleep) -> Any:
     """Public metadata only; no key or document is sent."""
-    response = httpx.get('https://api.hydraai.ru/v1/models', timeout=10.0, follow_redirects=False)
-    response.raise_for_status()
-    return response.json()
+    global _HYDRA_CATALOG_CACHE
+    last_exc: Exception | None = None
+    for attempt in range(1, max(1, int(attempts)) + 1):
+        try:
+            response = httpx.get('https://api.hydraai.ru/v1/models', timeout=timeout, follow_redirects=False)
+            response.raise_for_status()
+            data = response.json()
+            compact = _compact_catalog(data)
+            if compact is not None:
+                now = time.time()
+                with _HYDRA_CATALOG_LOCK:
+                    _HYDRA_CATALOG_CACHE = (now, data)
+                target = cache_path or _hydra_catalog_cache_path()
+                try:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(
+                        json.dumps({'cached_at': now, 'catalog': compact}, ensure_ascii=False),
+                        encoding='utf-8',
+                    )
+                except OSError:
+                    pass
+            return data
+        except (httpx.HTTPError, ValueError) as exc:
+            last_exc = exc
+            if attempt < attempts:
+                sleep(0.5 * attempt)
+    cached = _read_hydra_catalog_fallback(cache_path)
+    if cached is not None:
+        return cached
+    assert last_exc is not None
+    raise last_exc
 
 
 def model_capability(catalog: Any, model: str) -> tuple[str, int | None]:
@@ -278,11 +360,55 @@ def _process_batch_file(job: FileJob, index: int, total: int | None, cfg: Mappin
                         send: Callable[..., Any], choose: Callable[..., Any] | None,
                         search_send: Callable[..., Any] | None,
                         search_base_url: str, force_parse: bool,
+                        key_secret: str = '',
+                        skip_failed: Mapping[Path, tuple[str, str]] | None = None,
                         current: Callable[[], bool],
                         detail: Callable[[str], None] | None) -> tuple[FileResult, list[drawing.DescriptionSource], list[bool]]:
     if not current():
         raise _BatchCancelled
     emit(detail, f"Файл {index}" + (f" из {total}" if total else "") + f": {job.path.name}.")
+    if skip_failed and not force_parse:
+        try:
+            resolved_path = job.path.resolve()
+        except OSError:
+            resolved_path = job.path
+        prior = skip_failed.get(resolved_path) or skip_failed.get(job.path)
+        if isinstance(prior, tuple) and len(prior) == 2:
+            prior_sha, prior_status = prior
+            try:
+                current_sha = file_metadata._digest(job.path)
+            except OSError:
+                current_sha = ""
+            if current_sha and current_sha == prior_sha and prior_status in (
+                    'parse_failed', 'no_candidates', 'images_unavailable'):
+                emit(detail, "Файл: уже проверялся в этом автопотоке (без пригодных описаний) — повторный разбор пропущен.")
+                stub = pipeline.PipelineResult(
+                    {'pdf_sha256': current_sha}, None, prior_status, False, None, None, (),
+                )
+                return FileResult(job, stub, prior_status), [], []
+    api_cfg = cfg.get('api') if isinstance(cfg.get('api'), Mapping) else {}
+    output_format = str(api_cfg.get('vision_output_format') or 'auto').strip().lower()
+    if output_format == 'jpg':
+        output_format = 'jpeg'
+    if output_format not in ('auto', 'png', 'jpeg'):
+        output_format = 'auto'
+    enhance_scan = bool(api_cfg.get('vision_enhance_scans', True))
+    try:
+        render_dpi = max(96, min(350, int(api_cfg.get('vision_dpi') or 220)))
+    except (TypeError, ValueError):
+        render_dpi = 220
+    hydra_key: str | None = None
+    hydra_url = legal_page_search.HYDRA_BASE_URL
+    if target.provider == 'hydra' and target.api_key:
+        hydra_key = target.api_key
+        hydra_url = target.base_url or hydra_url
+    else:
+        try:
+            h_target = provider_target(cfg, 'hydra', legal_page_search.HYDRA_FALLBACK_MODEL, key_secret=key_secret)
+            hydra_key = h_target.api_key
+            hydra_url = h_target.base_url or hydra_url
+        except RuntimeUnavailable:
+            hydra_key = None
     try:
         portal_lot = job.portal_lot if job.portal_lot is not None else portal_lot_from_passport(job.path)
         result = pipeline.parse_pdf(job.path, cfg, search_api_key=search_api_key,
@@ -290,11 +416,19 @@ def _process_batch_file(job: FileJob, index: int, total: int | None, cfg: Mappin
                                     image_limit=target.image_limit, portal_lot=portal_lot,
                                     send=send, choose=choose, search_send=search_send,
                                     search_base_url=search_base_url,
+                                    hydra_api_key=hydra_key,
+                                    hydra_base_url=hydra_url,
+                                    ocr_fallback=True,
+                                    render_dpi=render_dpi,
+                                    output_format=output_format,
+                                    enhance_scan=enhance_scan,
+                                    window_excess=True,
                                     force_parse=force_parse, current=current, progress=detail)
     except Cancelled as exc:
         raise _BatchCancelled from exc
-    except Exception:
-        emit(detail, "Файл: обработка не завершена; подробности ответа не записываются.")
+    except Exception as exc:
+        reason = md_errors.safe_exception_reason(exc)
+        emit(detail, f"Файл {job.path.name}: обработка не завершена ({reason}); подробности ответа не записываются.")
         # Never persist raw provider errors or sensitive text in diagnostics.
         try:
             cache.record_failure(job.path, file_metadata._digest(job.path), reason='processing_failed', pages=[])
@@ -306,7 +440,10 @@ def _process_batch_file(job: FileJob, index: int, total: int | None, cfg: Mappin
     status_text = {'parsed': 'разбор выполнен', 'no_candidates': 'описания поиском не найдены',
                    'search_incomplete': 'поиск неполный', 'images_unavailable': 'страницы недоступны',
                    'parse_failed': 'разбор не выполнен'}
-    emit(detail, f"Файл: {status_text.get(result.status, 'неизвестное состояние')}, "
+    err_note = ''
+    if result.status != 'parsed' and result.parse is not None and result.parse.error:
+        err_note = f" ({md_errors.describe_parse_failure(result.parse)})"
+    emit(detail, f"Файл {job.path.name}: {status_text.get(result.status, 'неизвестное состояние')}{err_note}, "
                  f"описаний {len(result.parse.items) if result.parse else 0}.")
     file_result = FileResult(job, result, result.status)
     if result.parse is None:
@@ -340,16 +477,28 @@ def _finish_batch(files: list[FileResult], sources: list[drawing.DescriptionSour
     emit(detail, f"Подготовка схемы: описаний {len(sources)}.")
     scene, paired = _plan_with_auto_rows(AcadBuilder(dict(cfg)), sources, eligible=source_complete, scale=scale)
     emit(detail, f"Схема подготовлена: контуров {len(scene.plans)}, ошибок построения {len(scene.failures)}.")
+    for failure in scene.failures:
+        emit(detail, f"План #{failure.description_index + 1} ({Path(failure.source).name}): "
+                     f"не удалось построить контур ({failure.reason}).")
     if paired:
         emit(detail, f"Геометрически сопоставлено пар участков: {paired}.")
     unlocated = sum(not entry.placement_known for entry in scene.plans)
     if unlocated:
-        emit(detail, f"{unlocated} контуров без явной привязки к перекрёстку в описании; "
-                     "построены как в обычном режиме — проверьте их положение на схеме.")
+        emit(detail, f"У {unlocated} контуров в тексте нет точного румба от перекрёстка "
+                     "(без явной привязки к углу): положение выведено по словесному направлению, "
+                     "как в обычном режиме — проверьте стыковку на схеме.")
     partial = sum(entry.diagnostic == 'partial_description' for entry in scene.plans)
     if partial:
         emit(detail, f"{partial} описаний неполные: построены по известным сторонам, "
                      "как в обычном режиме.")
+    rotated = sum(abs(float(getattr(entry.plan, 'scene_rotation_deg', 0.0) or 0.0)) > 0.5
+                  for entry in scene.plans)
+    if rotated:
+        emit(detail, f"Кардинальных участков (без градусных румбов) повёрнуто по углу улицы: {rotated}.")
+    separated = sum(any('привязан к другому перекрёстку' in w for w in (entry.plan.warnings or ()))
+                    for entry in scene.plans)
+    if separated:
+        emit(detail, f"Соседних участков с другим перекрёстком вынесено отдельно: {separated}.")
     by_index = {entry.description_index: entry for entry in scene.plans}
     failures = {entry.description_index: entry.reason for entry in scene.failures}
     offset = 0
@@ -381,6 +530,8 @@ def _run_batch_jobs(jobs: Iterable[FileJob], total: int | None, cfg: Mapping[str
                     search_send: Callable[..., Any] | None = None,
                     search_base_url: str = legal_page_search.BASE_URL, scale: float = 16.0,
                     force_parse: bool = False,
+                    key_secret: str = '',
+                    skip_failed: Mapping[Path, tuple[str, str]] | None = None,
                     current: Callable[[], bool] = lambda: True,
                     progress: Callable[[int, int], None] | None = None,
                     detail: Callable[[str], None] | None = None) -> BatchResult:
@@ -397,6 +548,7 @@ def _run_batch_jobs(jobs: Iterable[FileJob], total: int | None, cfg: Mapping[str
                 job, index, total, cfg, target=target, search_api_key=search_api_key,
                 send=send, choose=choose, search_send=search_send,
                 search_base_url=search_base_url, force_parse=force_parse,
+                key_secret=key_secret, skip_failed=skip_failed,
                 current=current, detail=detail)
             files.append(file_result)
             sources.extend(file_sources)
@@ -412,6 +564,8 @@ def run_batch(jobs: Sequence[FileJob], cfg: Mapping[str, Any], *, target: Resolv
               search_send: Callable[..., Any] | None = None,
               search_base_url: str = legal_page_search.BASE_URL, scale: float = 16.0,
               force_parse: bool = False,
+              key_secret: str = '',
+              skip_failed: Mapping[Path, tuple[str, str]] | None = None,
               current: Callable[[], bool] = lambda: True,
               progress: Callable[[int, int], None] | None = None,
               detail: Callable[[str], None] | None = None) -> BatchResult:
@@ -419,8 +573,9 @@ def run_batch(jobs: Sequence[FileJob], cfg: Mapping[str, Any], *, target: Resolv
     return _run_batch_jobs(jobs, len(jobs), cfg, target=target, search_api_key=search_api_key,
                            send=send, choose=choose, search_send=search_send,
                            search_base_url=search_base_url, scale=scale,
-                           force_parse=force_parse, current=current,
-                           progress=progress, detail=detail)
+                           force_parse=force_parse, key_secret=key_secret,
+                           skip_failed=skip_failed,
+                           current=current, progress=progress, detail=detail)
 
 
 def run_batch_streaming(jobs: Iterable[FileJob], cfg: Mapping[str, Any], *, target: ResolvedTarget,
@@ -428,6 +583,7 @@ def run_batch_streaming(jobs: Iterable[FileJob], cfg: Mapping[str, Any], *, targ
                         search_send: Callable[..., Any] | None = None,
                         search_base_url: str = legal_page_search.BASE_URL, scale: float = 16.0,
                         force_parse: bool = False,
+                        key_secret: str = '',
                         current: Callable[[], bool] = lambda: True,
                         detail: Callable[[str], None] | None = None) -> BatchResult:
     """Process jobs as an iterator yields them; plan the scene after it ends.
@@ -439,26 +595,38 @@ def run_batch_streaming(jobs: Iterable[FileJob], cfg: Mapping[str, Any], *, targ
     return _run_batch_jobs(jobs, None, cfg, target=target, search_api_key=search_api_key,
                            send=send, choose=choose, search_send=search_send,
                            search_base_url=search_base_url, scale=scale,
-                           force_parse=force_parse, current=current, detail=detail)
+                           force_parse=force_parse, key_secret=key_secret,
+                           current=current, detail=detail)
 
 
 def _make_callbacks(target: ResolvedTarget, cfg: Mapping[str, Any], client: Any,
                       hedge_target: ResolvedTarget | None, hedge_client: Any,
                       progress: Callable[[str], None] | None,
                       hedge_delay_sec: float):
+    import inspect
+    api = cfg.get('api') if isinstance(cfg.get('api'), Mapping) else {}
+    raw_temp = api.get('temperature', 0.0)
+    temperature = float(raw_temp) if raw_temp is not None else 0.0
     effort = lp.resolve_reasoning_effort(cfg, provider=target.provider, model=target.model)
-    send = transport.make_sender(client, target.model, effort)
-    choose = transport.make_selector(client, target.model, effort)
+    sender_params = inspect.signature(transport.make_sender).parameters
+    sender_kw: dict[str, Any] = {}
+    if 'temperature' in sender_params:
+        sender_kw['temperature'] = temperature
+    if 'use_json_schema' in sender_params:
+        sender_kw['use_json_schema'] = True
+    selector_kw = {'temperature': temperature} if 'temperature' in inspect.signature(transport.make_selector).parameters else {}
+    send = transport.make_sender(client, target.model, effort, **sender_kw)
+    choose = transport.make_selector(client, target.model, effort, **selector_kw)
     if (HEDGE_ENABLED and hedge_target is not None and hedge_client is not None
             and target.provider == 'hydra' and target.model == HYDRA_GROK_MODEL
             and hedge_target.provider == 'routerai' and hedge_target.model == ROUTERAI_GROK_MODEL):
         hedge_effort = lp.resolve_reasoning_effort(
             cfg, provider=hedge_target.provider, model=hedge_target.model)
         send = transport.make_hedged_sender(
-            send, transport.make_sender(hedge_client, hedge_target.model, hedge_effort),
+            send, transport.make_sender(hedge_client, hedge_target.model, hedge_effort, **sender_kw),
             delay=hedge_delay_sec, notice=progress)
         choose = transport.make_hedged_selector(
-            choose, transport.make_selector(hedge_client, hedge_target.model, hedge_effort),
+            choose, transport.make_selector(hedge_client, hedge_target.model, hedge_effort, **selector_kw),
             delay=hedge_delay_sec, notice=progress)
     return send, choose
 
@@ -514,6 +682,8 @@ def restore_cached_batch(job: FileJob, cfg: Mapping[str, Any], *, scale: float =
     if loaded is None:
         raise RuntimeUnavailable('offline_cache_unavailable')
     parsed, context = loaded
+    parsed = pipeline.deduplicate_parse_result(parsed)
+    parsed, _ = pipeline.repair_parse_result(parsed, source_text=pipeline._safe_local_pdf_text(job.path))
     sources = [drawing.DescriptionSource(job.path, job.is_main, item, anchor_for(job.path, item))
                for item in parsed.items]
     scene, _ = _plan_with_auto_rows(AcadBuilder(dict(cfg)), sources, scale=scale)

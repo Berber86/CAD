@@ -105,7 +105,9 @@ def test_all_failures_unknown_included_and_retry_limit(tmp_path):
         calls.append((model, len(assets), list(qs)))
         raise httpx.TimeoutException('secret')
     run = search.search_pdf(pdf, ON, api_key='secret', send=fail)
-    assert [x[0] for x in calls] == [search.PRIMARY] * 2 + [search.FALLBACK] * 2
+    # При тайм-ауте на PRIMARY (microsoft-decision-1.1) повторный запрос на него
+    # не тратим — сразу переходим на запасной FALLBACK (typesafe/jev-1.14).
+    assert [x[0] for x in calls] == [search.PRIMARY] + [search.FALLBACK] * 2
     assert len(calls[0][2]) == 3 and all('count' not in c[2] for c in calls[1:])
     assert run['candidate_pages'] == [1, 2] and not run['coverage_complete']
     assert all(p['incomplete'] and p['max_probability'] is None for p in run['pages'])
@@ -440,3 +442,187 @@ def test_batches_run_in_parallel_not_sequence(tmp_path):
     assert peak >= 2, 'батчи должны идти параллельно'
     assert [b['pages'] for b in run['batches']] == [[*range(1, 9)], [*range(8, 16)], [15, 16, 17]]
     assert 1 in run['candidate_pages'] and 15 in run['candidate_pages']
+
+
+@pytest.mark.parametrize('status', [401, 403])
+def test_http_auth_error_stops_retries_and_fallback(tmp_path, status):
+    pdf = tmp_path / 'auth-fail.pdf'
+    make_pdf(pdf, 17)  # 3 batches
+    calls = []
+    messages = []
+
+    def send(base, key, model, state, assets, qs):
+        calls.append(model)
+        req = httpx.Request('POST', base + '/decisions')
+        raise httpx.HTTPStatusError('auth', request=req, response=httpx.Response(status, request=req))
+
+    run = search.search_pdf(pdf, ON, api_key='bad-key', send=send, progress=messages.append)
+    assert len(calls) <= 3  # at most 1 per parallel batch, zero retries or FALLBACK calls
+    assert all(m == search.PRIMARY for m in calls)
+    assert not run['coverage_complete']
+    assert run['candidate_pages'] == list(range(1, 18))
+    assert sum('ошибка авторизации' in m for m in messages) == 1
+
+
+def test_hydra_8page_chunks_and_simultaneous_ocr_precedence(tmp_path):
+    """When RouterAI fails, Hydra gpt-6-luna (8-page chunks) and OCR run simultaneously; Hydra wins when valid."""
+    import threading
+
+    pdf = tmp_path / 'fallback.pdf'
+    make_pdf(pdf, 10)
+    hydra_chunks = []
+    ocr_pages_called = []
+    ocr_started = threading.Event()
+    hydra_can_finish = threading.Event()
+
+    def failing_router(base, key, model, state, assets, qs):
+        req = httpx.Request('POST', base + '/decisions')
+        raise httpx.HTTPStatusError('auth', request=req, response=httpx.Response(401, request=req))
+
+    def fake_hydra(base, key, model, chunk_pages):
+        assert model == search.HYDRA_FALLBACK_MODEL
+        nums = [p['page'] for p in chunk_pages]
+        hydra_chunks.append(nums)
+        # Ensure OCR started concurrently before Hydra returns!
+        assert ocr_started.wait(3)
+        hydra_can_finish.set()
+        return {'pages': [n for n in nums if n in (2, 9)]}
+
+    def fake_ocr(path, page_no):
+        ocr_pages_called.append(page_no)
+        ocr_started.set()
+        hydra_can_finish.wait(3)
+        # Noisy OCR thinks page 4 has text too, but Hydra's strict verdict should take precedence.
+        return 'BEGINNING AT a point N 4O 15 00 E 100.00 feet' if page_no in (2, 4, 9) else 'Cover sheet'
+
+    run = search.search_pdf(
+        pdf, ON, api_key='bad-router', send=failing_router,
+        hydra_api_key='hydra-key', hydra_send=fake_hydra,
+        ocr_fallback=True, ocr_fn=fake_ocr,
+    )
+    assert sorted(c for ch in hydra_chunks for c in ch) == list(range(1, 11))
+    assert all(len(ch) <= 8 for ch in hydra_chunks)
+    assert len(hydra_chunks) == 2
+    assert sorted(ocr_pages_called) == list(range(1, 11))
+    # Hydra verdict wins over noisy OCR!
+    assert run['candidate_pages'] == [2, 9]
+    assert run['coverage_complete'] is True
+
+    # Repeat call uses Hydra cache in .page-search.json without hitting network again.
+    def no_hydra(*a, **kw):
+        raise AssertionError('expected hydra cache hit')
+
+    run2 = search.search_pdf(
+        pdf, ON, api_key='bad-router', send=failing_router,
+        hydra_api_key='hydra-key', hydra_send=no_hydra,
+        ocr_fallback=False,
+    )
+    assert run2['candidate_pages'] == [2, 9]
+
+
+def test_ocr_third_line_handles_garbled_zeros_and_continuation(tmp_path):
+    """When both RouterAI and Hydra fail, OCR rescues noisy LD pages + continuation page and filters junk."""
+    pdf = tmp_path / 'ocr-rescue.pdf'
+    make_pdf(pdf, 5)
+
+    def failing_router(base, key, model, state, assets, qs):
+        raise httpx.TimeoutException('timeout')
+
+    def failing_hydra(*a, **kw):
+        raise TimeoutError('hydra down')
+
+    texts = {
+        1: 'ACRIS RECORDING COVER PAGE AND ENDORSEMENT STAMP BLOCK 100 LOT 5',
+        2: 'BEG1NN1NG AT a corner; THENCE N 4O° 15\' OO" E 1OO.O5 fset along Main Street',
+        3: '120.00 feet to Oak Ave; THENCE to the point of beginning.',  # continuation of page 2
+        4: 'TP-584 TRANSFER TAX FORM NO BOUNDARIES',
+        5: 'NOTARY ACKNOWLEDGMENT STATE OF NEW YORK',
+    }
+
+    run = search.search_pdf(
+        pdf, ON, api_key='router', send=failing_router,
+        hydra_api_key='hydra', hydra_send=failing_hydra,
+        ocr_fallback=True, ocr_fn=lambda p, n: texts[n],
+    )
+    assert run['candidate_pages'] == [2, 3]
+    assert run['coverage_complete'] is False
+    assert all(p['incomplete'] for p in run['pages'])
+
+
+def test_configured_threshold_snaps_clamps_and_re_filters_cached_probabilities(tmp_path):
+    assert search.configured_threshold(None) == 0.30
+    assert search.configured_threshold({'multiple_description_search': {'threshold': 0.549999}}) == 0.55
+    assert search.configured_threshold({'multiple_description_search': {'threshold': 0.10}}) == 0.30
+    assert search.configured_threshold({'multiple_description_search': {'threshold': 1.25}}) == 0.95
+    assert search.configured_threshold({'multiple_description_search': {'threshold': 'bad'}}) == 0.30
+    assert llm_parser.DEFAULT_CONFIG['multiple_description_search']['threshold'] == 0.30
+    assert json.loads(Path('config.json').read_text(encoding='utf-8'))['multiple_description_search']['threshold'] == 0.30
+
+    pdf = tmp_path / 'threshold.pdf'
+    make_pdf(pdf, 3)
+    calls = []
+
+    def send(base, key, model, state, assets, qs):
+        calls.append(model)
+        return response(qs, {1: 0.35, 2: 0.65, 3: 0.90})
+
+    cfg_low = {'multiple_description_search': {'enabled': True, 'threshold': 0.30}}
+    run_low = search.search_pdf(pdf, cfg_low, api_key='router', send=send)
+    assert run_low['threshold'] == 0.30
+    assert run_low['candidate_pages'] == [1, 2, 3]
+    assert len(calls) == 1
+
+    # Raising threshold reuses cached probabilities ($0 network calls) and updates candidate_pages.
+    cfg_high = {'multiple_description_search': {'enabled': True, 'threshold': 0.65}}
+    run_high = search.search_pdf(pdf, cfg_high, api_key='router', send=send)
+    assert run_high['threshold'] == 0.65
+    assert run_high['candidate_pages'] == [2, 3]
+    assert len(calls) == 1
+
+
+def test_search_prompts_focus_on_metes_and_bounds_geometry_and_exclude_legal_boilerplate():
+    q_low = search.QUESTION.lower()
+    h_low = search.HYDRA_SEARCH_PROMPT.lower()
+    c_low = search.COUNT_INSTRUCTIONS.lower()
+    assert 'legal description' not in q_low
+    assert 'legal land description' not in h_low
+    for needle in (
+        'metes-and-bounds',
+        'parallel with',
+        'at right angles to',
+        'chain of title',
+        'mortgage or assignment recording history',
+        'book/page',
+        'loan amounts',
+        'being the same premises',
+        'subject',
+        'legal boilerplate',
+    ):
+        assert needle in q_low
+        assert needle in h_low
+    assert 'chain of title' in c_low
+
+
+def test_primary_timeout_falls_back_immediately_to_jev_without_second_microsoft_attempt(tmp_path):
+    pdf = tmp_path / 'timeout-skip.pdf'
+    make_pdf(pdf, 2)
+    calls = []
+
+    def send(base, key, model, state, assets, qs):
+        calls.append((model, list(qs)))
+        if model == search.PRIMARY:
+            raise httpx.TimeoutException('slow microsoft')
+        return response(qs, {1: 0.9, 2: 0.1})
+
+    run = search.search_pdf(pdf, ON, api_key='secret', send=send)
+    assert calls == [
+        (search.PRIMARY, ['page_1', 'page_2', 'count']),
+        (search.FALLBACK, ['page_1', 'page_2']),
+    ]
+    assert run['candidate_pages'] == [1]
+    assert run['attempts'][0]['error_kind'] == 'timeout'
+
+
+
+
+

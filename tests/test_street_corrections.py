@@ -128,13 +128,20 @@ def test_unlocated_neighbor_corrections_match_normal_mode(fake_autocad):
     builder, _ = fake_autocad(None)
     scene = drawing.plan_scene(builder, [source])
     plan = scene.plans[0].plan
-    # Сосед сцены оформляется как в обычном режиме: видны исправления
-    # и фасадной, и пересекаемой улицы, и уличные линии у соседа есть —
-    # перекрёсток и привязка к нему строятся, как у основного участка.
-    assert any(ln.kind == 'main-street-row-tie' for ln in plan.lines)
-    assert any(ln.kind == 'cross-street-row' for ln in plan.lines)
+    expected = builder.plan(
+        drawing._drawing_description(source),
+        scale=float(builder.drawing_cfg.get("base_scale", 16.0)),
+        is_neighbor=True,
+    )
+    # Сосед сцены строится как сосед обычного режима: без уличных линий M-ROW-LINE
+    # и подписей сторон, но с сохранёнными исправлениями названий улиц и контуром NEIGHBOR_LOT.
+    assert plan.is_neighbor is True
+    assert plan.lines == [] and expected.lines == []
+    assert plan.arcs == []
+    assert not any(t.kind.startswith('side-') for t in plan.items)
     assert any(t.kind == 'main-street' and t.correction_indices for t in plan.items)
     assert any(t.kind == 'cross-street' and t.correction_indices for t in plan.items)
+    assert [t.text for t in plan.items] == [t.text for t in expected.items]
 
 
 def test_multi_parse_roundtrip_keeps_corrected_and_original_and_rejects_missing_original():

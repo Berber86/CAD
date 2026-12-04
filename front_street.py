@@ -221,21 +221,32 @@ def _parcel_anchor(image) -> tuple[tuple[int, int, int, int] | None, float | Non
             area = float(region_stats[int(values[top]), cv2.CC_STAT_AREA])
             return area, float(counts[top]) / len(labels)
 
-        best: tuple[float, float] | None = None  # (длина фасада, семейство)
+        family_hits: list[tuple[float, float, float]] = []  # (площадь, длина фасада, семейство)
         for family in candidates:
             rad = math.radians(family)
             lx, ly = math.sin(rad), -math.cos(rad)   # вдоль улицы
             nx, ny = math.cos(rad), math.sin(rad)    # поперёк улицы
             proj_l = xf * lx + yf * ly
             proj_n = xf * nx + yf * ny
-            for side in (-1.0, 1.0):
-                area, cover = _outside_region(family, proj_l, proj_n, lx, ly, nx, ny, side)
-                if area >= _STREET_REGION_MIN_RATIO * parcel_area and cover >= 0.5:
-                    extent = float(proj_l.max() - proj_l.min())
-                    if best is None or extent > best[0]:
-                        best = (extent, family)
-                    break
-        return bbox, (best[1] if best else None)
+            extent = float(proj_l.max() - proj_l.min())
+            side_areas = [
+                area
+                for side in (-1.0, 1.0)
+                for area, cover in (_outside_region(family, proj_l, proj_n, lx, ly, nx, ny, side),)
+                if area >= _STREET_REGION_MIN_RATIO * parcel_area and cover >= 0.5
+            ]
+            if side_areas:
+                family_hits.append((max(side_areas), extent, family))
+        if not family_hits:
+            return bbox, None
+        top_area = max(hit[0] for hit in family_hits)
+        # Угловой участок выходит обоими семействами в общую сеть улиц (площади
+        # одного порядка) — среди них берём более длинный фасад. Но широкий
+        # соседний лот (в 1.5–3 раза крупнее нашего) не должен перебивать улицу,
+        # площадь которой на порядок больше (живой случай 922 83rd St, Brooklyn).
+        street_hits = [hit for hit in family_hits if hit[0] >= 0.5 * top_area]
+        best = max(street_hits, key=lambda hit: hit[1])
+        return bbox, best[2]
     except Exception:  # noqa: BLE001 - якорь необязателен, падение = без якоря
         return None, None
 

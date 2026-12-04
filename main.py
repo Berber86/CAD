@@ -29,6 +29,7 @@ import copy
 import datetime as _dt
 import dataclasses
 from datetime import datetime
+import faulthandler
 import io
 import json
 import math
@@ -82,12 +83,15 @@ _SLIDE_METHOD_TEXT = {
     "corner": "соединение углов",
     "side": "сдвиг вдоль стороны соседа",
 }
+_VISION_FORMAT_LABELS = {"auto": "Авто", "png": "PNG", "jpeg": "JPEG"}
+_VISION_FORMAT_CODES = {label: code for code, label in _VISION_FORMAT_LABELS.items()}
 from acad_builder import (
     AcadBuilder,
     AcadBuilderError,
     AcadConnectionError,
     DrawPlan,
     add_new_document,
+    check_autocad_available,
     make_print_draft,
     DrawResult,
     FeatureLabelResult,
@@ -162,10 +166,12 @@ import browser_save
 import console_window
 import deed_intake
 import deed_store
+import downloads_locator
 import job_queue
 import nyc_portal
 import ocr_pages
 import rcclerk
+import ui_doctor
 from description_check import (
     STATUS_FAILED, STATUS_OK, STATUS_WARNING, accepted_without_ai, figure_line, reading_summary,
 )
@@ -315,6 +321,39 @@ def scale_value(label: str) -> float:
         return 16.0
 
 
+class _AutoStreamSession:
+    """Один поток поиска и разбора PDF на весь двухфазный ранний автосбор."""
+
+    def __init__(self, generation: int) -> None:
+        self.queue: queue.Queue[Any] = queue.Queue()
+        self.box: dict[str, Any] = {}
+        self.jobs_seen: list[Any] = []
+        self.queued: set[Path] = set()
+        self.stop_event = threading.Event()
+        self.generation = generation
+        self.lock = threading.Lock()
+        self.closed = False
+        self.thread: threading.Thread | None = None
+
+    def enqueue(self, job: Any) -> bool:
+        with self.lock:
+            if self.closed or self.stop_event.is_set() or job.path in self.queued:
+                return False
+            self.queued.add(job.path)
+            self.queue.put(job)
+            return True
+
+    def close(self) -> None:
+        with self.lock:
+            if not self.closed:
+                self.closed = True
+                self.queue.put(None)
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        self.close()
+
+
 def provider_entries(cfg: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
     """Упорядоченный список (provider_id, provider_cfg) для переключателя в GUI."""
     raw = cfg.get("api", {}).get("providers") or PROVIDERS_CATALOG
@@ -460,6 +499,78 @@ def _accepted_without_ai(candidate: Any) -> bool:
     )
 
 
+def _scroll_textbox_to_end(box: Any) -> None:
+    """Прокручивает текстовый журнал в самый низ, чтобы старый текст уходил вверх."""
+    if box is None:
+        return
+    target = getattr(box, "_textbox", box)
+    for obj, method, arg in (
+        (box, "see", "end"),
+        (target, "see", "end"),
+        (target, "yview_moveto", 1.0),
+    ):
+        fn = getattr(obj, method, None)
+        if callable(fn):
+            try:
+                fn(arg)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _render_log_textbox(box: Any, content: str) -> None:
+    """Обновляет окно журнала без прыжка прокрутки наверх — удерживает вид на последних строках."""
+    if box is None:
+        return
+    target = getattr(box, "_textbox", box)
+    try:
+        target.configure(state="normal")
+    except Exception:  # noqa: BLE001
+        pass
+    prev = getattr(box, "_rendered_log_text", None)
+    try:
+        current = str(box.get("1.0", "end") or "").rstrip("\n")
+    except Exception:  # noqa: BLE001
+        current = None
+    can_append = (
+        isinstance(prev, str)
+        and bool(prev)
+        and content.startswith(prev)
+        and (current is None or current == prev.rstrip("\n"))
+    )
+    if can_append:
+        suffix = content[len(prev):]
+        if suffix:
+            box.insert("end", suffix)
+    else:
+        box.delete("1.0", "end")
+        box.insert("1.0", content)
+    setattr(box, "_rendered_log_text", content)
+    _scroll_textbox_to_end(box)
+    # Отложенная докрутка после пересчёта wrap="word" и полос прокрутки в Tk.
+    after_idle = getattr(box, "after_idle", None)
+    if callable(after_idle) and not getattr(box, "_scroll_idle_pending", False):
+        box._scroll_idle_pending = True
+
+        def _finish_scroll() -> None:
+            box._scroll_idle_pending = False
+            try:
+                exists = getattr(box, "winfo_exists", None)
+                if callable(exists) and not exists():
+                    return
+            except Exception:  # noqa: BLE001
+                return
+            _scroll_textbox_to_end(box)
+
+        try:
+            after_idle(_finish_scroll)
+        except Exception:  # noqa: BLE001
+            box._scroll_idle_pending = False
+    try:
+        target.configure(state="disabled")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 @dataclasses.dataclass
 class _ScanCandidate:
     """Один вариант текста скана (кеш, OCR или ответ ИИ) с итогом проверки."""
@@ -587,11 +698,36 @@ class SurveyApp(ctk.CTk):
         self.enhance_scan_var = ctk.BooleanVar(
             value=bool(self.config_data["api"].get("vision_enhance_scans", True))
         )
+        raw_fmt = str(self.config_data.get("api", {}).get("vision_output_format") or "auto").strip().lower()
+        if raw_fmt == "jpg":
+            raw_fmt = "jpeg"
+        if raw_fmt not in _VISION_FORMAT_LABELS:
+            raw_fmt = "auto"
+        self.vision_format_var = ctk.StringVar(value=_VISION_FORMAT_LABELS[raw_fmt])
+        pref_browser = browser_save.set_preferred_browser(
+            browser_save.preferred_browser_from_config(self.config_data)
+        )
+        downloads_locator.set_configured_downloads_dir(
+            downloads_locator.downloads_dir_from_config(self.config_data)
+        )
+        self.preferred_browser_var = ctk.StringVar(
+            value=browser_save.preferred_browser_label(pref_browser)
+        )
+        self._step0_our_old_tried = False
+        self._step0_our_new_backup: tuple[list[Any], Any] | None = None
+        self._step0_auto_last_error = ""
+        self._step0_auto_skip_failed: dict[Path, tuple[str, str]] = {}
         # ИИ-автоповорот через LLM ВСЕГДА выключен по умолчанию (доп. платный вызов API);
         # включается только разово на 1 конкретный запуск с явным предупреждением.
         self.auto_orient_var = ctk.BooleanVar(value=False)
         self.ask_on_doubt_var = ctk.BooleanVar(
             value=bool(self.config_data.get("api", {}).get("ask_on_doubt", True))
+        )
+        self._page_search_threshold: float = legal_page_search.configured_threshold(
+            self.config_data
+        )
+        self.page_search_threshold_var = ctk.StringVar(
+            value=f"{self._page_search_threshold:.2f}"
         )
         self.pending_doubt: dict[str, Any] | None = None
         self.doubt_window: Any | None = None
@@ -621,6 +757,7 @@ class SurveyApp(ctk.CTk):
         self.step0_neighbours_var = ctk.StringVar(value="")
         self.step0_folder_var = ctk.StringVar(value="")
         self.step0_old_neighbour_var = ctk.BooleanVar(value=False)
+        self.step0_ai_doctor_var = ctk.BooleanVar(value=ui_doctor.enabled_in_config(self.config_data))
         self.step0_fast_mode_var = ctk.BooleanVar(value=False)
         self.step0_optimal_mode_var = ctk.BooleanVar(value=False)
         self.step0_portal_mode_var = ctk.StringVar(value=STEP0_PORTAL_RELIABLE)
@@ -631,7 +768,30 @@ class SurveyApp(ctk.CTk):
         )
         self.step0_manual_role_var = ctk.StringVar(value=STEP0_MANUAL_ROLES[0])
         self.step0_manual_lot_var = ctk.StringVar(value="")
+        self.catch_hang_var = ctk.BooleanVar(value=False)
+        self._catch_hang_flag = False
+        try:
+            trace_add = getattr(self.catch_hang_var, "trace_add", None)
+            if callable(trace_add):
+                trace_add("write", lambda *_a: setattr(self, "_catch_hang_flag", bool(self.catch_hang_var.get())))
+        except Exception:  # noqa: BLE001
+            pass
+        self._session_hang_log: list[tuple[str, str, str, str]] = []
+        self._session_hang_started_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        self._session_log_lock = threading.Lock()
+        self._post_flushed_counts: dict[tuple[str, str, str], int] = {}
+        self._suppress_hang_flush = False
+        self._cached_session_log_path: Path | None = None
+        self._cached_session_address: str = ""
+        self._cached_session_model: str = ""
         self._step0_lines: list[tuple[str, str]] = []
+        self._defer_log_render = False
+        self._dirty_step0_log = False
+        self._dirty_main_log = False
+        self._ui_heartbeat_at = time.monotonic()
+        self._ui_heartbeat_ticks = 0
+        self._ui_heartbeat_after_id: Any = None
+        self._ui_freeze_stop = threading.Event()
         self._step0_portal_running = False
         self._step0_portal_restore_topmost: bool | None = None
         self._step0_lookup_snapshot: tuple[str, Any] | None = None
@@ -648,6 +808,7 @@ class SurveyApp(ctk.CTk):
         self._step0_early_phase = ""  # "our" → "neighbours"
         self._step0_neighbour_lots: list[int] | None = None  # None — ответа ещё нет
         self._step0_our_outcome: Any = None
+        self._auto_stream_session: Any = None
         self._auto_stream_batch: Any = None
         self._auto_stream_jobs: tuple[Any, ...] = ()
         self._auto_dwg_context: tuple[Any, Path, Any, Any] | None = None
@@ -691,6 +852,8 @@ class SurveyApp(ctk.CTk):
         # Накопленная сцена для живого CAD-предпросмотра: основной участок + соседи
         self._preview_main_plan: DrawPlan | None = None
         self._preview_neighbor_plans: list[DrawPlan] = []
+        self._manual_main_source: Path | None = None
+        self._last_scene_sheet_origin: tuple[float, float] | None = None
         # Separate multi-result scene: no one-plan-per-file replacement.
         self._multi_scene_handoff: Any | None = None
         # Файлы соседей остаются разными участками даже при одинаковой точке POB.
@@ -851,6 +1014,7 @@ class SurveyApp(ctk.CTk):
         self._refresh_stepper()
         self._render_empty_inspector()
         self.after(120, self._drain_events)
+        self._start_ui_freeze_watchdog()
         self._show_ready()
 
     # ------------------------------------------------------------------ UI --
@@ -1337,10 +1501,10 @@ class SurveyApp(ctk.CTk):
             font=ctk.CTkFont(size=10, weight="bold"),
             text_color=THEME["text_dim"],
             anchor="w",
-        ).grid(row=3, column=0, sticky="w", pady=(4, 4))
+        ).grid(row=4, column=0, sticky="w", pady=(4, 4))
 
         keys_frame = ctk.CTkFrame(drawer_body, fg_color="transparent")
-        keys_frame.grid(row=4, column=0, sticky="ew", pady=(2, 6))
+        keys_frame.grid(row=5, column=0, sticky="ew", pady=(2, 6))
         keys_frame.grid_columnconfigure(0, weight=1)
         for col, pid in enumerate(self.provider_ids):
             card = ctk.CTkFrame(
@@ -1401,7 +1565,7 @@ class SurveyApp(ctk.CTk):
             self.provider_key_buttons[pid] = btn
 
         vault_row = ctk.CTkFrame(drawer_body, fg_color="transparent")
-        vault_row.grid(row=5, column=0, sticky="ew", pady=(10, 4))
+        vault_row.grid(row=6, column=0, sticky="ew", pady=(10, 4))
         vault_row.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
@@ -1477,7 +1641,7 @@ class SurveyApp(ctk.CTk):
             border_width=1,
             border_color=THEME["border_subtle"],
         )
-        start_card.grid(row=6, column=0, sticky="ew", pady=(10, 4))
+        start_card.grid(row=7, column=0, sticky="ew", pady=(10, 4))
         start_card.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(
             start_card,
@@ -1514,7 +1678,7 @@ class SurveyApp(ctk.CTk):
         # --- Помощь / Обратная связь — рядом с Настройками, как просил пользователь
         help_card = ctk.CTkFrame(drawer_body, fg_color=THEME["bg_field"], corner_radius=8,
                                  border_width=1, border_color="#f59e0b")
-        help_card.grid(row=5, column=0, sticky="ew", pady=(6, 10))
+        help_card.grid(row=10, column=0, sticky="ew", pady=(6, 10))
         help_card.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(help_card, text="🆘 ПОМОЩЬ И ОБРАТНАЯ СВЯЗЬ",
                      font=ctk.CTkFont(size=10, weight="bold"),
@@ -1534,7 +1698,7 @@ class SurveyApp(ctk.CTk):
 
         theme_card = ctk.CTkFrame(drawer_body, fg_color=THEME["bg_field"], corner_radius=8,
                                   border_width=1, border_color=THEME["border_subtle"])
-        theme_card.grid(row=7, column=0, sticky="ew", pady=(4, 10))
+        theme_card.grid(row=8, column=0, sticky="ew", pady=(4, 10))
         theme_card.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(theme_card, text="ТЕМА ИНТЕРФЕЙСА",
                      font=ctk.CTkFont(size=10, weight="bold"),
@@ -1552,6 +1716,44 @@ class SurveyApp(ctk.CTk):
                      font=ctk.CTkFont(size=10), text_color=THEME["text_dim"],
                      anchor="w", justify="left", wraplength=400).grid(
                          row=2, column=0, sticky="w", padx=10, pady=(0, 8))
+
+        browser_card = ctk.CTkFrame(
+            drawer_body,
+            fg_color=THEME["bg_field"],
+            corner_radius=8,
+            border_width=1,
+            border_color=THEME["border_subtle"],
+        )
+        browser_card.grid(row=9, column=0, sticky="ew", pady=(0, 10))
+        browser_card.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            browser_card,
+            text="ПРИОРИТЕТНЫЙ БРАУЗЕР (ШАГ 0)",
+            font=ctk.CTkFont(size=10, weight="bold"),
+            text_color=THEME["text_dim"],
+            anchor="w",
+        ).grid(row=0, column=0, sticky="w", padx=10, pady=(8, 2))
+        self.preferred_browser_menu = ctk.CTkOptionMenu(
+            browser_card,
+            values=list(browser_save.PREFERRED_BROWSER_OPTIONS.values()),
+            variable=self.preferred_browser_var,
+            height=28,
+            fg_color=THEME["bg_editor"],
+            button_color=THEME["btn_secondary"],
+            button_hover_color=THEME["btn_secondary_hover"],
+            font=ctk.CTkFont(size=11),
+            command=self._on_preferred_browser_changed,
+        )
+        self.preferred_browser_menu.grid(row=1, column=0, sticky="ew", padx=10, pady=(2, 4))
+        ctk.CTkLabel(
+            browser_card,
+            text="Единый браузер для NYC Portal, ACRIS, Клерка и сохранения PDF",
+            font=ctk.CTkFont(size=10),
+            text_color=THEME["text_dim"],
+            anchor="w",
+            justify="left",
+            wraplength=400,
+        ).grid(row=2, column=0, sticky="w", padx=10, pady=(0, 8))
 
         # Отдельно от ИИ: эта настройка влияет также на локальный разбор.
         self.doubt_settings_card = ctk.CTkFrame(
@@ -1575,9 +1777,60 @@ class SurveyApp(ctk.CTk):
             anchor="w", justify="left", wraplength=400,
         ).grid(row=1, column=0, sticky="w", padx=10, pady=(0, 8))
 
+        # Порог уверенности нейронки при отборе релевантных страниц (0.30..0.95, шаг 0.05).
+        self.page_search_card = ctk.CTkFrame(
+            drawer_body, fg_color=THEME["bg_field"], corner_radius=8,
+            border_width=1, border_color=THEME["border_subtle"],
+        )
+        self.page_search_card.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        self.page_search_card.grid_columnconfigure(0, weight=1)
+        page_search_head = ctk.CTkFrame(self.page_search_card, fg_color="transparent")
+        page_search_head.grid(row=0, column=0, sticky="ew", padx=10, pady=(8, 4))
+        page_search_head.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            page_search_head,
+            text="Порог уверенности выбора страниц",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color=THEME["text_main"],
+            anchor="w",
+        ).grid(row=0, column=0, sticky="w")
+        self.page_search_threshold_badge = ctk.CTkLabel(
+            page_search_head,
+            textvariable=self.page_search_threshold_var,
+            font=ctk.CTkFont(family="Consolas", size=12, weight="bold"),
+            text_color=THEME["sky"],
+            anchor="e",
+        )
+        self.page_search_threshold_badge.grid(row=0, column=1, sticky="e")
+        self.page_search_threshold_slider = ctk.CTkSlider(
+            self.page_search_card,
+            from_=legal_page_search.THRESHOLD_MIN,
+            to=legal_page_search.THRESHOLD_MAX,
+            number_of_steps=round(
+                (legal_page_search.THRESHOLD_MAX - legal_page_search.THRESHOLD_MIN)
+                / legal_page_search.THRESHOLD_STEP
+            ),
+            fg_color=THEME["bg_editor"],
+            progress_color=THEME["btn_primary"],
+            button_color=THEME["btn_primary"],
+            button_hover_color=THEME["btn_primary_hover"],
+            command=self._on_page_search_threshold_changed,
+        )
+        self.page_search_threshold_slider.grid(row=1, column=0, sticky="ew", padx=10, pady=(2, 4))
+        self.page_search_threshold_slider.set(self._page_search_threshold)
+        ctk.CTkLabel(
+            self.page_search_card,
+            text="От 0.30 (больше кандидатов) до 0.95 (только явные описания), шаг 0.05",
+            font=ctk.CTkFont(size=10),
+            text_color=THEME["text_dim"],
+            anchor="w",
+            justify="left",
+            wraplength=400,
+        ).grid(row=2, column=0, sticky="w", padx=10, pady=(0, 8))
+
         # 2. Блок ИИ-движка в шторке настроек: режим 1–3 проходов + слоты моделей
         ai_card = ctk.CTkFrame(drawer_body, fg_color="transparent")
-        ai_card.grid(row=2, column=0, sticky="ew", pady=(0, 4))
+        ai_card.grid(row=3, column=0, sticky="ew", pady=(0, 4))
         ai_card.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
@@ -2076,6 +2329,22 @@ class SurveyApp(ctk.CTk):
             font=ctk.CTkFont(size=12, weight="bold"), command=self._restore_multi_cache,
         )
         self.multi_cache_restore_button.grid(row=8, column=0, sticky="ew", pady=(8, 0))
+        ctk.CTkLabel(
+            self.pdf_mode_card,
+            text="Формат страниц для ИИ (PDF):",
+            font=ctk.CTkFont(size=11),
+            text_color=THEME["text_dim"],
+            anchor="w",
+        ).grid(row=9, column=0, sticky="w", pady=(10, 2))
+        self.step1_image_format_switch = ctk.CTkSegmentedButton(
+            self.pdf_mode_card,
+            values=["Авто", "PNG", "JPEG"],
+            height=26,
+            variable=self.vision_format_var,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._on_vision_format_changed,
+        )
+        self.step1_image_format_switch.grid(row=10, column=0, sticky="ew", pady=(0, 2))
 
         # Пустой режим «📷 Фото» тоже должен позволять выбрать первый файл.
         self.photo_empty_card = ctk.CTkFrame(input_frame, fg_color="transparent")
@@ -3346,7 +3615,36 @@ class SurveyApp(ctk.CTk):
             font=ctk.CTkFont(size=11, weight="bold"),
             text_color=THEME["text_main"],
         )
-        self.data_long_captcha_check.grid(row=10, column=0, sticky="w", padx=16, pady=(0, 12))
+        self.data_long_captcha_check.grid(row=10, column=0, sticky="w", padx=16, pady=(0, 6))
+        self.data_catch_hang_check = ctk.CTkCheckBox(
+            panel,
+            text="Ловим зависание программы",
+            variable=self.catch_hang_var,
+            command=self._on_catch_hang_changed,
+            checkbox_width=18,
+            checkbox_height=18,
+            fg_color=THEME["btn_primary"],
+            hover_color=THEME["btn_primary_hover"],
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color=THEME["text_main"],
+        )
+        self.data_catch_hang_check.grid(row=11, column=0, sticky="w", padx=16, pady=(0, 10))
+        ctk.CTkLabel(
+            panel,
+            text="Формат страниц для ИИ (PDF):",
+            font=ctk.CTkFont(size=11),
+            text_color=THEME["text_dim"],
+            anchor="w",
+        ).grid(row=12, column=0, sticky="w", padx=16, pady=(0, 2))
+        self.data_image_format_switch = ctk.CTkSegmentedButton(
+            panel,
+            values=["Авто", "PNG", "JPEG"],
+            height=28,
+            variable=self.vision_format_var,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._on_vision_format_changed,
+        )
+        self.data_image_format_switch.grid(row=13, column=0, sticky="ew", padx=16, pady=(0, 12))
 
         right = ctk.CTkFrame(
             page, fg_color=THEME["bg_card"], corner_radius=10,
@@ -3534,16 +3832,279 @@ class SurveyApp(ctk.CTk):
 
     # --- Очередь заданий: автопоток → новый DWG, что бы ни случилось дальше ---
 
+    _HANG_POST_KINDS = frozenset({
+        "step0_progress",
+        "step0_portal_notice",
+        "step0_stream_progress",
+        "progress",
+        "multi_progress",
+        "error",
+        "reading_summary",
+    })
+
+    def _catch_hang_enabled(self) -> bool:
+        if threading.current_thread() is not threading.main_thread():
+            return bool(getattr(self, "_catch_hang_flag", False))
+        var = getattr(self, "catch_hang_var", None)
+        try:
+            enabled = bool(var.get()) if var is not None else False
+        except Exception:  # noqa: BLE001
+            enabled = bool(getattr(self, "_catch_hang_flag", False))
+        self._catch_hang_flag = enabled
+        return enabled
+
+    def _on_catch_hang_changed(self) -> None:
+        if self._catch_hang_enabled() and (
+            getattr(self, "_session_hang_log", None)
+            or getattr(self, "_job_log_sink", None)
+        ):
+            # При включении галочки сразу сбрасываем текущий журнал в session_log.txt.
+            self._flush_session_log_now()
+
+    def _sync_session_log_snapshot(self, *, for_queue_task: bool = False) -> tuple[Path, str, str]:
+        """Снимает путь, адрес и модель из UI в главном потоке для безопасного чтения из воркеров."""
+        is_main = threading.current_thread() is threading.main_thread()
+        has_valid_task = 0 <= getattr(self, "_job_current", -1) < len(getattr(self, "_job_tasks", []))
+        in_queue = has_valid_task and (
+            for_queue_task
+            or getattr(self, "_job_runner_active", False)
+            or getattr(self, "_job_log_sink", None) is not None
+        )
+        if in_queue:
+            path = job_queue.session_log_path(self._job_tasks[self._job_current]["path"])
+        elif is_main:
+            folder_var = getattr(self, "step0_folder_var", None)
+            folder_text = str(folder_var.get() or "").strip() if folder_var is not None else ""
+            addr_var = getattr(self, "step0_address_var", None)
+            addr_text = str(addr_var.get() or "").strip() if addr_var is not None else ""
+            if folder_text:
+                path = Path(folder_text) / job_queue.SESSION_LOG_NAME
+            elif addr_text:
+                path = deed_intake.build_folder_for(addr_text) / job_queue.SESSION_LOG_NAME
+            elif getattr(self, "pdf_path", None) is not None:
+                path = Path(self.pdf_path).parent / job_queue.SESSION_LOG_NAME
+            elif getattr(self, "pdf_set", None):
+                first_path = getattr(self.pdf_set[0], "path", None)
+                path = (
+                    Path(first_path).parent / job_queue.SESSION_LOG_NAME
+                    if first_path is not None
+                    else Path.cwd() / job_queue.SESSION_LOG_NAME
+                )
+            else:
+                path = Path.cwd() / job_queue.SESSION_LOG_NAME
+            self._cached_session_log_path = path
+        else:
+            path = getattr(self, "_cached_session_log_path", None) or (
+                Path.cwd() / job_queue.SESSION_LOG_NAME
+            )
+
+        if is_main:
+            addr_var = getattr(self, "step0_address_var", None)
+            addr = str(addr_var.get() or "").strip() if addr_var is not None else ""
+            self._cached_session_address = addr
+            try:
+                model_name = str(self.current_model() or "")
+            except Exception:  # noqa: BLE001
+                model_name = str(getattr(self, "_cached_session_model", "") or "")
+            self._cached_session_model = model_name
+        else:
+            addr = str(getattr(self, "_cached_session_address", "") or "")
+            model_name = str(getattr(self, "_cached_session_model", "") or "")
+        return path, addr, model_name
+
+    def _active_session_log_path(self, *, for_queue_task: bool = False) -> Path:
+        path, _addr, _model = self._sync_session_log_snapshot(for_queue_task=for_queue_task)
+        return path
+
+    def _build_session_log_text(
+        self, *, finished: bool = False, raw: bool = False, for_queue_task: bool = False,
+    ) -> str:
+        now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+        target_path, addr_text, model_name = self._sync_session_log_snapshot(
+            for_queue_task=for_queue_task,
+        )
+        has_valid_task = 0 <= getattr(self, "_job_current", -1) < len(getattr(self, "_job_tasks", []))
+        in_queue = has_valid_task and (
+            for_queue_task
+            or getattr(self, "_job_runner_active", False)
+            or getattr(self, "_job_log_sink", None) is not None
+        )
+        if in_queue:
+            task = self._job_tasks[self._job_current]
+            info = task["info"]
+            finish_label = (
+                f"финиш: {now_str}" if finished else f"обновлено: {now_str} (в процессе)"
+            )
+            status_text = task["status"] if finished else f"{task['status']} (активна запись)"
+            lines = [
+                f"Задание: {task['path'].name}",
+                f"Папка: {task['path']}",
+                f"Адрес: {info.address if info else '—'}",
+                f"Старт: {self._job_started_at} · {finish_label}",
+                f"Итог: {status_text} · {task['detail']}",
+                f"Модель: {model_name}",
+                "-" * 60,
+            ]
+            if raw:
+                lines.append(
+                    "Режим «Ловим зависание программы»: полная запись каждой новой строки "
+                    "без фильтрации шума."
+                )
+                entries = list(getattr(self, "_session_hang_log", None) or self._job_log_sink or [])
+            else:
+                lines.append(
+                    "Журнал: ход работы без служебных строк и повторов подряд; "
+                    "полный поток — на экранах Шага 0 и Журнала."
+                )
+                entries = list(self._job_log_sink or [])
+            lines += job_queue.session_log_lines(entries, raw=raw)
+            return "\n".join(lines) + "\n"
+
+        started_at = str(getattr(self, "_session_hang_started_at", "") or now_str)
+        lines = [
+            "Сессия: автономная работа (вне очереди «Данные»)",
+            f"Папка: {target_path.parent}",
+            f"Адрес: {addr_text or '—'}",
+            f"Старт: {started_at} · обновлено: {now_str}",
+            f"Модель: {model_name}",
+            "-" * 60,
+            "Режим «Ловим зависание программы»: полная запись каждой новой строки "
+            "без фильтрации шума.",
+        ]
+        entries = list(getattr(self, "_session_hang_log", None) or [])
+        lines += job_queue.session_log_lines(entries, raw=True)
+        return "\n".join(lines) + "\n"
+
+    def _write_session_log_unlocked(
+        self, *, finished: bool = False, raw: bool = False, for_queue_task: bool = False,
+    ) -> None:
+        path = self._active_session_log_path(for_queue_task=for_queue_task)
+        payload = self._build_session_log_text(
+            finished=finished, raw=raw, for_queue_task=for_queue_task,
+        )
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("w", encoding="utf-8", errors="replace") as fh:
+                fh.write(payload)
+                fh.flush()
+        except OSError:
+            pass
+
+    def _flush_session_log_now(self, *, finished: bool = False, for_queue_task: bool = False) -> None:
+        if getattr(self, "_suppress_hang_flush", False):
+            return
+        raw = self._catch_hang_enabled() or not finished
+        lock = getattr(self, "_session_log_lock", None)
+        if lock is None:
+            self._write_session_log_unlocked(
+                finished=finished, raw=raw, for_queue_task=for_queue_task,
+            )
+            return
+        with lock:
+            self._write_session_log_unlocked(
+                finished=finished, raw=raw, for_queue_task=for_queue_task,
+            )
+
+    @staticmethod
+    def _strip_step0_stamp(text: str) -> tuple[str, str]:
+        raw = str(text or "")
+        if raw.startswith("[") and len(raw) >= 10 and raw[9] == "]" and raw[1:9].count(":") == 2:
+            return raw[1:9], raw[10:].lstrip()
+        return time.strftime("%H:%M:%S"), raw
+
+    @classmethod
+    def _hang_entry_from_post(cls, kind: str, payload: Any) -> tuple[str, str, str, str] | None:
+        if kind in {"step0_progress", "step0_portal_notice", "step0_stream_progress"}:
+            text = str(payload)
+            stamp, body = cls._strip_step0_stamp(text)
+            level = (
+                log_mode.LEVEL_KEY
+                if (kind == "step0_portal_notice" or "ИИ-доктор" in text)
+                else log_mode.LEVEL_INFO
+            )
+            source = "разбор" if kind == "step0_stream_progress" else "шаг0"
+            return stamp, source, level, body
+        if kind == "progress":
+            return time.strftime("%H:%M:%S"), "шаг1", log_mode.LEVEL_INFO, str(payload)
+        if kind == "multi_progress":
+            return time.strftime("%H:%M:%S"), "шаг1", log_mode.LEVEL_KEY, str(payload)
+        if kind == "error":
+            return time.strftime("%H:%M:%S"), "шаг1", log_mode.LEVEL_ERROR, str(payload)
+        if kind == "reading_summary":
+            return time.strftime("%H:%M:%S"), "шаг1", log_mode.LEVEL_INFO, str(payload)
+        return None
+
+    def _record_session_entry(
+        self,
+        source: str,
+        message: str,
+        level: str = log_mode.LEVEL_INFO,
+        *,
+        stamp: str | None = None,
+        to_job_sink: bool = True,
+        to_hang_log: bool = True,
+        from_post: bool = False,
+    ) -> None:
+        entry_stamp = stamp or time.strftime("%H:%M:%S")
+        src = str(source)
+        lvl = str(level)
+        body = str(message)
+        entry = (entry_stamp, src, lvl, body)
+        if not from_post and to_job_sink and getattr(self, "_job_log_sink", None) is not None:
+            self._job_log_sink.append(entry)
+        if not to_hang_log:
+            return
+
+        def _apply() -> bool:
+            if not hasattr(self, "_session_hang_log"):
+                self._session_hang_log = []
+            if not hasattr(self, "_post_flushed_counts"):
+                self._post_flushed_counts = {}
+            key = (src, lvl, body)
+            if from_post:
+                self._session_hang_log.append(entry)
+                del self._session_hang_log[:-5000]
+                self._post_flushed_counts[key] = self._post_flushed_counts.get(key, 0) + 1
+                return True
+            if self._post_flushed_counts.get(key, 0) > 0:
+                self._post_flushed_counts[key] -= 1
+                if self._post_flushed_counts[key] <= 0:
+                    self._post_flushed_counts.pop(key, None)
+                return False
+            self._session_hang_log.append(entry)
+            del self._session_hang_log[:-5000]
+            return True
+
+        lock = getattr(self, "_session_log_lock", None)
+        if lock is None:
+            added = _apply()
+            if added and self._catch_hang_enabled() and not getattr(self, "_suppress_hang_flush", False):
+                self._write_session_log_unlocked(finished=False, raw=True)
+            return
+        with lock:
+            added = _apply()
+            if added and self._catch_hang_enabled() and not getattr(self, "_suppress_hang_flush", False):
+                self._write_session_log_unlocked(finished=False, raw=True)
+
     def _sink_job(self, source: str, message: str, level: str = log_mode.LEVEL_INFO) -> None:
-        if self._job_log_sink is not None:
-            self._job_log_sink.append(
-                (time.strftime("%H:%M:%S"), source, level, str(message)))
+        self._record_session_entry(source, message, level)
 
     def _job_last_error_line(self) -> str:
         for _stamp, _src, level, text in reversed(self._job_log_sink or []):
             if level == log_mode.LEVEL_ERROR and text:
                 return text
         return ""
+
+    def _preflight_autocad(self, *, require_drawing: bool = False) -> str | None:
+        """Первоочередная проверка запущенного AutoCAD (и открытого DWG при ``require_drawing``).
+
+        Возвращает ``None``, если AutoCAD готов, иначе подробный текст причины.
+        """
+        try:
+            check_autocad_available(require_drawing=require_drawing)
+        except AcadBuilderError as exc:
+            return str(exc)
+        return None
 
     def _start_job_queue(self) -> None:
         if self._job_runner_active:
@@ -3557,6 +4118,17 @@ class SurveyApp(ctk.CTk):
             return
         if self.step0_fast_mode_var.get():
             self._set_status("Для очереди выключите быстрый режим поиска на Шаге 0.", warn=True)
+            return
+        acad_error = self._preflight_autocad(require_drawing=False)
+        if acad_error:
+            brief = acad_error.splitlines()[0].strip()
+            msg = (
+                "Очередь не запущена (AutoCAD не запущен, дальнейшие шаги пропущены): "
+                f"{acad_error}"
+            )
+            self._log_line(msg, level=log_mode.LEVEL_ERROR)
+            self.data_status_var.set(f"Очередь пропущена: {brief}")
+            self._set_status(f"Очередь пропущена — сначала запустите AutoCAD ({brief})", error=True)
             return
         for task in self._job_tasks:
             if task["info"] and task["status"] != "готово":
@@ -3592,6 +4164,21 @@ class SurveyApp(ctk.CTk):
 
     def _job_start_task(self, task: dict[str, Any]) -> None:
         info = task["info"]
+        acad_error = self._preflight_autocad(require_drawing=False)
+        if acad_error:
+            brief = acad_error.splitlines()[0].strip()
+            self._job_stop_requested = True
+            msg = (
+                f"Очередь остановлена перед заданием {info.title} "
+                f"(AutoCAD не запущен, дальнейшие шаги пропущены): {acad_error}"
+            )
+            self._log_line(msg, level=log_mode.LEVEL_ERROR)
+            task["status"] = "пропущено"
+            task["detail"] = f"AutoCAD не запущен — шаги пропущены ({brief})"
+            self._job_finish_queue()
+            self.data_status_var.set(f"Очередь остановлена — AutoCAD не запущен ({brief})")
+            self._set_status(f"Очередь остановлена — сначала запустите AutoCAD ({brief})", error=True)
+            return
         data_dir = job_queue.data_dir_for(task["path"])
         try:
             data_dir.mkdir(parents=True, exist_ok=True)
@@ -3603,12 +4190,22 @@ class SurveyApp(ctk.CTk):
             return
         task["status"] = "выполняется"
         task["detail"] = "автопоток: адрес → PDF → разбор…"
+        # Сброс сеанса — до создания _job_log_sink, иначе первая строка
+        # session_log.txt путает пользователя: «Начните с загрузки PDF».
+        self._job_log_sink = None
+        self._suppress_hang_flush = True
+        try:
+            self._reset_session()
+        finally:
+            self._suppress_hang_flush = False
+        with self._session_log_lock:
+            self._session_hang_log.clear()
+            self._post_flushed_counts.clear()
         self._job_log_sink = []
         self._job_started_at = time.strftime("%Y-%m-%d %H:%M:%S")
         self._sink_job("очередь", f"Задание {info.title}; папка {task['path']}")
         # Чистый сеанс и поля Шага 0 под это задание: адрес из имени папки,
         # папка описаний — data (все PDF, обрезки, кэш и JSON падают туда).
-        self._reset_session()
         self._auto_dwg_context = None
         self._step0_outcome = None
         self.step0_address_var.set(info.address)
@@ -3653,7 +4250,15 @@ class SurveyApp(ctk.CTk):
         data_dir = job_queue.data_dir_for(task["path"])
         if context is None or Path(context[1]).resolve() != data_dir.resolve():
             self._job_fail_task(
-                self._job_last_error_line() or "автопоток остановился до разбора")
+                self._job_last_error_line()
+                or getattr(self, "_step0_auto_last_error", "")
+                or "автопоток остановился до разбора")
+            return
+        saved_view = context[3] if len(context) > 3 else None
+        if self._input_incomplete or (hasattr(saved_view, "drawable") and not saved_view.drawable):
+            self._auto_dwg_context = None
+            self._job_fail_task(
+                self._job_last_error_line() or "после разбора PDF нет пригодных контуров для отрисовки")
             return
         task["detail"] = "отрисовка: новый DWG в AutoCAD…"
         self._refresh_data_task_list()
@@ -3675,19 +4280,21 @@ class SurveyApp(ctk.CTk):
 
         Открытый DWG не требуется: чистый AutoCAD без документов — обычное
         состояние перед заданием, новый документ создаётся в нём самом.
-        Создание — с повтором при занятости (add_new_document): между
-        заданиями AutoCAD ещё закрывает предыдущий документ и отклоняет
-        вызовы, а мгновенный отказ губил всё задание (ночь 24–25.11.2026).
+        Создание — с повтором при занятости (add_new_document) и ожиданием
+        готовности документа (ModelSpace/Layers/TextStyles): между заданиями и
+        в первые секунды после Documents.Add() AutoCAD отклоняет вызовы (-2147418111).
         """
+        from acad_builder import _com_retry, _com_setattr, wait_document_ready
         builder = AcadBuilder(self.config_data)
         app = builder.connect_app()
         doc = add_new_document(app)
+        wait_document_ready(doc)
         try:
-            doc.SetVariable("INSUNITS", 2)  # футы, как ждут координаты схемы
+            _com_retry(doc.SetVariable, "INSUNITS", 2)  # футы, как ждут координаты схемы
         except Exception:  # noqa: BLE001
             pass
         try:
-            app.ActiveDocument = doc
+            _com_setattr(app, "ActiveDocument", doc)
         except Exception:  # noqa: BLE001 - Add обычно и так активирует документ
             pass
         return doc
@@ -3712,6 +4319,7 @@ class SurveyApp(ctk.CTk):
 
     def _job_abort_current(self) -> None:
         self._step0_stop.set()
+        self._reset_step0_early()
         if getattr(self, "_step0_running", False):
             self._stop_step0_intake()
         task = self._job_tasks[self._job_current]
@@ -3721,6 +4329,8 @@ class SurveyApp(ctk.CTk):
         self._job_close_task()
 
     def _job_fail_task(self, detail: str) -> None:
+        self._step0_stop.set()
+        self._reset_step0_early()
         task = self._job_tasks[self._job_current]
         task["status"] = "ошибка"
         task["detail"] = detail
@@ -3738,7 +4348,17 @@ class SurveyApp(ctk.CTk):
     def _job_close_task(self) -> None:
         self._job_write_log()
         self._job_log_sink = None
-        self._job_created_doc = None
+        doc, self._job_created_doc = self._job_created_doc, None
+        if doc is not None:
+            try:
+                doc.Close(False)
+            except TypeError:
+                try:
+                    doc.Close()
+                except Exception:  # noqa: BLE001
+                    pass
+            except Exception:  # noqa: BLE001
+                pass
         self._job_phase = ""
         self._refresh_data_task_list()
         if self._job_stop_requested:
@@ -3749,28 +4369,13 @@ class SurveyApp(ctk.CTk):
     def _job_write_log(self) -> None:
         if not (0 <= self._job_current < len(self._job_tasks)):
             return
-        task = self._job_tasks[self._job_current]
-        info = task["info"]
-        lines = [
-            f"Задание: {task['path'].name}",
-            f"Папка: {task['path']}",
-            f"Адрес: {info.address if info else '—'}",
-            f"Старт: {self._job_started_at} · финиш: {time.strftime('%Y-%m-%d %H:%M:%S')}",
-            f"Итог: {task['status']} · {task['detail']}",
-            f"Модель: {self.current_model()}",
-            "-" * 60,
-        ]
-        # В файл пишется весь ход работы, но без механического шума (страницы
-        # OCR, шаги загрузок, технические параметры) и с повторами подряд,
-        # схлопнутыми в одну строку, — иначе лог нечитаем (job_queue).
-        lines.append("Журнал: ход работы без служебных строк и повторов подряд; "
-                     "полный поток — на экранах Шага 0 и Журнала.")
-        lines += job_queue.session_log_lines(self._job_log_sink or [])
-        try:
-            job_queue.session_log_path(task["path"]).write_text(
-                "\n".join(lines) + "\n", encoding="utf-8")
-        except OSError:
-            pass
+        lock = getattr(self, "_session_log_lock", None)
+        raw = self._catch_hang_enabled()
+        if lock is None:
+            self._write_session_log_unlocked(finished=True, raw=raw, for_queue_task=True)
+            return
+        with lock:
+            self._write_session_log_unlocked(finished=True, raw=raw, for_queue_task=True)
 
     def _job_finish_queue(self) -> None:
         for task in self._job_tasks:
@@ -3886,10 +4491,21 @@ class SurveyApp(ctk.CTk):
             checkbox_width=18,
             checkbox_height=18,
         ).grid(row=0, column=0, sticky="w")
+        self.step0_ai_doctor_check = ctk.CTkCheckBox(
+            checks,
+            text="ИИ-доктор автопотока (GPT-6 Luna: чинит сбои браузера)",
+            variable=self.step0_ai_doctor_var,
+            command=self._on_step0_ai_doctor_changed,
+            font=ctk.CTkFont(size=11),
+            text_color=THEME["text_muted"],
+            checkbox_width=18,
+            checkbox_height=18,
+        )
+        self.step0_ai_doctor_check.grid(row=1, column=0, sticky="w", pady=(4, 0))
         ctk.CTkLabel(
             checks, text="Режим поиска на портале", text_color=THEME["text_muted"],
             font=ctk.CTkFont(size=11, weight="bold"), anchor="w",
-        ).grid(row=1, column=0, sticky="w", pady=(8, 2))
+        ).grid(row=2, column=0, sticky="w", pady=(8, 2))
         self.step0_portal_mode_switch = ctk.CTkSegmentedButton(
             checks, values=list(STEP0_PORTAL_MODES), variable=self.step0_portal_mode_var,
             command=self._step0_portal_mode_changed, height=30,
@@ -3897,9 +4513,9 @@ class SurveyApp(ctk.CTk):
             selected_color=THEME["btn_primary"], selected_hover_color=THEME["btn_primary_hover"],
             font=ctk.CTkFont(size=11),
         )
-        self.step0_portal_mode_switch.grid(row=2, column=0, sticky="ew")
+        self.step0_portal_mode_switch.grid(row=3, column=0, sticky="ew")
         fast_row = ctk.CTkFrame(checks, fg_color="transparent")
-        fast_row.grid(row=3, column=0, sticky="w", pady=(5, 0))
+        fast_row.grid(row=4, column=0, sticky="w", pady=(5, 0))
         ctk.CTkLabel(
             fast_row, text="Пауза быстрого режима:", font=ctk.CTkFont(size=11),
             text_color=THEME["text_muted"],
@@ -3921,7 +4537,39 @@ class SurveyApp(ctk.CTk):
             checks, text="⚡",
             text_color=THEME["text_dim"], font=ctk.CTkFont(size=10),
             justify="left", wraplength=410,
-        ).grid(row=4, column=0, sticky="w", pady=(4, 0))
+        ).grid(row=5, column=0, sticky="w", pady=(4, 0))
+        browser_row = ctk.CTkFrame(checks, fg_color="transparent")
+        browser_row.grid(row=6, column=0, sticky="ew", pady=(6, 0))
+        browser_row.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(
+            browser_row, text="Браузер:", font=ctk.CTkFont(size=11),
+            text_color=THEME["text_muted"], anchor="w",
+        ).grid(row=0, column=0, sticky="w", padx=(0, 8))
+        self.step0_browser_menu = ctk.CTkOptionMenu(
+            browser_row,
+            values=list(browser_save.PREFERRED_BROWSER_OPTIONS.values()),
+            variable=self.preferred_browser_var,
+            height=28,
+            fg_color=THEME["bg_editor"],
+            button_color=THEME["btn_secondary"],
+            button_hover_color=THEME["btn_secondary_hover"],
+            font=ctk.CTkFont(size=11),
+            command=self._on_preferred_browser_changed,
+        )
+        self.step0_browser_menu.grid(row=0, column=1, sticky="ew")
+        self.step0_catch_hang_check = ctk.CTkCheckBox(
+            checks,
+            text="Ловим зависание программы",
+            variable=self.catch_hang_var,
+            command=self._on_catch_hang_changed,
+            font=ctk.CTkFont(size=11),
+            text_color=THEME["text_muted"],
+            checkbox_width=18,
+            checkbox_height=18,
+            fg_color=THEME["btn_primary"],
+            hover_color=THEME["btn_primary_hover"],
+        )
+        self.step0_catch_hang_check.grid(row=7, column=0, sticky="w", pady=(6, 0))
         folder_row = ctk.CTkFrame(panel, fg_color="transparent")
         folder_row.grid(row=4, column=0, sticky="ew", padx=16, pady=(4, 0))
         folder_row.grid_columnconfigure(0, weight=1)
@@ -4054,20 +4702,7 @@ class SurveyApp(ctk.CTk):
         return var is not None and str(var.get()) == STEP_TAB_DEEDS
 
     def _set_step0_report(self, content: str) -> None:
-        box = getattr(self, "step0_report_box", None)
-        if box is None:
-            return
-        target = getattr(box, "_textbox", box)
-        try:
-            target.configure(state="normal")
-        except Exception:  # noqa: BLE001
-            pass
-        box.delete("1.0", "end")
-        box.insert("1.0", content)
-        try:
-            target.configure(state="disabled")
-        except Exception:  # noqa: BLE001
-            pass
+        _render_log_textbox(getattr(self, "step0_report_box", None), content)
 
     @staticmethod
     def _step0_timestamp(message: str) -> str:
@@ -4076,11 +4711,9 @@ class SurveyApp(ctk.CTk):
 
     def _step0_log(self, message: str, level: str = log_mode.LEVEL_INFO) -> None:
         self._step0_lines.append((level, self._step0_timestamp(message)))
+        del self._step0_lines[:-500]
         self._render_step0_log()
-        # Полный лог сессии задания очереди («Данные») пишется в его data.
-        if getattr(self, "_job_log_sink", None) is not None:
-            self._job_log_sink.append(
-                (time.strftime("%H:%M:%S"), "шаг0", level, str(message)))
+        self._record_session_entry("шаг0", message, level)
         try:
             tel = getattr(self, "_telemetry", None)
             if tel is not None and tel.active:
@@ -4093,6 +4726,10 @@ class SurveyApp(ctk.CTk):
             pass
 
     def _render_step0_log(self) -> None:
+        if getattr(self, "_defer_log_render", False):
+            self._dirty_step0_log = True
+            return
+        self._dirty_step0_log = False
         visible = log_mode.filter_entries(self._step0_lines, self._log_mode())
         self._set_step0_report("\n".join(visible) or STEP0_EMPTY_REPORT)
 
@@ -4159,9 +4796,25 @@ class SurveyApp(ctk.CTk):
         if self.step0_fast_mode_var.get():
             self._set_status("Для автопотока выберите надёжный или оптимальный поиск: быстрый режим может не проверить адрес и CAPTCHA.", warn=True)
             return
+        acad_error = self._preflight_autocad(require_drawing=False)
+        if acad_error:
+            brief = acad_error.splitlines()[0].strip()
+            self._step0_auto_last_error = f"AutoCAD не запущен — дальнейшие шаги пропущены ({brief})"
+            msg = (
+                "Автопоток не запущен (AutoCAD не включён — дальнейшие шаги пропущены, "
+                f"поиск адреса, сбор PDF и запросы к ИИ не выполнялись): {acad_error}"
+            )
+            self._step0_log(msg, level=log_mode.LEVEL_ERROR)
+            self._log_line(msg, level=log_mode.LEVEL_ERROR)
+            self._set_status(f"Автопоток пропущен — сначала запустите AutoCAD ({brief})", error=True)
+            return
         self._step0_auto_stage = "portal"
         self._step0_auto_address = address
         self._step0_auto_identity = None
+        self._step0_our_old_tried = False
+        self._step0_our_new_backup = None
+        self._step0_auto_last_error = ""
+        self._step0_auto_skip_failed = {}
         self._reset_step0_early()
         self._step0_stop.clear()
         self._start_step0_portal_lookup()
@@ -4170,14 +4823,30 @@ class SurveyApp(ctk.CTk):
             return
         self.step0_auto_button.configure(state="disabled")
         self.step0_stop_button.configure(state="normal")
-        self._step0_log("Автопоток: поиск адреса → сбор PDF → поиск и разбор описаний; возможны платные запросы. AutoCAD не запускается автоматически. После ручной отрисовки активный документ сохраняется под новым именем в папке описаний, даже если результат неполный.", level=log_mode.LEVEL_KEY)
+        self._step0_log(
+            "Автопоток: поиск адреса → сбор PDF → разбор описаний → новый DWG в AutoCAD (возможны платные запросы)."
+            if self._job_runner_active else
+            "Автопоток: поиск адреса → сбор PDF → поиск и разбор описаний; возможны платные запросы. AutoCAD не запускается автоматически. После ручной отрисовки активный документ сохраняется под новым именем в папке описаний, даже если результат неполный.",
+            level=log_mode.LEVEL_KEY,
+        )
 
-    def _reset_step0_early(self) -> None:
+    def _reset_step0_early(self, *, keep_stream: bool = False) -> None:
         """Сбрасывает состояние раннего сбора (наш участок до соседей)."""
         self._step0_early_active = False
         self._step0_early_phase = ""
         self._step0_neighbour_lots = None
         self._step0_our_outcome = None
+        if not keep_stream:
+            self._stop_auto_stream()
+
+    def _stop_auto_stream(self) -> None:
+        """Останавливает фоновый поток разбора автопотока и очищает его состояние."""
+        session = getattr(self, "_auto_stream_session", None)
+        self._auto_stream_session = None
+        if session is not None:
+            session.stop()
+        self._auto_stream_batch = None
+        self._auto_stream_jobs = ()
 
     def _stop_auto_transition(self, message: str) -> None:
         self._step0_auto_stage = None
@@ -4235,6 +4904,16 @@ class SurveyApp(ctk.CTk):
         self._step0_portal_running = True
         self.step0_portal_button.configure(state="disabled", text="⏳ Ищу адрес…")
         self.step0_run_button.configure(state="disabled")
+        if getattr(self, "_job_log_sink", None) is None:
+            lock = getattr(self, "_session_log_lock", None)
+            if lock is not None:
+                with lock:
+                    self._session_hang_log.clear()
+                    self._post_flushed_counts.clear()
+            else:
+                self._session_hang_log.clear()
+                self._post_flushed_counts.clear()
+            self._session_hang_started_at = time.strftime("%Y-%m-%d %H:%M:%S")
         self._step0_lines = [(log_mode.LEVEL_KEY, self._step0_timestamp(
             f"Ищу {address!r}: OCR читает Block/Lot/Borough; Vision получает карту и адрес. "
             "При неудаче OCR в надёжном сценарии Vision получит левую половину карточки, включая видимые личные данные."
@@ -4253,12 +4932,24 @@ class SurveyApp(ctk.CTk):
                 "Надёжный режим: OCR готовится заранее; проверка после паузы, "
                 "при неудаче один повтор без частых снимков."
             )))
+        for lvl, stamped_msg in self._step0_lines:
+            stamp_val, body_val = self._strip_step0_stamp(stamped_msg)
+            self._record_session_entry(
+                "шаг0", body_val, lvl, stamp=stamp_val, to_job_sink=False,
+            )
         self._render_step0_log()
         self._set_status("Шаг 0: ищу адрес в текущем окне браузера…")
+        ai_doc_var = getattr(self, "step0_ai_doctor_var", None)
+        use_ai_doctor = bool(
+            self._step0_auto_stage == "portal"
+            and (ai_doc_var is None or ai_doc_var.get())
+            and ui_doctor.enabled_in_config(cfg)
+        )
         self._start_background(
             self._step0_portal_worker,
             args=(address, folder, cfg, provider, model, target["api_key"], key_secret,
-                  bool(self.step0_fast_mode_var.get()), fast_pause, bool(self.step0_optimal_mode_var.get())),
+                  bool(self.step0_fast_mode_var.get()), fast_pause, bool(self.step0_optimal_mode_var.get()),
+                  use_ai_doctor),
         )
 
     def _step0_portal_worker(
@@ -4273,16 +4964,24 @@ class SurveyApp(ctk.CTk):
         fast_mode: bool = False,
         fast_pause: float = nyc_portal.FAST_SCREEN_CHECK_PAUSE_SEC,
         optimal_mode: bool = False,
+        use_ai_doctor: bool = False,
     ) -> None:
         """Browser UI, screenshot and Vision run off the Tk thread."""
+        portal_generation = getattr(self._worker_context, "generation", self._generation)
+
         def progress(line: str) -> None:
             important = line.startswith((
                 "для этого окна нет подходящих координат",
                 "сохранённая область формы не подошла",
                 "быстрая проверка карточки не удалась",
                 "локальный OCR не прочитал карточку",
+                "ИИ-доктор",
             ))
-            self._post("step0_portal_notice" if important else "step0_progress", self._step0_timestamp(line))
+            self._post(
+                "step0_portal_notice" if important else "step0_progress",
+                self._step0_timestamp(line),
+                generation=portal_generation,
+            )
 
         def identified(capture: Any) -> None:
             # Block/Lot уже прочитаны: GUI может качать наш участок, пока
@@ -4290,7 +4989,20 @@ class SurveyApp(ctk.CTk):
             self._post("step0_portal_identified", (
                 address, capture.borough, capture.block, capture.lot,
                 capture.details_source, str(capture.map_image),
-            ))
+            ), generation=portal_generation)
+
+        doctor_session = None
+        if use_ai_doctor:
+            doctor_session = ui_doctor.UiDoctorSession(
+                cfg=cfg,
+                key_secret=key_secret,
+                explicit_provider=provider,
+                explicit_api_key=api_key,
+                folder=folder,
+                progress=progress,
+                should_stop=self._step0_stop.is_set,
+                on_usage=lambda u: self._post("round_usages", [u], generation=portal_generation),
+            )
 
         try:
             result = nyc_portal.lookup_parcel(
@@ -4306,11 +5018,12 @@ class SurveyApp(ctk.CTk):
                 fast_pause_sec=fast_pause,
                 on_identified=identified,
                 **({"optimal_mode": True} if optimal_mode else {}),
+                **({"ui_doctor": doctor_session} if doctor_session is not None else {}),
             )
         except Exception as exc:  # noqa: BLE001 - browser, OCR and provider failures
-            self._post("step0_portal_done", ("error", f"{type(exc).__name__}: {exc}"))
+            self._post("step0_portal_done", ("error", f"{type(exc).__name__}: {exc}"), generation=portal_generation)
             return
-        self._post("step0_portal_done", ("ok", result))
+        self._post("step0_portal_done", ("ok", result), generation=portal_generation)
 
     def _handle_step0_portal_identified(self, payload: Any) -> None:
         """Block/Lot известны до ответа про соседей: качаем наш участок сразу.
@@ -4342,6 +5055,15 @@ class SurveyApp(ctk.CTk):
         self.step0_block_var.set(str(block))
         self.step0_lot_var.set(str(lot))
         self._step0_auto_identity = (address, str(borough), str(block), str(lot))
+        acad_error = self._preflight_autocad(require_drawing=False)
+        if acad_error:
+            brief = acad_error.splitlines()[0].strip()
+            self._step0_stop.set()
+            self._step0_auto_last_error = f"AutoCAD закрыт — дальнейшие шаги пропущены ({brief})"
+            self._stop_auto_transition(
+                f"Автопоток остановлен (AutoCAD не запущен — дальнейшие шаги пропущены): {acad_error}"
+            )
+            return
         self._step0_early_active = True
         self._step0_early_phase = "our"
         self._step0_neighbour_lots = None
@@ -4364,12 +5086,13 @@ class SurveyApp(ctk.CTk):
             return
         lots = list(self._step0_neighbour_lots or [])
         if not lots:
-            self._reset_step0_early()
+            self._reset_step0_early(keep_stream=True)
             self._auto_submit_step0_outcome(our)
             return
         self._step0_early_phase = "neighbours"
+        our_prefix = "наш участок уже собран" if our.ok else "наш участок не собран"
         self._step0_log(
-            "Автопоток: наш участок уже собран; докачиваю соседей: "
+            f"Автопоток: {our_prefix}; докачиваю соседей: "
             + ", ".join(str(value) for value in lots) + ".",
             level=log_mode.LEVEL_KEY)
         self._start_step0_intake(neighbours_override=lots, include_our=False)
@@ -4377,7 +5100,7 @@ class SurveyApp(ctk.CTk):
             self._step0_log(
                 "Автопоток: сбор соседей не запустился — продолжаю с нашим участком.",
                 level=log_mode.LEVEL_WARN)
-            self._reset_step0_early()
+            self._reset_step0_early(keep_stream=True)
             self._auto_submit_step0_outcome(our)
 
     def _finish_step0_portal_lookup(self, status: str, payload: Any) -> None:
@@ -4446,16 +5169,9 @@ class SurveyApp(ctk.CTk):
         )
         if result.notes:
             self._step0_log(f"Примечание Vision: {result.notes}")
-        _angles = getattr(result, "front_street_angles", None) or {}
-        if any(value is not None for value in _angles.values()):
-            _labels = {"llm": "ИИ", "python_hough_lines": "код (отрезки)",
-                       "python_structure_tensor": "код (градиенты)"}
-            _shown = ", ".join(
-                f"{_labels.get(key, key)} {value:.0f}°" if value is not None else f"{_labels.get(key, key)} —"
-                for key, value in _angles.items()
-            )
-            self._step0_log(f"Угол фронтальной улицы к северу: {_shown} — значения в JSON-кэше снимка карты.")
-        self._step0_log(f"Vision получил обрезку карты: {result.map_image}; адрес передан текстом.")
+        map_name = Path(result.map_image).name if getattr(result, "map_image", None) else ""
+        if map_name:
+            self._step0_log(f"Снимок карты: {map_name}")
         if self._step0_auto_stage == "portal":
             if str(self.step0_address_var.get() or "").strip() != self._step0_auto_address:
                 self._stop_auto_transition("Автопоток остановлен: адрес изменился во время поиска.")
@@ -4472,6 +5188,14 @@ class SurveyApp(ctk.CTk):
                 )
             if not deed_intake.step0_source_name(result.borough):
                 self._stop_auto_transition("Автопоток остановлен: район не подтверждён или пока не поддерживается (нужен Staten Island, Manhattan, Bronx, Brooklyn или Queens).")
+                return
+            acad_error = self._preflight_autocad(require_drawing=False)
+            if acad_error:
+                brief = acad_error.splitlines()[0].strip()
+                self._step0_auto_last_error = f"AutoCAD не запущен — дальнейшие шаги пропущены ({brief})"
+                self._stop_auto_transition(
+                    f"Автопоток остановлен (AutoCAD не запущен — дальнейшие шаги пропущены): {acad_error}"
+                )
                 return
             self._step0_auto_identity = (self._step0_auto_address, str(result.borough), str(result.block), str(result.lot))
             self._step0_auto_stage = "intake"
@@ -4595,6 +5319,14 @@ class SurveyApp(ctk.CTk):
                 save_config(self.config_data)
             except OSError as exc:
                 dpi_save_error = f"не удалось сохранить DPI в config.json: {exc}"
+        continuing_early = bool(
+            self._step0_early_active and self._step0_early_phase == "neighbours" and not include_our
+        )
+        start_line = (log_mode.LEVEL_KEY, self._step0_timestamp(
+            f"Начинаю сбор: блок {block}, лот {lot}"
+            + (f"; соседи: {', '.join(str(value) for value in neighbours)}" if neighbours else "")
+            + f"; OCR: {ocr_dpi} dpi; папка: {folder}"
+        ))
         self._step0_stop.clear()
         self._step0_running = True
         self._step0_outcome = None
@@ -4602,49 +5334,172 @@ class SurveyApp(ctk.CTk):
         self.step0_to_step1_button.configure(state="disabled")
         self.step0_run_button.configure(state="disabled", text="⏳ Собираю…")
         self.step0_stop_button.configure(state="normal")
-        self._step0_lines = [(log_mode.LEVEL_KEY, self._step0_timestamp(
-            f"Начинаю сбор: блок {block}, лот {lot}"
-            + (f"; соседи: {', '.join(str(value) for value in neighbours)}" if neighbours else "")
-            + f"; OCR: {ocr_dpi} dpi; папка: {folder}"
-        ))]
+        if continuing_early:
+            self._step0_lines.append(start_line)
+        else:
+            self._step0_lines = [start_line]
+            self._stop_auto_stream()
+            if getattr(self, "_job_log_sink", None) is None and self._step0_auto_stage != "intake":
+                lock = getattr(self, "_session_log_lock", None)
+                if lock is not None:
+                    with lock:
+                        self._session_hang_log.clear()
+                        self._post_flushed_counts.clear()
+                else:
+                    self._session_hang_log.clear()
+                    self._post_flushed_counts.clear()
+                self._session_hang_started_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        start_stamp, start_body = self._strip_step0_stamp(start_line[1])
+        self._record_session_entry(
+            "шаг0", start_body, start_line[0], stamp=start_stamp, to_job_sink=False,
+        )
         if dpi_save_error:
-            self._step0_lines.append((log_mode.LEVEL_ERROR, self._step0_timestamp(dpi_save_error)))
+            err_line = (log_mode.LEVEL_ERROR, self._step0_timestamp(dpi_save_error))
+            self._step0_lines.append(err_line)
+            err_stamp, err_body = self._strip_step0_stamp(err_line[1])
+            self._record_session_entry(
+                "шаг0", err_body, err_line[0], stamp=err_stamp, to_job_sink=False,
+            )
         self._render_step0_log()
         self._set_status("Шаг 0: собираю описания участка…")
         borough = str(self.step0_borough_var.get() or "").strip()
         identities = file_metadata.intake_observations(
             block, lot, borough, neighbours, str(self.step0_address_var.get() or ""), self._step0_lookup_snapshot,
         )
-        stream_plan = None
-        self._auto_stream_batch = None
-        self._auto_stream_jobs = ()
+        stream_session = self._auto_stream_session if continuing_early else None
         if self._step0_auto_stage == "intake":
+            if continuing_early:
+                if (stream_session is not None and not stream_session.closed
+                        and not stream_session.stop_event.is_set()):
+                    cont_msg = "Автопоток: докачиваю соседей и добавляю в уже запущенный поиск и разбор."
+                    self._step0_lines.append((log_mode.LEVEL_KEY, self._step0_timestamp(cont_msg)))
+                    self._record_session_entry("шаг0", cont_msg, log_mode.LEVEL_KEY, to_job_sink=False)
+                    self._render_step0_log()
+                else:
+                    stream_session = None
+            else:
+                try:
+                    stream_cfg, stream_provider, stream_model, stream_key, stream_secret = (
+                        self._build_runtime_config())
+                    stream_search_cfg = copy.deepcopy(
+                        stream_cfg.get("multiple_description_search") or {})
+                    stream_search_cfg["enabled"] = True  # только этот автопоток
+                    stream_search_cfg["threshold"] = self._page_search_threshold
+                    stream_cfg["multiple_description_search"] = stream_search_cfg
+                    stream_plan = (stream_cfg, stream_provider, stream_model, stream_key,
+                                   stream_secret, self._current_scale())
+                    stream_session = self._start_auto_stream_session(stream_plan)
+                    self._auto_stream_session = stream_session
+                    stream_msg = (
+                        "Автопоток: каждый PDF пойдёт в поиск страниц и разбор сразу после скачивания, "
+                        "не дожидаясь остальных файлов; OUR OLD — только скачиваю."
+                    )
+                    self._step0_lines.append((log_mode.LEVEL_KEY, self._step0_timestamp(stream_msg)))
+                    self._record_session_entry("шаг0", stream_msg, log_mode.LEVEL_KEY, to_job_sink=False)
+                    self._render_step0_log()
+                except Exception as exc:  # noqa: BLE001 - конвейер необязателен, обычный этап ниже
+                    from multiple_description_errors import safe_exception_reason
+                    stream_session = None
+                    warn_msg = (
+                        f"Автопоток: параллельный разбор по мере скачивания не подготовлен "
+                        f"({safe_exception_reason(exc)}) — соберу файлы и разберу обычным этапом."
+                    )
+                    self._step0_lines.append((log_mode.LEVEL_WARN, self._step0_timestamp(warn_msg)))
+                    self._record_session_entry("шаг0", warn_msg, log_mode.LEVEL_WARN, to_job_sink=False)
+                    self._render_step0_log()
+        early_keep_open = bool(early and self._step0_auto_stage == "intake" and stream_session is not None)
+        ai_doctor_plan: tuple[Any, ...] | None = None
+        ai_doc_var = getattr(self, "step0_ai_doctor_var", None)
+        if self._step0_auto_stage == "intake" and (ai_doc_var is None or ai_doc_var.get()):
             try:
-                stream_cfg, stream_provider, stream_model, stream_key, stream_secret = (
-                    self._build_runtime_config())
-                stream_search_cfg = copy.deepcopy(
-                    stream_cfg.get("multiple_description_search") or {})
-                stream_search_cfg["enabled"] = True  # только этот автопоток
-                stream_cfg["multiple_description_search"] = stream_search_cfg
-                stream_plan = (stream_cfg, stream_provider, stream_model, stream_key,
-                               stream_secret, self._current_scale())
-                self._step0_lines.append((log_mode.LEVEL_KEY, self._step0_timestamp(
-                    "Автопоток: каждый PDF пойдёт в поиск страниц и разбор сразу после скачивания, "
-                    "не дожидаясь остальных файлов; OUR OLD — только скачиваю.")))
-                self._render_step0_log()
-            except Exception:  # noqa: BLE001 - конвейер необязателен, обычный этап ниже
-                stream_plan = None
-                self._step0_lines.append((log_mode.LEVEL_WARN, self._step0_timestamp(
-                    "Автопоток: параллельный разбор по мере скачивания не подготовлен — "
-                    "соберу файлы и разберу обычным этапом.")))
-                self._render_step0_log()
+                doc_cfg, doc_provider, _doc_model, doc_key, doc_secret = self._build_runtime_config()
+            except Exception:  # noqa: BLE001 - возьмём config_data и сохранённый секрет
+                doc_cfg = copy.deepcopy(self.config_data) if isinstance(self.config_data, dict) else {}
+                doc_provider = ""
+                doc_key = ""
+                doc_secret = str(getattr(self, "_last_valid_secret", "") or "")
+            if ui_doctor.enabled_in_config(doc_cfg) or (ai_doc_var is not None and ai_doc_var.get()):
+                ai_doctor_plan = (doc_cfg, doc_provider, doc_key or "", doc_secret or "")
+        acris_open_mode = deed_intake.acris_open_mode_from_config(getattr(self, "config_data", None))
         self._start_background(
             self._step0_worker,
             args=(block, lot, neighbours, folder, bool(self.step0_old_neighbour_var.get()), ocr_dpi,
                   bool(self.step0_fast_mode_var.get()), fast_pause, borough, identities,
-                  self._step0_auto_stage == "intake", stream_plan, self._pdf_wait_sec(),
-                  include_our),
+                  self._step0_auto_stage == "intake", stream_session, self._pdf_wait_sec(),
+                  include_our, early_keep_open, ai_doctor_plan),
+            kwargs={"acris_open_mode": acris_open_mode},
         )
+
+    def _start_auto_stream_session(self, stream_plan: tuple[Any, ...]) -> _AutoStreamSession:
+        """Запускает единый поток поиска+разбора на всё время автопотока."""
+        from multiple_description_runtime import (
+            open_runtime_callbacks, prepare_runtime, provider_target,
+            run_batch_streaming, ROUTERAI_GROK_MODEL,
+        )
+
+        session = _AutoStreamSession(self._generation)
+
+        def stream_jobs() -> Any:
+            while True:
+                job = session.queue.get()
+                if job is None:
+                    return
+                session.jobs_seen.append(job)
+                yield job
+
+        def stream_current() -> bool:
+            return (not session.stop_event.is_set() and not self._step0_stop.is_set()
+                    and not self._closing and session.generation == self._generation)
+
+        def stream_progress(line: str) -> None:
+            self._post("step0_stream_progress", self._step0_timestamp(line),
+                       generation=session.generation)
+
+        def stream_main() -> None:
+            try:
+                cfg2, provider2, model2, key2, secret2, scale2 = stream_plan
+                target, router_key = prepare_runtime(
+                    cfg2, selected_provider=provider2, selected_model=model2,
+                    selected_api_key=key2, key_secret=secret2, current=stream_current)
+                stream_progress(
+                    f"Разбирающая модель: {target.provider} / {target.model}; "
+                    f"лимит изображений {target.image_limit}."
+                )
+                if target.model != model2 or target.provider != provider2:
+                    stream_progress(
+                        f"Выбранная модель без изображений; используется резерв {target.provider} / {target.model}."
+                    )
+                router = provider_target(
+                    cfg2, "routerai", legal_page_search.PRIMARY, key_secret=secret2,
+                    explicit_key=key2 if provider2 == "routerai" else None)
+                hedge = None
+                if target.provider == "hydra" and target.model == "grok-4.7":
+                    try:
+                        hedge = provider_target(cfg2, "routerai", ROUTERAI_GROK_MODEL,
+                                                key_secret=secret2)
+                    except Exception:  # noqa: BLE001 - страховка необязательна
+                        hedge = None
+                with open_runtime_callbacks(target, cfg2, hedge_target=hedge,
+                                            progress=stream_progress) as (send, choose):
+                    batch = run_batch_streaming(
+                        stream_jobs(), cfg2, target=target, search_api_key=router_key,
+                        send=send, choose=choose, search_base_url=router.base_url,
+                        scale=scale2, force_parse=False, key_secret=secret2,
+                        current=stream_current, detail=stream_progress)
+                if not batch.cancelled:
+                    session.box["batch"] = batch
+                    session.box["jobs"] = tuple(session.jobs_seen)
+            except Exception as exc:  # noqa: BLE001 - обычный этап после сбора повторит честно
+                from multiple_description_errors import safe_exception_reason
+                reason = safe_exception_reason(exc)
+                session.box["error"] = reason
+                stream_progress(f"Параллельный разбор по мере скачивания не запустился ({reason}); "
+                                "после сбора разберу обычным этапом.")
+
+        session.thread = threading.Thread(target=stream_main, daemon=True,
+                                          name="step0-stream-parse")
+        session.thread.start()
+        return session
 
     def _step0_worker(
         self,
@@ -4659,17 +5514,34 @@ class SurveyApp(ctk.CTk):
         borough: str = "",
         identities: dict[str, dict] | None = None,
         skip_page_search: bool = False,
-        stream_plan: tuple[Any, ...] | None = None,
+        stream_session: _AutoStreamSession | None = None,
         pdf_wait_sec: float = deed_intake.PDF_WAIT_SEC,
         include_our: bool = True,
+        early_keep_open: bool = False,
+        ai_doctor_plan: tuple[Any, ...] | None = None,
+        acris_open_mode: str = "auto",
     ) -> None:
         """Фоновый сбор: сеть и OCR. Результат возвращается через очередь событий."""
+        worker_generation = getattr(self._worker_context, "generation", self._generation)
+
         def progress(line: str) -> None:
-            self._post("step0_progress", self._step0_timestamp(line))
+            kind = "step0_portal_notice" if line.startswith("ИИ-доктор") else "step0_progress"
+            self._post(kind, self._step0_timestamp(line), generation=worker_generation)
 
         downloads = rcclerk.default_downloads_dir()
-        if deed_intake.step0_source_name(borough) == "ACRIS":
-            progress("ACRIS: список — прямым запросом сразу по 99 строк; документ открою в читалке браузера и нажму дискету (Save) → OK, PDF заберу из «Загрузок»")
+        watch_dirs = rcclerk.candidate_downloads_dirs(downloads)
+        if include_our and (len(watch_dirs) > 1 or downloads != Path.home() / "Downloads"):
+            extra_note = downloads_locator.format_dirs_note(watch_dirs)
+            progress(
+                f"папка «Загрузок» браузера: {downloads}"
+                + (f" (также отслеживаю: {extra_note})" if extra_note else "")
+            )
+        if include_our and deed_intake.step0_source_name(borough) == "ACRIS":
+            mode_norm = deed_intake.normalize_acris_open_mode(acris_open_mode)
+            if mode_norm == "list_img":
+                progress("ACRIS: список — сразу в браузере (режим list_img: BBL → список → клик IMG → Save → OK)")
+            else:
+                progress("ACRIS: список — прямым запросом сразу по 99 строк; документ открою в читалке браузера (при сбое — запасной клик IMG в списке) и нажму Save → OK")
         auto_save = None
         if browser_save.available():
             auto_save = browser_save.auto_save_hook(
@@ -4681,98 +5553,46 @@ class SurveyApp(ctk.CTk):
                 ),
             )
             mode_note = f" (быстрая работа: пауза {fast_pause:g} с)" if fast_mode else ""
-            if deed_intake.step0_source_name(borough) != "ACRIS":
+            if include_our and deed_intake.step0_source_name(borough) != "ACRIS":
                 progress(f"браузер: Ctrl+S сработает только после загрузки PDF; Cloudflare не трогаю{mode_note}")
-        elif deed_intake.step0_source_name(borough) != "ACRIS":
+        elif include_our and deed_intake.step0_source_name(borough) != "ACRIS":
             progress("браузер: авто-Ctrl+S доступен только в Windows; если нужно, сохраните PDF вручную")
-        if skip_page_search:
-            progress("старый поиск страниц пропущен: полный PDF пойдёт в поиск всех описаний")
-        else:
-            progress(f"поиск начала/конца описания: OCR настроен на {ocr_dpi} dpi")
-        if pdf_wait_sec > deed_intake.PDF_WAIT_SEC:
+        if include_our:
+            if skip_page_search:
+                progress("поиск страниц описаний выполнит Шаг 1 по полным PDF")
+            else:
+                progress(f"поиск начала/конца описания: OCR настроен на {ocr_dpi} dpi")
+        if include_our and pdf_wait_sec > deed_intake.PDF_WAIT_SEC:
             progress(f"ожидание PDF в «Загрузках» — долгое ({int(pdf_wait_sec)} с): "
                      "галочка «Ждать долгую капчу» на странице «Данные»")
 
-        # Конвейер автопотока: отдельный поток разбирает PDF по мере их
-        # скачивания, пока этот поток качает следующие. OUR OLD не разбираем.
-        stream_queue: queue.Queue[Any] | None = None
-        stream_thread: threading.Thread | None = None
-        stream_box: dict[str, Any] = {}
-        stream_jobs_seen: list[Any] = []
-        stream_stop = threading.Event()
-        stream_generation = getattr(self._worker_context, "generation", self._generation)
-        stream_queued: set[Path] = set()
+        # Конвейер автопотока: единый поток разбирает PDF по мере их
+        # скачивания в фазах 1 и 2. OUR OLD не разбираем.
         on_record = None
-        if stream_plan is not None:
-            from multiple_description_runtime import (
-                FileJob, open_runtime_callbacks, prepare_runtime, provider_target,
-                run_batch_streaming, ROUTERAI_GROK_MODEL,
-            )
-
-            stream_queue = queue.Queue()
-
-            def stream_jobs() -> Any:
-                while True:
-                    job = stream_queue.get()
-                    if job is None:
-                        return
-                    stream_jobs_seen.append(job)
-                    yield job
-
-            def stream_current() -> bool:
-                return (not stream_stop.is_set() and not self._step0_stop.is_set()
-                        and not self._closing and stream_generation == self._generation)
-
-            def stream_progress(line: str) -> None:
-                self._post("step0_progress", self._step0_timestamp(line),
-                           generation=stream_generation)
-
-            def stream_main() -> None:
-                try:
-                    cfg2, provider2, model2, key2, secret2, scale2 = stream_plan
-                    target, router_key = prepare_runtime(
-                        cfg2, selected_provider=provider2, selected_model=model2,
-                        selected_api_key=key2, key_secret=secret2, current=stream_current)
-                    router = provider_target(
-                        cfg2, "routerai", legal_page_search.PRIMARY, key_secret=secret2,
-                        explicit_key=key2 if provider2 == "routerai" else None)
-                    hedge = None
-                    if target.provider == "hydra" and target.model == "grok-4.7":
-                        try:
-                            hedge = provider_target(cfg2, "routerai", ROUTERAI_GROK_MODEL,
-                                                    key_secret=secret2)
-                        except Exception:  # noqa: BLE001 - страховка необязательна
-                            hedge = None
-                    with open_runtime_callbacks(target, cfg2, hedge_target=hedge,
-                                                progress=stream_progress) as (send, choose):
-                        batch = run_batch_streaming(
-                            stream_jobs(), cfg2, target=target, search_api_key=router_key,
-                            send=send, choose=choose, search_base_url=router.base_url,
-                            scale=scale2, force_parse=False, current=stream_current,
-                            detail=stream_progress)
-                    if not batch.cancelled:
-                        stream_box["batch"] = batch
-                        stream_box["jobs"] = tuple(stream_jobs_seen)
-                except Exception:  # noqa: BLE001 - обычный этап после сбора повторит честно
-                    stream_box["error"] = True
-                    stream_progress("Параллельный разбор по мере скачивания не запустился; "
-                                    "после сбора разберу обычным этапом.")
-
-            stream_thread = threading.Thread(target=stream_main, daemon=True,
-                                             name="step0-stream-parse")
-            stream_thread.start()
+        if stream_session is not None:
+            from multiple_description_runtime import FileJob
 
             def on_record(record: Any) -> None:
                 if record.role == "our" and str(record.tag).upper() == "OLD":
-                    progress(f"  {record.file}: скачан; в автопотоке не разбираю (OUR OLD).")
+                    progress(f"  {record.file}: скачан (OUR OLD — пригодится в резерв, сейчас не разбираю).")
                     return
-                assert stream_queue is not None  # для проверяльщика типов
                 path = folder / str(record.file)
-                if path in stream_queued:
-                    return
-                stream_queued.add(path)
-                stream_queue.put(FileJob(path, record.role == "our" or lot_identity.has_our_prefix(path)))
-                progress(f"  {record.file}: скачан — сразу в поиск страниц и разбор, остальные файлы не жду.")
+                if stream_session.enqueue(FileJob(path, record.role == "our" or lot_identity.has_our_prefix(path))):
+                    progress(f"  {record.file}: скачан — передаю на поиск страниц и разбор.")
+
+        doctor_session = None
+        if ai_doctor_plan is not None:
+            doc_cfg, doc_provider, doc_key, doc_secret = ai_doctor_plan
+            doctor_session = ui_doctor.UiDoctorSession(
+                cfg=doc_cfg,
+                key_secret=str(doc_secret or ""),
+                explicit_provider=str(doc_provider or ""),
+                explicit_api_key=str(doc_key or ""),
+                folder=folder,
+                progress=progress,
+                should_stop=self._step0_stop.is_set,
+                on_usage=lambda u: self._post("round_usages", [u], generation=worker_generation),
+            )
 
         try:
             outcome = deed_intake.collect_deeds(
@@ -4792,27 +5612,24 @@ class SurveyApp(ctk.CTk):
                 on_record=on_record,
                 pdf_wait_sec=pdf_wait_sec,
                 include_our=include_our,
+                acris_open_mode=acris_open_mode,
+                **({"ui_doctor": doctor_session} if doctor_session is not None else {}),
             )
         except deed_intake.IntakeCancelled:
-            stream_stop.set()
-            if stream_queue is not None:
-                stream_queue.put(None)
-            self._post("step0_done", ("cancelled", None))
+            if stream_session is not None:
+                stream_session.stop()
+            self._post("step0_done", ("cancelled", None), generation=worker_generation)
             return
         except Exception as exc:  # noqa: BLE001 - сеть, файлы, PDF — всё возможно
-            stream_stop.set()
-            if stream_queue is not None:
-                stream_queue.put(None)
-            self._post("step0_done", ("error", f"{type(exc).__name__}: {exc}"))
+            if stream_session is not None:
+                stream_session.stop()
+            self._post("step0_done", ("error", f"{type(exc).__name__}: {exc}"), generation=worker_generation)
             return
-        if stream_queue is not None:
-            stream_queue.put(None)
-        if stream_thread is not None:
-            stream_thread.join()
-            if "batch" in stream_box:
-                self._auto_stream_batch = stream_box["batch"]
-                self._auto_stream_jobs = stream_box.get("jobs", ())
-        self._post("step0_done", ("ok", outcome))
+        if stream_session is not None and not early_keep_open:
+            stream_session.close()
+            if stream_session.thread is not None:
+                stream_session.thread.join()
+        self._post("step0_done", ("ok", outcome), generation=worker_generation)
 
     def _stop_step0_intake(self) -> None:
         if self._step0_auto_stage == "portal_cancelled":
@@ -4859,8 +5676,56 @@ class SurveyApp(ctk.CTk):
             self._step0_log(f"Ошибка: {payload}", level=log_mode.LEVEL_ERROR)
             self._set_status(f"Шаг 0: ошибка — {payload}", error=True)
             return
-        outcome = payload
+        early_our_done = (
+            self._step0_auto_stage == "intake"
+            and self._step0_early_active
+            and self._step0_early_phase == "our"
+        )
+        early_neighbours_done = (
+            self._step0_auto_stage == "intake"
+            and self._step0_early_active
+            and self._step0_early_phase == "neighbours"
+        )
+        outcome = (
+            deed_intake.merge_outcomes(self._step0_our_outcome, payload)
+            if early_neighbours_done and self._step0_our_outcome is not None
+            else payload
+        )
         self._step0_outcome = outcome
+        if early_our_done and (self._step0_neighbour_lots is None or self._step0_neighbour_lots):
+            # Промежуточный финиш (только наш участок; соседи ещё в пути):
+            # не пишем преждевременное «Сбор завершён», чтобы не плодить
+            # два итоговых отчёта в session_log.txt.
+            if outcome.ok:
+                self.step0_to_step1_button.configure(state="normal")
+                self._set_status(
+                    f"Шаг 0: наш участок скачан ({len(outcome.records)}), жду соседей…",
+                    key=True, to_job_sink=False,
+                )
+            else:
+                if outcome.missing:
+                    self._step0_log(
+                        "Наш участок: " + "; ".join(outcome.missing),
+                        level=log_mode.LEVEL_ERROR,
+                    )
+                self._set_status(
+                    "Шаг 0: наш участок не скачался; жду номера соседей…",
+                    error=True, to_job_sink=False,
+                )
+            self._step0_our_outcome = outcome
+            if self._step0_neighbour_lots is None:
+                self._step0_log(
+                    f"Автопоток: наш участок скачан (документов: {len(outcome.records)}); "
+                    "жду номера соседей от нейронок."
+                    if outcome.ok else
+                    "Автопоток: наш участок не скачался; жду номера соседей от "
+                    "нейронок — начерчу хотя бы соседа, если его назовут.",
+                    level=log_mode.LEVEL_KEY,
+                )
+            else:
+                self._continue_after_neighbours()
+            return
+
         self._step0_log(f"Сбор завершён: документов в результате — {len(outcome.records)}", level=log_mode.LEVEL_KEY)
         report_text = outcome.report(include_notes=False)
         report_level = log_mode.LEVEL_ERROR if outcome.missing else log_mode.LEVEL_KEY
@@ -4868,9 +5733,7 @@ class SurveyApp(ctk.CTk):
         self._render_step0_log()
         # Отчёт с разделом «Чего не хватает» — тоже в лог задания очереди,
         # иначе в session_log.txt остаётся только «сбор неполный» без причины.
-        if getattr(self, "_job_log_sink", None) is not None:
-            self._job_log_sink.append(
-                (time.strftime("%H:%M:%S"), "шаг0", report_level, report_text))
+        self._record_session_entry("шаг0", report_text, report_level)
         if outcome.ok:
             self.step0_to_step1_button.configure(state="normal")
             self._set_status(
@@ -4883,39 +5746,35 @@ class SurveyApp(ctk.CTk):
                 error=True,
             )
         if self._step0_auto_stage == "intake":
-            if self._step0_early_active and self._step0_early_phase == "our":
-                # Ранний проход: наш участок собран до ответа про соседей.
-                # Даже если наш участок не собрался, автопоток не встаёт:
-                # дождёмся соседей и начертим хотя бы их (указание пользователя).
+            if early_our_done:
                 self._step0_our_outcome = outcome
-                if self._step0_neighbour_lots is None:
-                    self._step0_log(
-                        "Автопоток: наш участок собран; жду номера соседей от "
-                        "нейронок, чтобы докачать соседей." if outcome.ok else
-                        "Автопоток: наш участок не собран; жду номера соседей от "
-                        "нейронок — начерчу хотя бы соседа, если его назовут.",
-                        level=log_mode.LEVEL_KEY)
-                elif self._step0_neighbour_lots:
-                    self._continue_after_neighbours()
-                else:
-                    self._auto_submit_step0_outcome(outcome)
-            elif self._step0_early_active and self._step0_early_phase == "neighbours":
-                merged = (deed_intake.merge_outcomes(self._step0_our_outcome, outcome)
-                          if self._step0_our_outcome is not None else outcome)
-                self._step0_outcome = merged
-                self._reset_step0_early()
+                self._reset_step0_early(keep_stream=True)
+                self._auto_submit_step0_outcome(outcome)
+            elif early_neighbours_done:
+                self._reset_step0_early(keep_stream=True)
+                self._consume_closed_auto_stream()
                 try:
                     deed_store.write_manifest(
-                        Path(merged.folder),
+                        Path(outcome.folder),
                         block=str(self.step0_block_var.get() or ""),
                         lot=str(self.step0_lot_var.get() or ""),
-                        missing=[{"reason": item} for item in merged.missing],
+                        missing=[{"reason": item} for item in outcome.missing],
                     )
                 except Exception:  # noqa: BLE001 - manifest не должен губить автопоток
                     pass
-                self._auto_submit_step0_outcome(merged)
-            else:
                 self._auto_submit_step0_outcome(outcome)
+            else:
+                self._consume_closed_auto_stream()
+                self._auto_submit_step0_outcome(outcome)
+
+    def _consume_closed_auto_stream(self) -> None:
+        session = getattr(self, "_auto_stream_session", None)
+        if session is None or not session.closed:
+            return
+        if not session.stop_event.is_set() and "batch" in session.box:
+            self._auto_stream_batch = session.box["batch"]
+            self._auto_stream_jobs = session.box.get("jobs", ())
+        self._auto_stream_session = None
 
     def _auto_submit_step0_outcome(self, outcome: Any) -> None:
         expected = self._step0_auto_identity
@@ -4950,6 +5809,7 @@ class SurveyApp(ctk.CTk):
             )
         folder = Path(outcome.folder)
         paths: list[Path] = []
+        our_old_paths: list[Path] = []
         roles: dict[Path, bool] = {}
         skipped_old = False
         for record in outcome.records:
@@ -4962,14 +5822,28 @@ class SurveyApp(ctk.CTk):
                 self._stop_auto_transition(f"Автопоток остановлен: собранный PDF недоступен: {name}")
                 return
             if record.role == "our" and str(getattr(record, "tag", "")).upper() == "OLD":
-                # OUR OLD в автопотоке только скачиваем и храним: время на его
-                # поиск страниц и ИИ-разбор не тратим (указание пользователя).
+                if path not in our_old_paths:
+                    our_old_paths.append(path)
                 skipped_old = True
                 continue
             if path not in paths:
                 paths.append(path)
             roles[path] = record.role == "our" or lot_identity.has_our_prefix(path)
-        if skipped_old:
+        if not any(roles.values()) and our_old_paths:
+            # OUR NEW отсутствует среди собранных PDF — сразу берём OUR OLD.
+            for old_p in our_old_paths:
+                if old_p not in paths:
+                    paths.insert(0, old_p)
+                roles[old_p] = True
+            self._step0_our_old_tried = True
+            skipped_old = False
+            lot_tag = lot_identity.lot_from_filename(our_old_paths[0]) or current[3] or "?"
+            self._step0_log(
+                f"Автопоток: OUR NEW недоступен — беру OUR OLD ({our_old_paths[0].name}); "
+                f"в DWG лот будет подписан как OLD {lot_tag}.",
+                level=log_mode.LEVEL_WARN,
+            )
+        elif skipped_old and getattr(self, "_auto_stream_batch", None) is None:
             self._step0_log("Автопоток: OUR OLD скачан и сохранён, но не разбираю — "
                             "в автопотоке разбираются NEW нашего участка и соседи.",
                             level=log_mode.LEVEL_KEY)
@@ -4982,7 +5856,7 @@ class SurveyApp(ctk.CTk):
                 "и начерчу соседей, какие есть.", level=log_mode.LEVEL_WARN)
         # The explicit auto button opts into this mode for the current session only.
         self.multi_pdf_mode_var.set(True)
-        self._on_multi_pdf_mode_changed()
+        self._on_multi_pdf_mode_changed(announce=False)
         if not self._multi_pdf_enabled():
             self._stop_auto_transition("Автопоток остановлен: многоконтурный режим недоступен.")
             return
@@ -4991,6 +5865,23 @@ class SurveyApp(ctk.CTk):
             item.is_main = roles[item.path]
         for error in errors:
             self._step0_log(f"Не открыт собранный PDF: {error}", level=log_mode.LEVEL_ERROR)
+        if not any(item.is_main for item in items) and our_old_paths and not self._step0_our_old_tried:
+            old_items, old_errs = self._make_pdf_set_items(our_old_paths)
+            for error in old_errs:
+                self._step0_log(f"Не открыт OUR OLD PDF: {error}", level=log_mode.LEVEL_ERROR)
+            if old_items:
+                for old_item in old_items:
+                    old_item.is_main = True
+                    roles[old_item.path] = True
+                items = [*old_items, *items]
+                paths = [item.path for item in items]
+                self._step0_our_old_tried = True
+                lot_tag = lot_identity.lot_from_filename(old_items[0].path) or current[3] or "?"
+                self._step0_log(
+                    f"Автопоток: OUR NEW не открылся — беру OUR OLD ({old_items[0].path.name}); "
+                    f"в DWG лот будет подписан как OLD {lot_tag}.",
+                    level=log_mode.LEVEL_WARN,
+                )
         if not items:
             self._stop_auto_transition("Автопоток остановлен: ни один собранный PDF не открылся — начертить нечего.")
             return
@@ -5001,6 +5892,32 @@ class SurveyApp(ctk.CTk):
                 "Автопоток: часть собранных PDF не открылась — продолжаю с "
                 "открывшимися.", level=log_mode.LEVEL_WARN)
             paths = [item.path for item in items]
+        session = getattr(self, "_auto_stream_session", None)
+        if session is not None:
+            session.close()
+            if session.thread is not None and session.thread.is_alive():
+                self._step0_auto_stage = "parse"
+                self._busy = True
+                self._set_controls_busy(True)
+                self.progress.start()
+                self.step0_stop_button.configure(state="normal")
+                self._step0_log(
+                    "Автопоток: жду завершения уже запущенного разбора скачанных файлов…",
+                    level=log_mode.LEVEL_KEY,
+                )
+
+                def wait_stream() -> None:
+                    session.thread.join()
+                    self._post("step0_stream_done", (session, items, paths, roles))
+
+                self._start_background(wait_stream)
+                return
+            self._consume_closed_auto_stream()
+        self._finish_auto_submit_step0(items, paths, roles)
+
+    def _finish_auto_submit_step0(
+        self, items: list[Any], paths: list[Path], roles: dict[Path, bool],
+    ) -> None:
         stream_batch = getattr(self, "_auto_stream_batch", None)
         stream_jobs = getattr(self, "_auto_stream_jobs", ())
         self._auto_stream_batch = None
@@ -5039,15 +5956,29 @@ class SurveyApp(ctk.CTk):
                 self._ready_source_signature = None
                 self._input_incomplete = True
                 self._step0_auto_stage = "parse"
-                self._step0_log(
-                    "Автопоток: разбор шёл одновременно со скачиванием — использую готовый результат; "
-                    "повторно файлы не разбираю.", level=log_mode.LEVEL_KEY)
+                if not getattr(self, "_job_runner_active", False):
+                    self._step0_log(
+                        "Автопоток: разбор шёл одновременно со скачиванием — использую готовый результат; "
+                        "повторно файлы не разбираю.", level=log_mode.LEVEL_KEY)
                 self._handle_multi_pdf_done(stream_view, self._running_source_signature)
                 return
             self._step0_log("Автопоток: параллельный результат не подошёл к собранному набору — "
                             "разберу обычным этапом.", level=log_mode.LEVEL_WARN)
+        acad_error = self._preflight_autocad(require_drawing=False)
+        if acad_error:
+            brief = acad_error.splitlines()[0].strip()
+            self._step0_auto_last_error = f"AutoCAD не запущен — дальнейшие шаги пропущены ({brief})"
+            self._stop_auto_transition(
+                "Автопоток остановлен перед разбором PDF "
+                f"(AutoCAD не запущен — дальнейшие шаги пропущены): {acad_error}"
+            )
+            return
         self._step0_auto_stage = "parse"
-        self._step0_log(f"Автопоток: передаю {len(items)} полных PDF на поиск всех описаний. AutoCAD не запускаю.", level=log_mode.LEVEL_KEY)
+        self._step0_log(
+            f"Автопоток: передаю {len(items)} полных PDF на поиск всех описаний"
+            + ("." if getattr(self, "_job_runner_active", False) else ". AutoCAD не запускаю."),
+            level=log_mode.LEVEL_KEY,
+        )
         try:
             self._submit_pdf_set(items, scene_mode="update", fresh=True)
         except Exception as exc:  # noqa: BLE001 - invalid configuration or failed worker startup
@@ -5118,8 +6049,9 @@ class SurveyApp(ctk.CTk):
             self._set_status(f"Шаг 0: файл не принят — {exc}", error=True)
             return
         if record is None:
+            checked_dirs = ", ".join(str(p) for p in rcclerk.candidate_downloads_dirs())
             self._set_status(
-                "Шаг 0: в «Загрузках» нет нового PDF. Скачайте документ в браузере и повторите.",
+                f"Шаг 0: в «Загрузках» ({checked_dirs}) нет нового PDF. Скачайте документ в браузере и повторите.",
                 warn=True,
             )
             return
@@ -5791,6 +6723,14 @@ class SurveyApp(ctk.CTk):
         """Шаг 4: область берётся из выделения в AutoCAD; оффсеты ставятся в ней и пишутся в чертёж."""
         if self._busy or getattr(self, "_source_role_dialog", None) is not None:
             return
+        acad_error = self._preflight_autocad(require_drawing=True)
+        if acad_error:
+            self._log_line(
+                f"Шаг 4 пропущен (AutoCAD недоступен, дальнейшие шаги пропущены): {acad_error}",
+                level=log_mode.LEVEL_ERROR,
+            )
+            self._handle_offsets_result(None, f"{acad_error}\n\nДальнейшие шаги пропущены.")
+            return
         scale = self._current_scale()
         cfg, _provider, _model, _key, _secret = self._build_runtime_config()
         self._busy = True
@@ -5920,6 +6860,16 @@ class SurveyApp(ctk.CTk):
                 "(например 0.5) или оставьте поле пустым — тогда высота берётся по масштабу."
             )
             self._set_status("Шаг 2 не выполнен: неверная высота текста подписей", error=True)
+            return
+        acad_error = self._preflight_autocad(require_drawing=True)
+        if acad_error:
+            self._log_line(
+                f"Шаг 2 пропущен (AutoCAD недоступен, дальнейшие шаги пропущены): {acad_error}",
+                level=log_mode.LEVEL_ERROR,
+            )
+            self._handle_feature_label_result(
+                None, f"{acad_error}\n\nДальнейшие шаги пропущены.", mode,
+            )
             return
         cfg, _provider, _model, _key, _secret = self._build_runtime_config()
         self._busy = True
@@ -6179,7 +7129,34 @@ class SurveyApp(ctk.CTk):
     def _multi_pdf_enabled(self) -> bool:
         return bool(self._multi_pdf_active)
 
-    def _on_multi_pdf_mode_changed(self) -> None:
+    def _current_vision_format_code(self) -> str:
+        label = str(self.vision_format_var.get() or "Авто").strip()
+        return _VISION_FORMAT_CODES.get(label, "auto")
+
+    def _on_vision_format_changed(self, chosen: str | None = None) -> None:
+        code = _VISION_FORMAT_CODES.get(
+            str(chosen or self.vision_format_var.get() or "").strip(), "auto"
+        )
+        label = _VISION_FORMAT_LABELS[code]
+        self.vision_format_var.set(label)
+        for sw_name in ("step1_image_format_switch", "data_image_format_switch"):
+            sw = getattr(self, sw_name, None)
+            setter = getattr(sw, "set", None)
+            if callable(setter):
+                try:
+                    setter(label)
+                except Exception:  # noqa: BLE001
+                    pass
+        self.config_data.setdefault("api", {})["vision_output_format"] = code
+        self._persist_ai_preferences(report_error=False)
+        fmt_desc = {
+            "auto": "Авто (PNG для векторных PDF, JPEG 4:4:4 для сканов)",
+            "png": "PNG без сжатия",
+            "jpeg": "JPEG (компактнее)",
+        }[code]
+        self._set_status(f"Формат страниц для ИИ: {fmt_desc}.")
+
+    def _on_multi_pdf_mode_changed(self, *, announce: bool = True) -> None:
         """Change the PDF workflow in memory without mixing existing results."""
         old = self._multi_pdf_enabled()
         new = bool(self.multi_pdf_mode_var.get())
@@ -6202,8 +7179,9 @@ class SurveyApp(ctk.CTk):
             self._refresh_pdf_selection_ui()
             self._refresh_parse_actions()
             self._redraw_preview_canvas()
-        label = "тест всех описаний (ИИ, возможны платные запросы)" if new else "обычный"
-        self._set_status(f"Режим PDF: {label}. Для обработки выберите PDF или запустите разбор заново.", key=True)
+        if announce:
+            label = "тест всех описаний (ИИ, возможны платные запросы)" if new else "обычный"
+            self._set_status(f"Режим PDF: {label}. Для обработки выберите PDF или запустите разбор заново.", key=True)
 
     def _current_source_mode(self) -> str:
         return str(self.source_mode_var.get() or "📝 Текст")
@@ -6322,8 +7300,6 @@ class SurveyApp(ctk.CTk):
         return plans
 
     def _scene_suspicion_reports(self) -> list[tuple[str, LotSuspicionReport]]:
-        if self._multi_scene_handoff is not None:
-            return []  # legacy single-lot checks are not the multi-document workflow
         return [(name, plan.suspicion) for name, plan in self._scene_plans() if plan.suspicion is not None]
 
     def _plan_diagnostic_items(self, plan: DrawPlan) -> list[SuspicionItem]:
@@ -6331,7 +7307,7 @@ class SurveyApp(ctk.CTk):
         items = list(plan.suspicion.items) if plan.suspicion is not None else []
         outcome = self._plan_outcomes.get(id(plan))
         if outcome is not None:
-            for index, suspicion in enumerate(outcome.typo_suspicions, 1):
+            for index, suspicion in enumerate(getattr(outcome, "typo_suspicions", ()) or (), 1):
                 summary = suspicion.short_summary()
                 items.append(SuspicionItem(
                     code=f"source_typo_{index}", severity="warn",
@@ -6416,22 +7392,16 @@ class SurveyApp(ctk.CTk):
         self._refresh_log_view()
 
     def _refresh_log_view(self) -> None:
+        if getattr(self, "_defer_log_render", False):
+            self._dirty_main_log = True
+            return
+        self._dirty_main_log = False
         box = getattr(self, "log_box", None)
         if box is None:
             return
-        target = getattr(box, "_textbox", box)
-        try:
-            target.configure(state="normal")
-        except Exception:  # noqa: BLE001
-            pass
-        box.delete("1.0", "end")
         lines = log_mode.filter_entries(list(getattr(self, "_log", []))[-300:], self._log_mode())
-        content = "\n".join(reversed(lines)) if lines else "Журнал пуст"
-        box.insert("1.0", content)
-        try:
-            target.configure(state="disabled")
-        except Exception:  # noqa: BLE001
-            pass
+        content = "\n".join(lines) if lines else "Журнал пуст"
+        _render_log_textbox(box, content)
 
     def _clear_neighbors_scene(self) -> None:
         """Убирает всех соседей со сцены предпросмотра и из вкладки «Соседи»."""
@@ -7347,6 +8317,11 @@ class SurveyApp(ctk.CTk):
                     provider_cfg["models"] = [model, *models]
             hydra_persist = providers.setdefault("hydra", {})
             hydra_persist["reasoning_by_model"] = dict(self._reasoning_by_model)
+            api["vision_output_format"] = self._current_vision_format_code()
+            cfg.setdefault("deed_intake", {})["preferred_browser"] = (
+                browser_save.preferred_browser_key_for_label(self.preferred_browser_var.get())
+            )
+            cfg.setdefault("deed_intake", {})["ai_doctor_enabled"] = bool(self.step0_ai_doctor_var.get())
             api["consensus"] = {
                 "passes": self.current_passes_count(),
                 "pass2_provider": pass2_pid,
@@ -8512,6 +9487,8 @@ class SurveyApp(ctk.CTk):
         self._auto_dwg_context = None
         self._multi_scene_handoff = None
         self._preview_main_plan = None
+        self._manual_main_source = None
+        self._last_scene_sheet_origin = None
         self._slide_undo = []
         self._pdf_set_main_plan = None
         self._pdf_set_scene_neighbors.clear()
@@ -8599,12 +9576,29 @@ class SurveyApp(ctk.CTk):
             item.issues = []
         self._neighbor_report = None
         self._slide_undo = []
+        self._last_scene_sheet_origin = None
         self._last_active_plan = self._preview_main_plan or (neighbors[0].plan if neighbors else None)
-        self._last_suspicion_report = None
+        self._last_suspicion_report = (
+            self._last_active_plan.suspicion if self._last_active_plan is not None else None
+        )
         self._ready_source_signature = None
         self._input_incomplete = True
         self.preview_mode_var.set("📐 Схема CAD")
         self.preview_mode_switch.set("📐 Схема CAD")
+        self._refresh_suspicion_badge()
+        self._refresh_checks_list()
+        self._refresh_neighbors_list()
+        self._refresh_result_stats(self._last_active_plan)
+        if self._last_active_plan is not None:
+            self._update_closure_badge(
+                self._last_active_plan.closure.short_report(),
+                self._last_active_plan.closure.distance,
+            )
+            self._set_inspector_text(self._build_inspector_report(self._last_active_plan))
+        else:
+            self._update_closure_badge("Closure Error: —", None)
+            self._render_empty_inspector()
+        self._refresh_stepper()
         self._redraw_preview_canvas()
 
     def _multi_scene_can_add(self) -> bool:
@@ -8690,12 +9684,14 @@ class SurveyApp(ctk.CTk):
                 self._plan_outcomes.pop(id(self._preview_main_plan), None)
                 self._plan_source_labels.pop(id(self._preview_main_plan), None)
             self._preview_main_plan = plan
+            self._manual_main_source = source
         self._plan_source_labels[id(plan)] = (
             source_label or (source.name if source else self._plan_source_labels.get(id(plan), "текст"))
         )
         if outcome is not None:
             self._plan_outcomes[id(plan)] = outcome
 
+        self._realign_manual_scene()
         self._recompute_neighbor_verification()
         self._refresh_suspicion_badge()
         self.preview_mode_var.set("📐 Схема CAD")
@@ -8929,8 +9925,19 @@ class SurveyApp(ctk.CTk):
         return 2000.0
 
     def _draw_multi_preview_canvas(self, canvas: Any, width: int, height: int) -> None:
-        """Draw exactly the planned chains, without a guessed origin or tie."""
+        """Рисует многоконтурную сцену на полном инженерном CAD-предпросмотре."""
         plans = [entry.plan for entry in self._multi_scene_handoff.drawable]
+        if not plans:
+            self._last_world_transform = None
+            canvas.create_text(
+                width / 2,
+                height / 2,
+                text="Здесь будет схема участка",
+                fill=THEME["text_dim"],
+                font=("Segoe UI", 10),
+                justify="center",
+            )
+            return
         from multiple_description_drawing import _bounds
         try:
             left, bottom, right, top = _bounds(plans)
@@ -8942,39 +9949,23 @@ class SurveyApp(ctk.CTk):
         zoom = max(0.6, min(10.0, float(self._canvas_zoom or 1.0)))
         scale = min(max((width - 68) / sx, 0.05), max((height - 68) / sy, 0.05)) * zoom
         self._last_world_transform = (cx, cy, scale, width, height)
-        def screen(point: tuple[float, float]) -> tuple[float, float]:
-            return (width * .5 + self._canvas_pan_x + (point[0] - cx) * scale,
-                    height * .5 + self._canvas_pan_y - (point[1] - cy) * scale)
-        for plan in plans:
-            for line in plan.lines:
-                x1, y1 = screen(line.start)
-                x2, y2 = screen(line.end)
-                canvas.create_line(x1, y1, x2, y2, fill=THEME["cad_street"], width=1.6)
-            color = THEME["cad_neighbor"] if plan.is_neighbor else THEME["cad_prop"]
-            for line in plan.boundary_lines:
-                x1, y1 = screen(line.start)
-                x2, y2 = screen(line.end)
-                canvas.create_line(x1, y1, x2, y2, fill=color, width=2)
-            for arc in plan.arcs:
-                x1, y1 = screen((arc.center[0] - arc.radius, arc.center[1] + arc.radius))
-                x2, y2 = screen((arc.center[0] + arc.radius, arc.center[1] - arc.radius))
-                canvas.create_arc(x1, y1, x2, y2, start=math.degrees(arc.start_angle),
-                                  extent=math.degrees((arc.end_angle - arc.start_angle) % (2 * math.pi)),
-                                  style="arc", outline=color, width=1.2)
-            for text in plan.items:
-                kind = str(text.kind)
-                if not (kind in {"main-lot-label", "neighbor-label", "main-street", "cross-street",
-                                 "main-street-former", "cross-street-former", "cross-street-distance"}
-                        or kind.startswith(("side-", "party-wall-"))):
-                    continue
-                x, y = screen(text.point)
-                text_color = THEME["cad_street_text"] if "street" in kind else color
-                preview_text = text.text
-                if not plan.print_draft and (text.correction_indices or text.correction_deleted):
-                    text_color = "red"
-                    if text.correction_deleted:
-                        preview_text += " [-" + text.correction_deleted + "]"
-                canvas.create_text(x, y, text=preview_text, fill=text_color, font=("Segoe UI", 8, "bold"))
+        main_plans = [p for p in plans if not p.is_neighbor]
+        neighbor_plans = [p for p in plans if p.is_neighbor]
+        primary_focus = (
+            self._last_active_plan if self._last_active_plan in plans
+            else (main_plans[0] if main_plans else plans[0])
+        )
+        focus_plans = main_plans if main_plans else [primary_focus]
+        passive_neighbors = neighbor_plans if main_plans else [p for p in neighbor_plans if p is not primary_focus]
+        self._draw_engineering_preview_plans(
+            canvas, width, height,
+            plans=plans,
+            focus_plans=focus_plans,
+            primary_focus=primary_focus,
+            neighbor_plans=passive_neighbors,
+            cx_w=cx, cy_w=cy, scale=scale, zoom=zoom,
+            include_street_items=True,
+        )
 
     def _redraw_preview_canvas(self) -> None:
         canvas = self.preview_canvas
@@ -9042,7 +10033,34 @@ class SurveyApp(ctk.CTk):
         cx_w = 0.5 * (min_x + max_x)
         cy_w = 0.5 * (min_y + max_y)
         self._last_world_transform = (cx_w, cy_w, scale, w, h)
+        focus_plan = self._preview_main_plan or self._last_active_plan
+        self._draw_engineering_preview_plans(
+            canvas, w, h,
+            plans=plans,
+            focus_plans=[focus_plan] if focus_plan is not None else [],
+            primary_focus=focus_plan,
+            neighbor_plans=self._preview_neighbor_plans,
+            cx_w=cx_w, cy_w=cy_w, scale=scale, zoom=zoom,
+            include_street_items=False,
+        )
 
+    def _draw_engineering_preview_plans(
+        self,
+        canvas: Any,
+        w: int,
+        h: int,
+        *,
+        plans: Sequence[DrawPlan],
+        focus_plans: Sequence[DrawPlan],
+        primary_focus: DrawPlan | None,
+        neighbor_plans: Sequence[DrawPlan],
+        cx_w: float,
+        cy_w: float,
+        scale: float,
+        zoom: float,
+        include_street_items: bool,
+    ) -> None:
+        """Общий инженерный CAD-предпросмотр: сетка, (0,0), стороны, GAP, линейка, север."""
         def to_screen(pt: tuple[float, float]) -> tuple[float, float]:
             sx = w * 0.5 + self._canvas_pan_x + (pt[0] - cx_w) * scale
             sy = h * 0.5 + self._canvas_pan_y - (pt[1] - cy_w) * scale
@@ -9105,6 +10123,7 @@ class SurveyApp(ctk.CTk):
 
         # 1. Схематические красные линии улиц (M-ROW-LINE) + подписи улиц
         labeled_streets: set[str] = set()
+        seen_street_items: set[tuple[str, int, int]] = set()
         for pl in plans:
             for idx_rl, rl in enumerate(pl.lines):
                 x1, y1 = to_screen(rl.start)
@@ -9112,24 +10131,43 @@ class SurveyApp(ctk.CTk):
                 canvas.create_line(
                     x1, y1, x2, y2, fill=THEME["cad_street"], width=1.6
                 )
-                street_label = ""
-                label_color = THEME["cad_street_text"]
-                name_kind = 'main_street' if idx_rl == 0 else 'cross_street' if idx_rl == 1 else None
-                if name_kind and getattr(pl.description, name_kind, None):
-                    import street_names
-                    street_label, marks, deleted = street_names.correction_marks(
-                        getattr(pl.description, name_kind), getattr(pl.description, name_kind + '_corrected', None))
-                    if not pl.print_draft and (marks or deleted):
-                        label_color = 'red'
-                        if deleted:
-                            street_label += ' [-' + deleted + ']'
-                if street_label and street_label.lower() not in labeled_streets:
-                    labeled_streets.add(street_label.lower())
-                    mx, my = (x1 + x2) / 2, (y1 + y2) / 2
-                    canvas.create_text(
-                        mx, my - 8, text=street_label,
-                        fill=label_color, font=("Segoe UI", 9, "bold"),
-                    )
+                if not include_street_items:
+                    street_label = ""
+                    label_color = THEME["cad_street_text"]
+                    name_kind = 'main_street' if idx_rl == 0 else 'cross_street' if idx_rl == 1 else None
+                    if name_kind and getattr(pl.description, name_kind, None):
+                        import street_names
+                        street_label, marks, deleted = street_names.correction_marks(
+                            getattr(pl.description, name_kind), getattr(pl.description, name_kind + '_corrected', None))
+                        if not pl.print_draft and (marks or deleted):
+                            label_color = 'red'
+                            if deleted:
+                                street_label += ' [-' + deleted + ']'
+                    if street_label and street_label.lower() not in labeled_streets:
+                        labeled_streets.add(street_label.lower())
+                        mx, my = (x1 + x2) / 2, (y1 + y2) / 2
+                        canvas.create_text(
+                            mx, my - 8, text=street_label,
+                            fill=label_color, font=("Segoe UI", 9, "bold"),
+                        )
+            if include_street_items:
+                for text in pl.items:
+                    kind = str(text.kind)
+                    if kind not in {"main-street", "cross-street", "main-street-former",
+                                    "cross-street-former", "cross-street-distance"}:
+                        continue
+                    x, y = to_screen(text.point)
+                    text_color = THEME["cad_street_text"]
+                    preview_text = text.text
+                    if not pl.print_draft and (text.correction_indices or text.correction_deleted):
+                        text_color = "red"
+                        if text.correction_deleted:
+                            preview_text += " [-" + text.correction_deleted + "]"
+                    dedup_key = (preview_text, round(text.point[0]), round(text.point[1]))
+                    if dedup_key in seen_street_items:
+                        continue
+                    seen_street_items.add(dedup_key)
+                    canvas.create_text(x, y, text=preview_text, fill=text_color, font=("Segoe UI", 8, "bold"))
 
         # 2. Перекрёсток улиц (0.0, 0.0): кольцо + перекрестие + подпись
         ox, oy = to_screen((0.0, 0.0))
@@ -9148,48 +10186,54 @@ class SurveyApp(ctk.CTk):
         )
 
         # 3. Соседние участки (NEIGHBOR_LOT, голубой контур)
-        for nb_plan in self._preview_neighbor_plans:
+        for nb_plan in neighbor_plans:
             for bl in nb_plan.boundary_lines:
                 x1, y1 = to_screen(bl.start)
                 x2, y2 = to_screen(bl.end)
                 canvas.create_line(x1, y1, x2, y2, fill=THEME["cad_neighbor"], width=2)
-            ncx, ncy = to_screen(nb_plan.centroid)
+            nb_item = next((item for item in nb_plan.items if item.kind == "neighbor-label"), None)
+            ncx, ncy = to_screen(nb_item.point if (include_street_items and nb_item is not None) else nb_plan.centroid)
             canvas.create_text(
                 ncx,
                 ncy,
-                text=next((item.text for item in nb_plan.items if item.kind == "neighbor-label"), "LOT ?"),
+                text=nb_item.text if nb_item is not None else "LOT ?",
                 fill=THEME["cad_neighbor"],
                 font=("Segoe UI", 8, "bold"),
             )
 
-        # 4. Основной участок (PL, контур + узлы + подсветка наведения + POB + GAP)
-        focus_plan = self._preview_main_plan or self._last_active_plan
-        if focus_plan is not None:
-            if not focus_plan.is_neighbor:
-                lot_label = next((item for item in focus_plan.items if item.kind == "main-lot-label"), None)
+        # 4. Основные участки / фокусный контур (PL, контур + узлы + подсветка наведения + POB + GAP)
+        create_rect_fn = getattr(canvas, "create_rectangle", None)
+        for fp in focus_plans:
+            if not fp.is_neighbor:
+                lot_label = next((item for item in fp.items if item.kind == "main-lot-label"), None)
                 if lot_label is not None:
                     cx, cy = to_screen(lot_label.point)
                     canvas.create_text(cx, cy, text=lot_label.text, fill=THEME["cad_prop"],
                                        font=("Segoe UI", 8, "bold"))
-            if math.hypot(focus_plan.pob[0], focus_plan.pob[1]) > 1e-3:
-                px0, py0 = to_screen(focus_plan.pob)
+            elif include_street_items:
+                lot_label = next((item for item in fp.items if item.kind == "neighbor-label"), None)
+                if lot_label is not None:
+                    cx, cy = to_screen(lot_label.point)
+                    canvas.create_text(cx, cy, text=lot_label.text, fill=THEME["cad_neighbor"],
+                                       font=("Segoe UI", 8, "bold"))
+            if math.hypot(fp.pob[0], fp.pob[1]) > 1e-3:
+                px0, py0 = to_screen(fp.pob)
                 canvas.create_line(
                     ox, oy, px0, py0, fill=THEME["cad_tie"], width=1, dash=(2, 3)
                 )
 
             seg_color = (
-                THEME["cad_neighbor"] if focus_plan.is_neighbor else THEME["cad_prop"]
+                THEME["cad_neighbor"] if fp.is_neighbor else THEME["cad_prop"]
             )
             susp_map: dict[int, str] = {}
-            if focus_plan.suspicion is not None and focus_plan.suspicion.is_suspicious:
-                for s_item in focus_plan.suspicion.items:
+            if fp.suspicion is not None and fp.suspicion.is_suspicious:
+                for s_item in fp.suspicion.items:
                     col = THEME["err"] if s_item.severity == "error" else THEME["warn"]
                     for s_idx in s_item.segment_indices:
                         if s_idx not in susp_map or s_item.severity == "error":
                             susp_map[s_idx] = col
 
-            create_rect_fn = getattr(canvas, "create_rectangle", None)
-            for idx, bl in enumerate(focus_plan.boundary_lines, start=1):
+            for idx, bl in enumerate(fp.boundary_lines, start=1):
                 x1, y1 = to_screen(bl.start)
                 x2, y2 = to_screen(bl.end)
                 if idx in susp_map:
@@ -9202,10 +10246,10 @@ class SurveyApp(ctk.CTk):
                         width=4.5,
                         dash=(5, 3),
                     )
-                is_hovered = self._hovered_seg_idx == idx
+                is_hovered = fp is primary_focus and self._hovered_seg_idx == idx
                 edge_color = (
                     THEME["cad_front"]
-                    if not focus_plan.is_neighbor and idx - 1 in focus_plan.street_boundary_indices
+                    if not fp.is_neighbor and idx - 1 in fp.street_boundary_indices
                     else seg_color
                 )
                 line_col = THEME["cad_hover"] if is_hovered else edge_color
@@ -9243,7 +10287,17 @@ class SurveyApp(ctk.CTk):
                     font=("Consolas", 8, "bold"),
                 )
 
-            px, py = to_screen(focus_plan.pob)
+            for arc in fp.arcs:
+                ax1, ay1 = to_screen((arc.center[0] - arc.radius, arc.center[1] + arc.radius))
+                ax2, ay2 = to_screen((arc.center[0] + arc.radius, arc.center[1] - arc.radius))
+                canvas.create_arc(
+                    ax1, ay1, ax2, ay2,
+                    start=math.degrees(arc.start_angle),
+                    extent=math.degrees((arc.end_angle - arc.start_angle) % (2 * math.pi)),
+                    style="arc", outline=seg_color, width=1.2,
+                )
+
+            px, py = to_screen(fp.pob)
             canvas.create_oval(
                 px - 4.5, py - 4.5, px + 4.5, py + 4.5, fill=THEME["cad_tie"], outline=""
             )
@@ -9259,8 +10313,8 @@ class SurveyApp(ctk.CTk):
                 font=("Segoe UI", 9, "bold"),
             )
 
-            if focus_plan.gap_points is not None:
-                gx, gy = to_screen(focus_plan.gap_points[0])
+            if fp.gap_points is not None:
+                gx, gy = to_screen(fp.gap_points[0])
                 canvas.create_oval(
                     gx - 7,
                     gy - 7,
@@ -9272,27 +10326,28 @@ class SurveyApp(ctk.CTk):
                 canvas.create_text(
                     gx + 9,
                     gy,
-                    text=f"GAP {focus_plan.closure.distance:.3f}'",
+                    text=f"GAP {fp.closure.distance:.3f}'",
                     anchor="w",
                     fill=THEME["warn"],
                     font=("Consolas", 8, "bold"),
                 )
 
-            if focus_plan.description.main_street:
-                import street_names
-                title, marks, deleted = street_names.correction_marks(
-                    focus_plan.description.main_street, focus_plan.description.main_street_corrected)
-                marked = not focus_plan.print_draft and bool(marks or deleted)
-                if marked and deleted:
-                    title += ' [-' + deleted + ']'
-                canvas.create_text(
-                    10,
-                    10,
-                    text=title,
-                    anchor="nw",
-                    fill="red" if marked else THEME["cad_street_text"],
-                    font=("Segoe UI", 9, "bold"),
-                )
+        focus_plan = primary_focus
+        if focus_plan is not None and focus_plan.description.main_street:
+            import street_names
+            title, marks, deleted = street_names.correction_marks(
+                focus_plan.description.main_street, focus_plan.description.main_street_corrected)
+            marked = not focus_plan.print_draft and bool(marks or deleted)
+            if marked and deleted:
+                title += ' [-' + deleted + ']'
+            canvas.create_text(
+                10,
+                10,
+                text=title,
+                anchor="nw",
+                fill="red" if marked else THEME["cad_street_text"],
+                font=("Segoe UI", 9, "bold"),
+            )
 
         # 5. Индикация сверки общих границ с соседями поверх схемы
         if self._neighbor_report is not None and self._neighbor_report.pair_reports:
@@ -9417,7 +10472,16 @@ class SurveyApp(ctk.CTk):
         except Exception:  # noqa: BLE001
             pass
         self._closing = True
+        if getattr(self, "_ui_freeze_stop", None) is not None:
+            self._ui_freeze_stop.set()
+        if getattr(self, "_ui_heartbeat_after_id", None) is not None:
+            try:
+                self.after_cancel(self._ui_heartbeat_after_id)
+            except Exception:  # noqa: BLE001
+                pass
+            self._ui_heartbeat_after_id = None
         self._step0_stop.set()
+        self._stop_auto_stream()
         self._generation += 1
         try:
             self.destroy()
@@ -9677,7 +10741,12 @@ class SurveyApp(ctk.CTk):
             self._step0_auto_identity = None
             self._reset_step0_early()
             self.step0_auto_button.configure(state="normal")
+        self._step0_our_old_tried = False
+        self._step0_our_new_backup = None
+        self._step0_auto_last_error = ""
+        self._step0_auto_skip_failed = {}
         self._step0_stop.set()
+        self._stop_auto_stream()
         if self._step0_portal_running:
             self._step0_auto_stage = "portal_cancelled"
         self._generation += 1
@@ -9728,12 +10797,26 @@ class SurveyApp(ctk.CTk):
         self._update_closure_badge("Closure Error: —", None)
         self._refresh_text_counter()
         self._refresh_parse_actions()
-        self._set_status(
-            "Расчёт сброшен. Начните с загрузки PDF, фото или текста."
-            + (" Отправленный запрос/вызов AutoCAD может ещё завершаться." if was_busy else ""),
-            warn=was_busy,
-        )
-        self._clear_log()
+        prev_suppress = getattr(self, "_suppress_hang_flush", False)
+        self._suppress_hang_flush = True
+        try:
+            self._set_status(
+                "Расчёт сброшен. Начните с загрузки PDF, фото или текста."
+                + (" Отправленный запрос/вызов AutoCAD может ещё завершаться." if was_busy else ""),
+                warn=was_busy,
+            )
+            self._clear_log()
+        finally:
+            self._suppress_hang_flush = prev_suppress
+        lock = getattr(self, "_session_log_lock", None)
+        if lock is not None:
+            with lock:
+                self._session_hang_log.clear()
+                self._post_flushed_counts.clear()
+        else:
+            self._session_hang_log.clear()
+            self._post_flushed_counts.clear()
+        self._session_hang_started_at = time.strftime("%Y-%m-%d %H:%M:%S")
 
     def _clear_text(self) -> None:
         self._dismiss_conflict_ui()
@@ -10134,6 +11217,7 @@ class SurveyApp(ctk.CTk):
         cfg, provider, model, key, secret = self._build_runtime_config()
         cfg["multiple_description_search"] = copy.deepcopy(self.config_data["multiple_description_search"])
         cfg["multiple_description_search"]["enabled"] = True  # this run only
+        cfg["multiple_description_search"]["threshold"] = self._page_search_threshold
         jobs = tuple(FileJob(item.path, item.is_main) for item in self.pdf_set)
         signature = self._source_signature(mode="📄 PDF")
         self._running_source_signature = signature
@@ -10150,9 +11234,11 @@ class SurveyApp(ctk.CTk):
         self.progress.start()
         self._select_result_tab("🧾 Журнал")
         self._set_status(f"Тест всех описаний: файлов {len(jobs)}. Возможны платные запросы.", key=True)
+        skip_failed = dict(getattr(self, "_step0_auto_skip_failed", {}) or {})
+        self._step0_auto_skip_failed = {}
         self._start_background(self._multi_pdf_worker,
                                args=(jobs, signature, cfg, provider, model, key, secret,
-                                     self._current_scale(), force))
+                                     self._current_scale(), force, skip_failed))
 
     def _restore_multi_cache(self) -> None:
         """Select one our PDF and restore its complete cached parse, offline."""
@@ -10220,7 +11306,9 @@ class SurveyApp(ctk.CTk):
                 post("multi_cache_missing", None)
 
     def _multi_pdf_worker(self, jobs: Any, signature: Any, cfg: dict[str, Any], provider: str,
-                          model: str, key: str | None, secret: str, scale: float, force: bool) -> None:
+                          model: str, key: str | None, secret: str, scale: float, force: bool,
+                          skip_failed: dict[Path, tuple[str, str]] | None = None) -> None:
+        import inspect
         from multiple_description_runtime import (prepare_runtime, provider_target, run_batch,
                                                    open_runtime_callbacks, Cancelled, ROUTERAI_GROK_MODEL)
         from multiple_description_handoff import build_handoff
@@ -10244,12 +11332,17 @@ class SurveyApp(ctk.CTk):
                     hedge = provider_target(cfg, "routerai", ROUTERAI_GROK_MODEL, key_secret=secret)
                 except Exception:  # noqa: BLE001 - страховка необязательна
                     hedge = None
+            batch_kw: dict[str, Any] = {}
+            if skip_failed and "skip_failed" in inspect.signature(run_batch).parameters:
+                batch_kw["skip_failed"] = skip_failed
             with open_runtime_callbacks(target, cfg, hedge_target=hedge,
                                         progress=lambda text: post("multi_progress", text)) as (send, choose):
                 batch = run_batch(jobs, cfg, target=target, search_api_key=router_key,
                                   search_base_url=router.base_url, send=send, choose=choose,
-                                  scale=scale, force_parse=force, current=self._worker_is_current,
-                                  detail=lambda text: post("multi_progress", text))
+                                  scale=scale, force_parse=force, key_secret=secret,
+                                  current=self._worker_is_current,
+                                  detail=lambda text: post("multi_progress", text),
+                                  **batch_kw)
             if batch.cancelled or not self._worker_is_current():
                 return
             view = build_handoff(batch, expected_jobs=jobs)
@@ -10259,6 +11352,7 @@ class SurveyApp(ctk.CTk):
         except Exception as exc:
             # Only known, sanitized operational codes reach the user.
             from multiple_description_runtime import RuntimeUnavailable
+            from multiple_description_errors import safe_exception_reason
             reasons = {
                 "provider_key_unavailable": "Не найден или не разблокирован ключ провайдера.",
                 "invalid_provider_endpoint": "Некорректный адрес провайдера.",
@@ -10266,7 +11360,10 @@ class SurveyApp(ctk.CTk):
                 "invalid_vision_reserve": "Некорректные настройки резервной Vision-модели.",
                 "invalid_image_limit": "Некорректный лимит изображений модели.",
             }
-            detail = reasons.get(str(exc), "Не удалось подготовить экспериментальный разбор.") if isinstance(exc, RuntimeUnavailable) else "Не удалось подготовить экспериментальный разбор."
+            if isinstance(exc, RuntimeUnavailable):
+                detail = reasons.get(str(exc), f"Не удалось подготовить разбор ({safe_exception_reason(exc)}).")
+            else:
+                detail = f"Не удалось выполнить многодокументный разбор ({safe_exception_reason(exc)})."
             post("multi_progress", detail)
             # Safe diagnostics only: never write keys, raw provider errors or PDF contents.
             if not self._worker_is_current():
@@ -10279,35 +11376,166 @@ class SurveyApp(ctk.CTk):
                                                reason="runtime_unavailable", pages=[])
                 except (OSError, ValueError, multi_cache.CacheError):
                     pass
-            post("multi_pdf_done", (None, signature))
+            post("multi_pdf_done", (None, signature, detail))
 
-    def _handle_multi_pdf_done(self, view: Any, signature: Any) -> None:
+    def _auto_find_our_old_path(self) -> Path | None:
+        """Return an unused OUR OLD PDF from Step 0 outcome, if present on disk."""
+        outcome = getattr(self, "_step0_outcome", None)
+        if outcome is None:
+            return None
+        folder = Path(outcome.folder)
+        existing = {item.path.resolve() for item in getattr(self, "pdf_set", ()) if getattr(item, "path", None)}
+        for record in getattr(outcome, "records", ()):
+            if record.role != "our" or str(getattr(record, "tag", "")).upper() != "OLD":
+                continue
+            name = str(getattr(record, "file", "") or "")
+            if not name or Path(name).name != name:
+                continue
+            candidate = folder / name
+            try:
+                if candidate.is_file() and candidate.resolve().parent == folder.resolve():
+                    if candidate.resolve() not in existing:
+                        return candidate
+            except OSError:
+                continue
+        return None
+
+    def _our_new_failed_badly(self, view: Any) -> bool:
+        """Return True when OUR NEW produced no usable closed contour (<=2.0 ft)."""
+        if view is None:
+            return any(
+                item.is_main and not lot_identity.is_old_tag(item.path)
+                for item in getattr(self, "pdf_set", ())
+            )
+        our_docs = [doc for doc in getattr(view, "documents", ()) if doc.is_main]
+        if not our_docs or any(lot_identity.is_old_tag(doc.source) for doc in our_docs):
+            return False
+        our_drawable = [
+            entry
+            for doc in our_docs
+            for entry in getattr(doc, "descriptions", ())
+            if entry.plan is not None
+        ]
+        if not our_drawable:
+            return True
+        for entry in our_drawable:
+            plan = entry.plan
+            segs = getattr(plan.description, "segments", ()) or ()
+            if not plan.open_traverse and len(segs) >= 3 and plan.closure.distance <= 2.0:
+                return False
+        return True
+
+    def _handle_multi_pdf_done(self, view: Any, signature: Any, error_detail: str = "") -> None:
         from multiple_description_handoff import InvalidHandoff
         was_auto = self._step0_auto_stage == "parse"
         auto_identity = self._step0_auto_identity if was_auto else None
+        if (was_auto and auto_identity and not getattr(self, "_step0_our_old_tried", False)
+                and signature == self._source_signature(mode="📄 PDF")
+                and self._our_new_failed_badly(view)):
+            old_path = self._auto_find_our_old_path()
+            if old_path is not None:
+                old_items, old_errs = self._make_pdf_set_items([old_path])
+                for err in old_errs:
+                    self._step0_log(f"Не открыт OUR OLD PDF: {err}", level=log_mode.LEVEL_ERROR)
+                if old_items:
+                    old_item = old_items[0]
+                    old_item.is_main = True
+                    neighbour_items = [item for item in self.pdf_set if not item.is_main]
+                    skip_map: dict[Path, tuple[str, str]] = {}
+                    for doc in getattr(view, "documents", ()) or ():
+                        if (not getattr(doc, "is_main", False)
+                                and not getattr(doc, "descriptions", ())
+                                and getattr(doc, "pdf_sha256", None)
+                                and getattr(doc, "status", "") in (
+                                    "parse_failed", "no_candidates", "images_unavailable"
+                                )):
+                            try:
+                                skip_map[Path(doc.source).resolve()] = (
+                                    str(doc.pdf_sha256), str(doc.status),
+                                )
+                            except OSError:
+                                pass
+                    self._step0_auto_skip_failed = skip_map
+                    self._step0_our_new_backup = (list(self.pdf_set), view)
+                    self._step0_our_old_tried = True
+                    self._finish_busy()
+                    lot_tag = lot_identity.lot_from_filename(old_path) or auto_identity[3] or "?"
+                    msg = (
+                        f"Автопоток: OUR NEW не дал пригодного контура — переключаюсь на OUR OLD "
+                        f"({old_path.name}); в DWG лот подпишу как OLD {lot_tag}."
+                    )
+                    self._step0_log(msg, level=log_mode.LEVEL_WARN)
+                    self._log_line(msg, level=log_mode.LEVEL_WARN)
+                    try:
+                        self._submit_pdf_set([old_item, *neighbour_items], scene_mode="update", fresh=True)
+                    except Exception as exc:  # noqa: BLE001
+                        self._step0_our_new_backup = None
+                        if self._busy:
+                            self._finish_busy()
+                        self._step0_log(f"Автопоток: не удалось запустить OUR OLD ({type(exc).__name__}).",
+                                        level=log_mode.LEVEL_ERROR)
+                    else:
+                        if self._busy:
+                            return
+        backup = getattr(self, "_step0_our_new_backup", None)
+        self._step0_our_new_backup = None
+        if backup is not None and signature == self._source_signature(mode="📄 PDF"):
+            backup_items, backup_view = backup
+            if backup_view is not None and getattr(backup_view, "drawable", ()):
+                old_has_main = (
+                    view is not None
+                    and any(not entry.plan.is_neighbor for entry in getattr(view, "drawable", ()))
+                )
+                backup_has_main = any(
+                    not entry.plan.is_neighbor for entry in getattr(backup_view, "drawable", ())
+                )
+                if (view is None) or (backup_has_main and not old_has_main):
+                    self.pdf_set = list(backup_items)
+                    self._refresh_pdf_selection_ui()
+                    view = backup_view
+                    signature = self._source_signature(mode="📄 PDF")
+                    msg = "Автопоток: OUR OLD не дал контура — возвращаю исходный результат."
+                    self._step0_log(msg, level=log_mode.LEVEL_WARN)
+                    self._log_line(msg, level=log_mode.LEVEL_WARN)
         if was_auto:
             self._step0_auto_stage = None
             self._step0_auto_identity = None
+            self._auto_dwg_context = None
             self.step0_auto_button.configure(state="normal")
             self.step0_stop_button.configure(state="disabled")
         self._finish_busy()
-        if was_auto:
-            self._step0_log("Автопоток: обработка PDF остановилась; AutoCAD не запускался. Проверьте результат в журнале.", level=log_mode.LEVEL_KEY)
         if signature != self._source_signature(mode="📄 PDF"):
             self._ready_source_signature = None
             self._input_incomplete = True
+            if was_auto:
+                self._step0_auto_last_error = "обработка PDF остановилась (источник изменился)"
+                self._step0_log("Автопоток: обработка PDF остановилась; AutoCAD не запускался. Проверьте результат в журнале.", level=log_mode.LEVEL_WARN)
             return
         if view is None:
             self._ready_source_signature = None
             self._input_incomplete = True
-            self._set_status("Обработка PDF не завершена.")
+            status_msg = error_detail or "Обработка PDF не завершена."
+            self._set_status(status_msg, error=bool(error_detail))
+            if error_detail:
+                self._log_line(error_detail, level=log_mode.LEVEL_ERROR)
+            if was_auto:
+                self._step0_auto_last_error = status_msg
+                extra = f" ({error_detail})" if error_detail else ""
+                self._step0_log(f"Автопоток: обработка PDF остановилась{extra}; AutoCAD не запускался. Проверьте результат в журнале.", level=log_mode.LEVEL_WARN)
             return
         try:
             self._install_multi_scene(view)
-        except InvalidHandoff:
+        except InvalidHandoff as exc:
+            from multiple_description_errors import safe_exception_reason
+            reason = safe_exception_reason(exc)
             self._ready_source_signature = None
             self._input_incomplete = True
-            self._set_status("Обработка PDF не завершена.")
+            status_msg = f"Обработка PDF не завершена ({reason})."
+            self._set_status(status_msg, error=True)
+            self._log_line(status_msg, level=log_mode.LEVEL_ERROR)
+            if was_auto:
+                self._step0_auto_last_error = status_msg
+                self._step0_log(f"Автопоток: обработка PDF остановилась ({reason}); AutoCAD не запускался. Проверьте результат в журнале.", level=log_mode.LEVEL_WARN)
             return
         # A PDF may have changed after the background worker built its scene.
         try:
@@ -10319,16 +11547,37 @@ class SurveyApp(ctk.CTk):
             self._ready_source_signature = None
             self._input_incomplete = True
             self._set_status("PDF изменился; повторите обработку.", warn=True)
+            if was_auto:
+                self._step0_auto_last_error = "обработка PDF остановилась (PDF изменился)"
+                self._step0_log("Автопоток: обработка PDF остановилась (PDF изменился); AutoCAD не запускался.", level=log_mode.LEVEL_WARN)
             return
         if was_auto:
             # Use the portal lot captured for these PDFs even if the deed does
             # not confirm it; it is a filename label, not a claim of accuracy.
-            if auto_identity and self._step0_outcome is not None:
+            if auto_identity and self._step0_outcome is not None and view.drawable:
+                self._step0_auto_last_error = ""
+                in_queue = bool(getattr(self, "_job_runner_active", False))
+                self._step0_log(
+                    f"Автопоток: разбор PDF завершён — подготовлено контуров: {len(view.drawable)}; "
+                    + ("перехожу к построению в AutoCAD."
+                       if in_queue else
+                       "AutoCAD не запускался. Проверьте схему перед ручной отрисовкой."),
+                    level=log_mode.LEVEL_KEY,
+                )
                 folder = Path(self._step0_outcome.folder).resolve()
                 self._auto_dwg_context = (auto_identity, folder, signature, view)
-                note = "После ручной отрисовки DWG один раз сохранится в папке описаний, даже если результат неполный. Дальше сохраняйте вручную."
-                self._step0_log(note, level=log_mode.LEVEL_KEY)
-                self._log_line(note, level=log_mode.LEVEL_KEY)
+                if not in_queue:
+                    note = "После ручной отрисовки DWG один раз сохранится в папке описаний, даже если результат неполный. Дальше сохраняйте вручную."
+                    self._step0_log(note, level=log_mode.LEVEL_KEY)
+                    self._log_line(note, level=log_mode.LEVEL_KEY)
+            elif auto_identity:
+                self._auto_dwg_context = None
+                self._step0_auto_last_error = "после разбора PDF нет пригодных контуров для отрисовки"
+                note = "Автопоток: ни одного контура для отрисовки не получено; автосохранение DWG отключено."
+                self._step0_log(note, level=log_mode.LEVEL_WARN)
+                self._log_line(note, level=log_mode.LEVEL_WARN)
+            else:
+                self._step0_auto_last_error = "после разбора PDF нет пригодных контуров для отрисовки"
             self._select_step_tab(STEP_TAB_BOUNDARY)
         self._ready_source_signature = signature if view.drawable else None
         self._input_incomplete = not bool(view.drawable)
@@ -10336,14 +11585,20 @@ class SurveyApp(ctk.CTk):
         self._refresh_parse_actions()
         self._refresh_stepper()
         unlocated = sum(not entry.placement_known for entry in view.drawable)
+        in_queue = bool(getattr(self, "_job_runner_active", False))
         auto_note = (" После ручной отрисовки текущий документ AutoCAD будет сохранён в папке описаний."
-                     if was_auto and self._auto_dwg_context is not None else "")
+                     if was_auto and self._auto_dwg_context is not None and not in_queue else "")
         if unlocated:
             self._set_status(
-                f"Подготовлено контуров: {len(view.drawable)}. Без явной привязки к перекрёстку: {unlocated} — "
-                "построены как в обычном режиме, проверьте положение." + auto_note, key=True)
+                f"Подготовлено контуров: {len(view.drawable)}. Без явной привязки к перекрёстку: {unlocated} "
+                f"(румба до угла нет в тексте) — построены как в обычном режиме, проверьте стыковку." + auto_note,
+                key=True, to_job_sink=not (was_auto and in_queue),
+            )
         else:
-            self._set_status(f"Подготовлено контуров: {len(view.drawable)}. Проверьте схему перед отрисовкой." + auto_note, key=True)
+            self._set_status(
+                f"Подготовлено контуров: {len(view.drawable)}. Проверьте схему перед отрисовкой." + auto_note,
+                key=True, to_job_sink=not (was_auto and in_queue),
+            )
 
     def _parse_pdf_set_job(
         self, job: PdfSetJob, cfg: dict[str, Any], provider_id: str, model_name: str,
@@ -11671,9 +12926,17 @@ class SurveyApp(ctk.CTk):
         cfg["api"]["provider"] = active_pid
         cfg["api"]["model"] = active_model
         cfg["api"]["vision_enhance_scans"] = bool(self.enhance_scan_var.get())
+        cfg["api"]["vision_output_format"] = self._current_vision_format_code()
         # Никогда не сохраняем платный ИИ-автоповорот как настройку по умолчанию
         cfg["api"]["vision_auto_orient"] = False
         cfg["api"]["ask_on_doubt"] = bool(self.ask_on_doubt_var.get())
+        cfg.setdefault("deed_intake", {})["preferred_browser"] = (
+            browser_save.preferred_browser_key_for_label(self.preferred_browser_var.get())
+        )
+        cfg.setdefault("deed_intake", {})["ai_doctor_enabled"] = bool(self.step0_ai_doctor_var.get())
+        search_cfg = cfg.setdefault("multiple_description_search", {})
+        if isinstance(search_cfg, dict):
+            search_cfg["threshold"] = self._page_search_threshold
         if active_p_cfg.get("base_url"):
             cfg["api"]["base_url"] = active_p_cfg["base_url"]
 
@@ -11730,6 +12993,19 @@ class SurveyApp(ctk.CTk):
                 self.provider_key_vars[pid].set(protected_val)
         self._last_valid_secret = key_secret
         self.config_data = load_config()
+        pref_browser = browser_save.set_preferred_browser(
+            browser_save.preferred_browser_from_config(self.config_data)
+        )
+        downloads_locator.set_configured_downloads_dir(
+            downloads_locator.downloads_dir_from_config(self.config_data)
+        )
+        self.preferred_browser_var.set(browser_save.preferred_browser_label(pref_browser))
+        self._page_search_threshold = legal_page_search.configured_threshold(self.config_data)
+        self.page_search_threshold_var.set(f"{self._page_search_threshold:.2f}")
+        try:
+            self.page_search_threshold_slider.set(self._page_search_threshold)
+        except Exception:  # noqa: BLE001
+            pass
         self._refresh_height_label()
         self._refresh_provider_highlights()
         n_locked = sum(1 for v in protected_map.values() if v)
@@ -11894,6 +13170,33 @@ class SurveyApp(ctk.CTk):
             text += ". Уже открытое сомнение нужно закрыть или разобрать источник заново."
         self._set_status(text)
 
+    def _on_page_search_threshold_changed(self, value: float | str) -> None:
+        """Обновляет порог уверенности выбора страниц (0.30..0.95, шаг 0.05)."""
+        snapped = legal_page_search.normalize_threshold(
+            value, default=self._page_search_threshold,
+        )
+        previous = self._page_search_threshold
+        self._page_search_threshold = snapped
+        self.page_search_threshold_var.set(f"{snapped:.2f}")
+        if snapped == previous:
+            return
+        try:
+            local_settings.save_value(
+                LOCAL_CONFIG_PATH, "multiple_description_search", "threshold", snapped,
+            )
+        except (OSError, ValueError) as exc:
+            self._page_search_threshold = previous
+            self.page_search_threshold_var.set(f"{previous:.2f}")
+            try:
+                self.page_search_threshold_slider.set(previous)
+            except Exception:  # noqa: BLE001
+                pass
+            self._set_status(f"Порог уверенности выбора страниц не сохранён: {exc}", warn=True)
+            return
+        if isinstance(self.config_data, dict):
+            self.config_data.setdefault("multiple_description_search", {})["threshold"] = snapped
+        self._set_status(f"Порог уверенности выбора страниц: {snapped:.2f}")
+
     def _on_start_source_changed(self, _label: str = "") -> None:
         """Настройка «стартовая вкладка»: пишет ui.start_source в config.json.
 
@@ -11923,6 +13226,49 @@ class SurveyApp(ctk.CTk):
                 self.config_data["ui"] = {}
             self.config_data["ui"]["theme"] = key
         self._set_status(f"Тема: {ui_theme.LABELS[key]} (после перезапуска программы)")
+
+    def _on_preferred_browser_changed(self, chosen: str = "") -> None:
+        """Выбор приоритетного браузера: применяет сразу и пишет deed_intake.preferred_browser."""
+        raw = chosen if str(chosen or "").strip() else self.preferred_browser_var.get()
+        key = browser_save.set_preferred_browser(raw)
+        label = browser_save.preferred_browser_label(key)
+        self.preferred_browser_var.set(label)
+        cfg = copy.deepcopy(self.config_data) if isinstance(self.config_data, dict) else {}
+        cfg.setdefault("deed_intake", {})["preferred_browser"] = key
+        try:
+            import llm_parser as _lp  # noqa: PLC0415
+
+            if save_config is _lp.save_config:
+                save_config(cfg, path=CONFIG_PATH)
+            else:
+                save_config(cfg)
+        except OSError as exc:
+            self._set_status(f"Приоритетный браузер не сохранён в config.json: {exc}", warn=True)
+            return
+        self.config_data = cfg
+        self._set_status(f"Приоритетный браузер: {label}")
+
+    def _on_step0_ai_doctor_changed(self) -> None:
+        """Переключатель ИИ-доктора автопотока: сохраняет deed_intake.ai_doctor_enabled."""
+        enabled = bool(self.step0_ai_doctor_var.get())
+        cfg = copy.deepcopy(self.config_data) if isinstance(self.config_data, dict) else {}
+        cfg.setdefault("deed_intake", {})["ai_doctor_enabled"] = enabled
+        try:
+            import llm_parser as _lp  # noqa: PLC0415
+
+            if save_config is _lp.save_config:
+                save_config(cfg, path=CONFIG_PATH)
+            else:
+                save_config(cfg)
+        except OSError as exc:
+            self._set_status(f"Настройка ИИ-доктора не сохранена в config.json: {exc}", warn=True)
+            return
+        self.config_data = cfg
+        self._set_status(
+            "ИИ-доктор автопотока включён (GPT-6 Luna, medium)"
+            if enabled else
+            "ИИ-доктор автопотока выключен"
+        )
 
     def _apply_log_mode(self) -> None:
         """Переключатель «Подробный журнал»: сохраняет режим и перерисовывает все журналы."""
@@ -11955,14 +13301,21 @@ class SurveyApp(ctk.CTk):
         except Exception as exc:  # noqa: BLE001
             self._set_status(f"Страница отчётов не открылась: {exc}", error=True)
 
-    def _log_line(self, message: str, level: str = log_mode.LEVEL_INFO) -> None:
+    def _log_line(
+        self,
+        message: str,
+        level: str = log_mode.LEVEL_INFO,
+        *,
+        job_source: str = "шаг1",
+        to_job_sink: bool = True,
+    ) -> None:
         if not hasattr(self, "_log"):
             self._log = []
         stamp = __import__("datetime").datetime.now().strftime("%H:%M:%S")
         self._log.append((level, f"{stamp}  {message}"))
-        # Полный лог сессии задания очереди («Данные») пишется в его data.
-        if getattr(self, "_job_log_sink", None) is not None:
-            self._job_log_sink.append((stamp, "шаг1", level, str(message)))
+        self._record_session_entry(
+            job_source, message, level, stamp=stamp, to_job_sink=to_job_sink,
+        )
         del self._log[:-400]
         if hasattr(self, "result_tab_var") and str(self.result_tab_var.get()) == "🧾 Журнал":
             self._refresh_log_view()
@@ -11980,6 +13333,7 @@ class SurveyApp(ctk.CTk):
 
     def _set_status(
         self, message: str, error: bool = False, *, warn: bool = False, key: bool = False,
+        to_job_sink: bool | None = None,
     ) -> None:
         self.status_var.set(message)
         if error:
@@ -12000,7 +13354,9 @@ class SurveyApp(ctk.CTk):
             log_mode.LEVEL_KEY if key else
             log_mode.LEVEL_INFO
         )
-        self._log_line(message, level=level)
+        if to_job_sink is None:
+            to_job_sink = not str(message).startswith("Шаг 0:")
+        self._log_line(message, level=level, to_job_sink=bool(to_job_sink))
         self._refresh_stepper()
 
     def _refresh_center_badges(self, plan: DrawPlan | None, closure_ft: float | None) -> None:
@@ -12048,6 +13404,9 @@ class SurveyApp(ctk.CTk):
     def _start_background(self, target: Any, args: tuple[Any, ...] = (),
                           kwargs: dict[str, Any] | None = None) -> None:
         """Запускает задание с неизменным номером поколения текущей сессии."""
+        if threading.current_thread() is threading.main_thread():
+            self._catch_hang_enabled()
+            self._sync_session_log_snapshot()
         generation = self._generation
 
         def run() -> None:
@@ -12069,6 +13428,17 @@ class SurveyApp(ctk.CTk):
         if self._closing:
             return
         if generation == self._generation:
+            if self._catch_hang_enabled():
+                hang_entry = self._hang_entry_from_post(kind, payload)
+                if hang_entry is not None:
+                    self._record_session_entry(
+                        hang_entry[1],
+                        hang_entry[3],
+                        hang_entry[2],
+                        stamp=hang_entry[0],
+                        to_job_sink=False,
+                        from_post=True,
+                    )
             self._events.put((generation, kind, payload))
         elif kind == "step0_portal_done":
             # After a reset, release the browser/UI lock but discard the stale result.
@@ -12089,16 +13459,74 @@ class SurveyApp(ctk.CTk):
                 return None
             return builder.draw_plan(plan)
 
+    def _start_ui_freeze_watchdog(self) -> None:
+        """Фоновый сторожок: при замирании главного потока Tkinter (> 5 с) пишет стек в ~/tsai_freeze.log."""
+        self._ui_heartbeat_at = time.monotonic()
+        self._ui_heartbeat_ticks = 0
+        try:
+            self._ui_heartbeat_after_id = self.after(1000, self._tick_ui_heartbeat)
+        except Exception:  # noqa: BLE001
+            return
+
+        def watch() -> None:
+            last_dump = 0.0
+            while not self._ui_freeze_stop.wait(1.5):
+                if getattr(self, "_closing", False):
+                    return
+                if self._ui_heartbeat_ticks < 1:
+                    continue  # mainloop() ещё не начался (или headless-тест)
+                now = time.monotonic()
+                stalled = now - self._ui_heartbeat_at
+                if stalled >= 5.0 and (now - last_dump) >= 30.0:
+                    last_dump = now
+                    self._dump_ui_freeze(stalled)
+
+        threading.Thread(target=watch, daemon=True, name="ui-freeze-watchdog").start()
+
+    def _tick_ui_heartbeat(self) -> None:
+        if getattr(self, "_closing", False):
+            return
+        self._ui_heartbeat_at = time.monotonic()
+        self._ui_heartbeat_ticks += 1
+        try:
+            self._ui_heartbeat_after_id = self.after(1000, self._tick_ui_heartbeat)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _dump_ui_freeze(self, stalled_sec: float) -> None:
+        log_path = Path.home() / "tsai_freeze.log"
+        try:
+            if log_path.is_file() and log_path.stat().st_size > 1_000_000:
+                tail = log_path.read_text(encoding="utf-8", errors="replace")[-200_000:]
+                log_path.write_text(tail, encoding="utf-8", errors="replace")
+            with log_path.open("a", encoding="utf-8", errors="replace") as fh:
+                fh.write(
+                    f"\n=== UI FREEZE {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} "
+                    f"stalled={stalled_sec:.1f}s busy={self._busy} "
+                    f"auto={self._step0_auto_stage} portal={self._step0_portal_running} "
+                    f"step0={self._step0_running} ===\n"
+                )
+                faulthandler.dump_traceback(file=fh, all_threads=True)
+        except Exception:  # noqa: BLE001
+            pass
+
     def _drain_events(self) -> None:
         """Tkinter-поток: забирает сообщения из рабочего потока."""
         if getattr(self, "_closing", False):
             return
+        self._ui_heartbeat_at = time.monotonic()
+        batch_start = time.monotonic()
+        handled = 0
+        self._defer_log_render = True
         try:
             while not self._events.empty():
+                if handled > 0 and (time.monotonic() - batch_start) >= 0.05:
+                    break
                 try:
                     generation, kind, payload = self._events.get_nowait()
                 except queue.Empty:
                     break
+                handled += 1
                 if generation != self._generation:
                     # A completion can race reset between its generation check and enqueue.
                     if kind == "step0_portal_done" and self._step0_portal_running:
@@ -12111,8 +13539,20 @@ class SurveyApp(ctk.CTk):
                 except Exception as exc:  # noqa: BLE001 - одно событие не останавливает очередь
                     self._report_event_error(kind, exc)
         finally:
+            self._defer_log_render = False
+            if getattr(self, "_dirty_step0_log", False):
+                try:
+                    self._render_step0_log()
+                except Exception:  # noqa: BLE001
+                    self._dirty_step0_log = False
+            if getattr(self, "_dirty_main_log", False):
+                try:
+                    self._refresh_log_view()
+                except Exception:  # noqa: BLE001
+                    self._dirty_main_log = False
             # Опрос событий перезапускается всегда, даже если обработчик упал.
-            self.after(120, self._drain_events)
+            delay_ms = 15 if not self._events.empty() else 120
+            self.after(delay_ms, self._drain_events)
 
     def _report_event_error(self, kind: str, exc: BaseException) -> None:
         """Сообщает об ошибке обработчика события, не останавливая программу."""
@@ -12219,7 +13659,6 @@ class SurveyApp(ctk.CTk):
                                  "Повтор может создать дубли." + detail, error=True)
             elif save_result and save_result[0] == "saved":
                 path = save_result[1]
-                self._log_line(f"DWG сохранён: {path}", level=log_mode.LEVEL_KEY)
                 failure = next((str(w) for _, result in completed for w in result.warnings
                                 if any(part in str(w).lower() for part in (
                                     "не удалось создать", "не удалось выделить",
@@ -12354,20 +13793,24 @@ class SurveyApp(ctk.CTk):
                     f"Не удалось разобрать файлы соседей ({len(verify_errors)} ошиб.): {verify_errors[0]}",
                     error=True,
                 )
-        elif kind in {"step0_progress", "step0_portal_notice"}:
+        elif kind in {"step0_progress", "step0_portal_notice", "step0_stream_progress"}:
             text = str(payload)
-            if not (text.startswith("[") and len(text) >= 10 and text[9] == "]"):
+            if not (text.startswith("[") and len(text) >= 10 and text[9] == "]" and text[1:9].count(":") == 2):
                 text = self._step0_timestamp(text)
-            level = log_mode.LEVEL_KEY if kind == "step0_portal_notice" else log_mode.LEVEL_INFO
+            level = (
+                log_mode.LEVEL_KEY
+                if (kind == "step0_portal_notice" or "ИИ-доктор" in text)
+                else log_mode.LEVEL_INFO
+            )
             self._step0_lines.append((level, text))
+            del self._step0_lines[:-500]
             self._render_step0_log()
             # Ход фоновой работы (сбор ACRIS/Клерка, портал) обязан попадать и в
             # session_log.txt задания очереди: без этих строк в логе задания не
             # видно, почему сбор дал 0 документов (живой случай 3870, 24.11.2026).
-            if getattr(self, "_job_log_sink", None) is not None:
-                sink_text = text[11:].lstrip() if text.startswith("[") and len(text) >= 10 and text[9] == "]" else text
-                self._job_log_sink.append(
-                    (time.strftime("%H:%M:%S"), "шаг0", level, sink_text))
+            stamp_val, sink_text = self._strip_step0_stamp(text)
+            source_tag = "разбор" if kind == "step0_stream_progress" else "шаг0"
+            self._record_session_entry(source_tag, sink_text, level, stamp=stamp_val)
         elif kind == "step0_portal_identified":
             self._handle_step0_portal_identified(payload)
         elif kind == "step0_portal_done":
@@ -12389,6 +13832,14 @@ class SurveyApp(ctk.CTk):
         elif kind == "step0_done":
             status, payload_done = payload
             self._finish_step0(status, payload_done)
+        elif kind == "step0_stream_done":
+            session, items, paths, roles = payload
+            self._finish_busy()
+            if self._step0_auto_stage != "parse":
+                return
+            if getattr(self, "_auto_stream_session", None) is session:
+                self._consume_closed_auto_stream()
+            self._finish_auto_submit_step0(items, paths, roles)
         elif kind == "pdf_set_done":
             self._finish_busy()
             self._handle_pdf_set_done(payload)
@@ -12766,6 +14217,20 @@ class SurveyApp(ctk.CTk):
         if self.pending_conflict is not None or self.pending_doubt is not None:
             self._set_status("Сначала разрешите конфликт или сомнение в результате разбора.", error=True)
             return
+        if draw:
+            acad_error = self._preflight_autocad(require_drawing=True)
+            if acad_error:
+                brief = acad_error.splitlines()[0].strip()
+                self._log_line(
+                    "Пакетная отрисовка соседей пропущена (AutoCAD недоступен — "
+                    f"разбор файлов и запросы к ИИ не выполнялись): {acad_error}",
+                    level=log_mode.LEVEL_ERROR,
+                )
+                self._set_status(
+                    f"Пакетная отрисовка пропущена — откройте AutoCAD и DWG ({brief})",
+                    error=True,
+                )
+                return
         # Неудача любого выбранного файла блокирует частичную схему, даже если
         # позже переключить источник или повторно разобрать другой файл.
         self._pending_neighbor_files.update(file_list)
@@ -12919,6 +14384,11 @@ class SurveyApp(ctk.CTk):
         done_items: list[tuple[Path, ParseOutcome, DrawResult, bool]] = []
         errors: list[str] = []
         builder = AcadBuilder(cfg)
+        last_origin = getattr(self, "_last_scene_sheet_origin", None)
+        if last_origin is not None:
+            builder._sheet_origin_override = last_origin
+        ref_main = getattr(self, "_preview_main_plan", None)
+        ref_main_src = getattr(self, "_manual_main_source", None)
         total = len(file_list)
         for idx, fpath in enumerate(file_list, start=1):
             if not self._worker_is_current():
@@ -12942,6 +14412,12 @@ class SurveyApp(ctk.CTk):
                 # такие файлы нужно проверить отдельно, а не рисовать автоматически.
                 outcome = lot_identity.bind_outcome(outcome, fpath)
                 plan = builder.plan(outcome.data, scale=scale, is_neighbor=True)
+                if ref_main is not None or fpath is not None:
+                    from scene_orientation import align_scene_plans
+                    ctx_plans = ([ref_main] if ref_main is not None else []) + [plan]
+                    ctx_srcs = ([ref_main_src] if ref_main is not None else []) + [fpath]
+                    aligned_ctx, _ = align_scene_plans(ctx_plans, source_paths=ctx_srcs, apply_in_place=False)
+                    plan = aligned_ctx[-1]
                 if bool(cfg.get("api", {}).get("ask_on_doubt", True)) and (
                     outcome.typo_suspicions
                     or (plan.suspicion is not None and plan.suspicion.is_suspicious)
@@ -13036,7 +14512,7 @@ class SurveyApp(ctk.CTk):
         for name, plan in plans:
             outcome = self._plan_outcomes.get(id(plan))
             reasons: list[str] = []
-            if outcome is not None and outcome.typo_suspicions:
+            if outcome is not None and (getattr(outcome, "typo_suspicions", ()) or ()):
                 reasons.append("возможная опечатка в исходнике")
             if plan.suspicion is not None and plan.suspicion.is_suspicious:
                 reasons.append(plan.suspicion.headline())
@@ -13076,7 +14552,11 @@ class SurveyApp(ctk.CTk):
             + (" Черновик для печати включён." if len(draw_plans) > len(plans) else "")
             + " Без повторного разбора и запроса к ИИ…"
         )
-        self._start_background(self._draw_scene_worker, args=(draw_plans, cfg))
+        origin_override = self._resolve_and_log_scene_origin(draw_plans, cfg, neighbors_only=neighbors_only)
+        self._start_background(
+            self._draw_scene_worker,
+            args=(draw_plans, cfg, False, None, "", "", None, origin_override),
+        )
 
     def _start_draw_multi_scene(self, *, neighbors_only: bool = False) -> None:
         """Draw available plans without legacy one-lot checks or extra AI calls."""
@@ -13132,7 +14612,92 @@ class SurveyApp(ctk.CTk):
                 auto_save = (folder, identity[3])
         self._set_status(f"Рисую подготовленные контуры: {len(plans)}…"
                          + (" Затем сохраню активный DWG под новым именем." if auto_save else ""))
-        self._start_background(self._draw_scene_worker, args=(drafts + plans, cfg, True, auto_save, save_notice, draft_error))
+        all_plans = drafts + plans
+        check_notes = [self._plan_check_warning_lines(plan) for _name, plan in all_plans]
+        for (name, plan), notes in zip(plans, check_notes[len(drafts):]):
+            if notes:
+                self._log_line(f"Проверки ({name}): " + "; ".join(notes), level=log_mode.LEVEL_WARN)
+        origin_override = self._resolve_and_log_scene_origin(all_plans, cfg, neighbors_only=neighbors_only)
+        self._start_background(
+            self._draw_scene_worker,
+            args=(all_plans, cfg, True, auto_save, save_notice, draft_error, check_notes, origin_override),
+        )
+
+    def _realign_manual_scene(self) -> None:
+        """Поворачивает кардинальные участки и разносит разные перекрёстки в ручной сцене."""
+        from scene_orientation import align_scene_plans
+        plans: list[DrawPlan] = []
+        sources: list[Path | None] = []
+        if self._preview_main_plan is not None:
+            plans.append(self._preview_main_plan)
+            sources.append(self._manual_main_source)
+        plan_to_src = {id(p): s for s, p in self._neighbor_plan_sources.items()}
+        for nb in self._preview_neighbor_plans:
+            plans.append(nb)
+            sources.append(plan_to_src.get(id(nb)))
+        if not plans:
+            return
+        try:
+            _, logs = align_scene_plans(plans, source_paths=sources, apply_in_place=True)
+        except Exception:  # noqa: BLE001 - защитная обвязка, предпросмотр не ломается
+            return
+        for msg in logs:
+            self._log_line(msg, level=log_mode.LEVEL_WARN if "перекрёсток" in msg.lower() else log_mode.LEVEL_INFO)
+
+    def _resolve_and_log_scene_origin(
+        self,
+        draw_plans: Sequence[tuple[str, DrawPlan]],
+        cfg: dict[str, Any],
+        *,
+        neighbors_only: bool,
+    ) -> tuple[float, float]:
+        from acad_builder import resolve_scene_sheet_origin
+        drawing_cfg = (cfg or {}).get("drawing", cfg or {})
+        raw_origin = drawing_cfg.get("sheet_origin_ft", [5000.0, 5000.0])
+        raw_window = drawing_cfg.get("sheet_window_ft", [5000.0, 8000.0])
+        base_origin = (float(raw_origin[0]), float(raw_origin[1]))
+        window = (float(raw_window[0]), float(raw_window[1]))
+        if neighbors_only:
+            if self._last_scene_sheet_origin is not None:
+                return self._last_scene_sheet_origin
+            full_plans = [p for _n, p in self._scene_plans()] or [p for _n, p in draw_plans]
+            return resolve_scene_sheet_origin(
+                full_plans, base_origin=base_origin, window=window,
+            )
+        resolved = resolve_scene_sheet_origin(
+            [p for _n, p in draw_plans],
+            base_origin=base_origin,
+            window=window,
+        )
+        self._last_scene_sheet_origin = resolved
+        if abs(resolved[0] - base_origin[0]) > 1e-4 or abs(resolved[1] - base_origin[1]) > 1e-4:
+            self._log_line(
+                f"Окно листа 5000:8000: перекрёсток сцены сдвинут с "
+                f"({base_origin[0]:g}, {base_origin[1]:g}) в ({resolved[0]:g}, {resolved[1]:g}), "
+                "чтобы все контуры и черновик поместились целиком.",
+                level=log_mode.LEVEL_INFO,
+            )
+        return resolved
+
+    def _plan_check_warning_lines(self, plan: DrawPlan) -> list[str]:
+        """Строки замечаний вкладки «Проверки» для записи в журнал и файл предупреждений DWG."""
+        if getattr(plan, "print_draft", False):
+            return []
+        notes: list[str] = []
+        if plan.suspicion is None:
+            notes.append("Проверка: проверка формы недоступна.")
+        else:
+            for item in plan.suspicion.items:
+                icon = "⛔" if getattr(item, "severity", "warn") == "error" else "⚠"
+                title = str(getattr(item, "title", "Подозрение") or "Подозрение")
+                detail = str(getattr(item, "detail", "") or getattr(item, "message", "") or "")
+                notes.append(f"Проверка [{icon}]: {title}" + (f" — {detail}" if detail else ""))
+        outcome = self._plan_outcomes.get(id(plan))
+        for susp in (getattr(outcome, "typo_suspicions", ()) or ()):
+            summary = susp.short_summary()
+            reason = susp.reason_ru if susp.reason_ru not in summary else ""
+            notes.append(f"Проверка [⚠]: Возможная опечатка: {summary}" + (f" — {reason}" if reason else ""))
+        return notes
 
     def _record_multi_cad_diagnostic(self, reason: str) -> None:
         import multiple_description_cache as multi_cache
@@ -13163,10 +14728,13 @@ class SurveyApp(ctk.CTk):
 
     def _draw_scene_worker(self, plans: list[tuple[str, DrawPlan]], cfg: dict[str, Any],
                            multi: bool = False, auto_save: tuple[Path, str] | None = None,
-                           save_notice: str = "", draft_error: str = "") -> None:
+                           save_notice: str = "", draft_error: str = "",
+                           extra_checks: Sequence[Sequence[str]] | None = None,
+                           origin_override: tuple[float, float] | None = None) -> None:
         from contextlib import nullcontext
         post = self._worker_poster()
         completed: list[tuple[str, DrawResult]] = []
+        completed_by_idx: dict[int, DrawResult] = {}
         error = draft_error
         save_result: tuple[str, str] | None = ("skipped", save_notice) if save_notice else None
         try:
@@ -13176,6 +14744,10 @@ class SurveyApp(ctk.CTk):
                     f"(текущая ОС: {sys.platform})"
                 )
             builder = AcadBuilder(cfg)
+            if origin_override is not None:
+                builder._sheet_origin_override = origin_override
+            elif hasattr(builder, "prepare_sheet_origin"):
+                builder.prepare_sheet_origin([p for _, p in plans])
             # Pin the document receiving the geometry even if the active tab changes.
             session = builder.drawing_session() if auto_save else nullcontext(None)
             with session as connected:
@@ -13196,6 +14768,7 @@ class SurveyApp(ctk.CTk):
                     if result is None:
                         return
                     completed.append((name, result))
+                    completed_by_idx[index - 1] = result
                 if auto_save:
                     with self._draw_lock:
                         if not self._worker_is_current():
@@ -13206,14 +14779,26 @@ class SurveyApp(ctk.CTk):
                             save_result = ("failed", str(exc))
                         else:
                             save_result = ("saved", str(path))
-                            # Предупреждения построения — отдельным файлом по
-                            # имени DWG рядом с ним: в журнале сессии их потом
-                            # не выискивать. Сбой записи файла не губит DWG.
+                            # Предупреждения построения и замечания вкладки
+                            # «Проверки» — отдельным файлом по имени DWG рядом с ним:
+                            # в журнале сессии их потом не выискивать.
+                            # Сбой записи файла не губит DWG.
                             try:
                                 sections = []
-                                for plan_name, result in completed:
+                                for idx, (plan_name, plan) in enumerate(plans):
+                                    result = completed_by_idx.get(idx)
+                                    raw_warnings = (
+                                        list(result.plan.warnings) + list(result.warnings)
+                                        if result is not None
+                                        else list(plan.warnings)
+                                    )
+                                    check_notes = (
+                                        list(extra_checks[idx])
+                                        if extra_checks is not None and idx < len(extra_checks)
+                                        else self._plan_check_warning_lines(result.plan if result is not None else plan)
+                                    )
                                     seen: list[str] = []
-                                    for warning in list(result.plan.warnings) + list(result.warnings):
+                                    for warning in raw_warnings + check_notes:
                                         text = str(warning)
                                         if text.strip() and text not in seen:
                                             seen.append(text)
@@ -13418,6 +15003,8 @@ class SurveyApp(ctk.CTk):
     ) -> None:
         post = self._worker_poster()
         try:
+            if not parse_only:
+                check_autocad_available(require_drawing=True)
             passes_count = (
                 int((cfg.get("api", {}).get("consensus") or {}).get("passes") or 1)
                 if use_llm
@@ -13594,7 +15181,8 @@ class SurveyApp(ctk.CTk):
             self._log_line(
                 f"[Токены прохода] {u.provider_label or u.provider} / {u.model}: "
                 f"ушло {u.prompt_tokens:,}, пришло {u.completion_tokens:,}, "
-                f"всего {u.total_tokens:,}"
+                f"всего {u.total_tokens:,}",
+                job_source="ии",
             )
 
     def _dismiss_doubt_ui(self) -> None:

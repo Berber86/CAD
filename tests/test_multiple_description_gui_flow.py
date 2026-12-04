@@ -412,3 +412,23 @@ def test_offline_restore_missing_cache_never_falls_back_to_network(gui, tmp_path
 def cache_path_exists(pdf):
     import multiple_description_cache as cache
     return cache.diagnostics_path(pdf).exists()
+
+
+def test_worker_non_runtime_exception_surfaces_safe_error_reason_without_secrets(gui, tmp_path, monkeypatch):
+    """2.4: Неожиданное исключение в _multi_pdf_worker показывает безопасную причину (не 'не удалось подготовить') и не сливает секреты."""
+    app, _calls = setup_app(gui, monkeypatch, tmp_path)
+    def crash(*a, **k):
+        raise ValueError('SECRET-API-KEY-RAW-BODY')
+    monkeypatch.setattr(runtime, 'run_batch', crash)
+    our = tmp_path / 'OUR 6.pdf'
+    make_pdf(our, 2)
+    items, _ = app._make_pdf_set_items([our])
+    items[0].is_main = True
+    app._submit_pdf_set(items, scene_mode='update', fresh=True)
+    smoke._wait_for_gui_worker(app)
+    assert not app._busy and app._input_incomplete
+    assert 'ValueError' in app.status_var.get()
+    assert 'ValueError' in app._log_view_text()
+    assert 'SECRET-API-KEY-RAW-BODY' not in app.status_var.get()
+    assert 'SECRET-API-KEY-RAW-BODY' not in app.log_text()
+

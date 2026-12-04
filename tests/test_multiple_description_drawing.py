@@ -17,21 +17,13 @@ def normal_plan(builder, source, value, is_main, scale=16.0):
     """Эталон обычного режима: тот же вызов построителя, что и при ручном разборе.
 
     Обычный режим строит полное описание одним вызовом построителя с
-    выведенным из обхода румбом привязки; сосед сцены отличается только
-    пометкой и видом подписи лота (см. ``_drawing_description``).
+    честным ``is_neighbor=not is_main``, поэтому сосед получает голубой контур
+    ``NEIGHBOR_LOT`` без лишних уличных линий, дуг и подписей сторон.
     """
-    from dataclasses import replace as _replace
     from pathlib import Path as _Path
     desc = drawing._drawing_description(
         drawing.DescriptionSource(_Path(source), is_main, value))
-    plan = builder.plan(desc, scale=scale, is_neighbor=False)
-    if not is_main:
-        plan = _replace(
-            plan, is_neighbor=True,
-            items=[_replace(t, kind='neighbor-label') if t.kind == 'main-lot-label'
-                   else t for t in plan.items],
-        )
-    return plan
+    return builder.plan(desc, scale=scale, is_neighbor=not is_main)
 
 
 def assert_same_as_normal(actual, expected):
@@ -554,13 +546,115 @@ def test_scene_builds_corner_and_distance_like_normal_mode_for_neighbor():
         plan = scene.plans[0].plan
         assert plan.is_neighbor is (not is_main)
         assert plan.pob == pytest.approx(normal.pob)
-        ties = [ln for ln in plan.lines if ln.kind == "main-street-row-tie"]
-        assert len(ties) == 1
-        assert math.dist(ties[0].start, ties[0].end) == pytest.approx(80.0)
-        assert any(ln.kind == "cross-street-row" for ln in plan.lines)
-        assert any(t.kind == "cross-street-distance" and "80" in t.text for t in plan.items)
-        assert any(t.kind == "cross-street" and "CLAWSON" in t.text for t in plan.items)
         label_kind = "main-lot-label" if is_main else "neighbor-label"
         assert any(t.kind == label_kind and t.text == "LOT 17" for t in plan.items)
+        if is_main:
+            ties = [ln for ln in plan.lines if ln.kind == "main-street-row-tie"]
+            assert len(ties) == 1
+            assert math.dist(ties[0].start, ties[0].end) == pytest.approx(80.0)
+            assert any(ln.kind == "cross-street-row" for ln in plan.lines)
+            assert any(t.kind == "cross-street-distance" and "80" in t.text for t in plan.items)
+            assert any(t.kind == "cross-street" and "CLAWSON" in t.text for t in plan.items)
+        else:
+            # Сосед (NEIGHBOR_LOT) ставится на ту же привязку, но без уличных линий, дуг и подписей сторон.
+            assert plan.lines == []
+            assert plan.arcs == []
+            assert not any(t.kind.startswith("side-") for t in plan.items)
     # Исходное описание сценой не переписано: в кэше не появится выдуманный румб.
     assert parsed_item.data.corner_to_pob_bearing is None
+
+
+def test_drawing_sanitizes_relative_front_and_interior_cross_street_like_legacy():
+    from pathlib import Path
+    raw = {
+        "main_street": "Queens Blvd",
+        "cross_street": "63rd Drive",
+        "distance_to_corner_ft": 80.0,
+        "front_side": "S",
+        "front_segment_index": 1,  # mistakenly points at PARALLEL WITH rear line!
+        "cross_street_side_index": 2,  # invalid for non-corner interior lot!
+        "lot_number": "76",
+        "segments": [
+            {"ns": "N", "degrees": 0, "minutes": 0, "seconds": 0.0, "ew": "E", "distance_ft": 100.0, "has_bearing": True},
+            {"ns": "S", "degrees": 90, "minutes": 0, "seconds": 0.0, "ew": "E", "distance_ft": 40.0, "has_bearing": True,
+             "course_note": "PARALLEL WITH QUEENS BLVD"},
+            {"ns": "S", "degrees": 0, "minutes": 0, "seconds": 0.0, "ew": "E", "distance_ft": 100.0, "has_bearing": True},
+            {"ns": "N", "degrees": 90, "minutes": 0, "seconds": 0.0, "ew": "W", "distance_ft": 40.0, "has_bearing": True},
+        ],
+    }
+    parsed = parse.DescriptionItem(parse._validated_description(llm_parser.LegalDescription, raw), True)
+    cleaned = drawing._drawing_description(
+        drawing.DescriptionSource(Path("OUR LOT 76 OLD.pdf"), True, parsed)
+    )
+    assert cleaned.front_segment_index is None
+    assert cleaned.cross_street_side_index is None
+    assert lot_identity.lot_label(cleaned) == "OLD 76"
+    builder = ab.AcadBuilder(llm_parser.load_config())
+    scene = drawing.plan_scene(builder, [drawing.DescriptionSource(Path("OUR LOT 76 OLD.pdf"), True, parsed)])
+    plan = scene.plans[0].plan
+    assert any(t.text == "OLD 76" and t.kind == "main-lot-label" for t in plan.items)
+    assert any("OUR OLD" in w and "OLD 76" in w for w in plan.warnings)
+
+
+def test_neighbor_scene_draws_only_neighbor_layer_without_street_clutter(fake_autocad):
+    """Point 1: Соседний лот (NEIGHBOR_LOT) рисуется только в слое NEIGHBOR_LOT без PL/M-ROW-LINE/TEXT."""
+    builder, doc = fake_autocad(None)
+    source = record('LOT 5 OLD.pdf', False, full('5'))
+    scene = drawing.plan_scene(builder, [source])
+    plan = scene.plans[0].plan
+    assert plan.is_neighbor is True
+    assert plan.lines == [] and plan.arcs == []
+    assert [t.kind for t in plan.items] == ['neighbor-label']
+    builder.draw_plan(plan)
+    assert doc.ModelSpace.lines or doc.ModelSpace.polylines
+    assert all(line.Layer == 'NEIGHBOR_LOT' for line in doc.ModelSpace.lines)
+    assert all(poly.Layer == 'NEIGHBOR_LOT' for poly in doc.ModelSpace.polylines)
+    assert [t.Layer for t in doc.ModelSpace.texts] == ['NEIGHBOR_LOT']
+    assert [t.TextString for t in doc.ModelSpace.texts] == ['LOT 5']
+
+
+def test_partial_open_traverse_carries_explicit_warning_without_front_noise():
+    """Point 3: Открытый ход (< 3 сторон) сохраняется незамкнутой полилинией и явным предупреждением."""
+    builder = ab.AcadBuilder(llm_parser.load_config())
+    plan = drawing.plan_partial(builder, partial(2), source='OUR 6 NEW.pdf', is_main=True)
+    assert plan.open_traverse is True
+    assert len(plan.boundary_lines) == 2
+    assert any('незамкнутой полилинией' in w and 'сторон: 2' in w for w in plan.warnings)
+    assert not any('фасад' in w.lower() for w in plan.warnings)
+
+
+def test_scanned_pdf_uses_pob_direction_to_prevent_180_tie_flip(tmp_path):
+    """383 Ridgewood LOT 27 regression: scan-only PDFs have no text layer, so pob_direction keeps +479 ft north."""
+    scan_pdf = tmp_path / 'LOT 27 NEW.pdf'
+    # Empty text layer PDF (like scanned deeds)
+    import pymupdf
+    doc = pymupdf.open()
+    doc.new_page()
+    doc.save(scan_pdf)
+    doc.close()
+
+    raw = {
+        'lot_number': '27',
+        'main_street': 'Ridgewood Avenue',
+        'cross_street': 'Sweetbrook Road',
+        'distance_to_corner_ft': 485.90,
+        'pob_direction': 'northerly',
+        'corner_to_pob_bearing': None,
+        'front_segment_index': 0,
+        'segments': [
+            {'ns': 'S', 'degrees': 9, 'minutes': 36, 'seconds': 47, 'ew': 'E', 'distance_ft': 40.00, 'has_bearing': True},
+            {'ns': 'N', 'degrees': 80, 'minutes': 23, 'seconds': 13, 'ew': 'E', 'distance_ft': 100.00, 'has_bearing': True},
+            {'ns': 'N', 'degrees': 9, 'minutes': 36, 'seconds': 47, 'ew': 'W', 'distance_ft': 40.00, 'has_bearing': True},
+            {'ns': 'S', 'degrees': 80, 'minutes': 23, 'seconds': 13, 'ew': 'W', 'distance_ft': 100.00, 'has_bearing': True},
+        ],
+    }
+    parsed = parse.DescriptionItem(parse._validated_description(llm_parser.LegalDescription, raw), True)
+    assert parsed.data.corner_to_pob_bearing is None  # anchor invariant stays intact
+    builder = ab.AcadBuilder(llm_parser.load_config())
+    scene = drawing.plan_scene(builder, [drawing.DescriptionSource(scan_pdf, False, parsed)])
+    plan = scene.plans[0].plan
+    # Northerly 485.90 ft along N 9°36'47" W places POB at y ≈ +479.08 (not -479.08)
+    assert plan.pob[1] > 450.0
+    assert plan.description.corner_to_pob_bearing.ns == 'N'
+
+

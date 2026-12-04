@@ -357,3 +357,148 @@ def test_failure_diagnostics_include_safe_status_and_elapsed_without_provider_me
 def test_size_rejection_does_not_invent_http_status():
     result = call(lambda *a: (_ for _ in ()).throw(md.ImageSizeRejected()), n=2)
     assert all(a.failure_kind == 'size_rejected' for a in result.attempts)
+
+
+@pytest.mark.parametrize('wrapper', [
+    lambda s: '```json\n' + s + '\n```',
+    lambda s: '<think>planning {"ignore": true}</think>\n```json\n' + s + '\n```\nDone.',
+    lambda s: 'Unclosed thoughts</think>\nHere is the JSON:\n' + s + '\nThanks!',
+])
+def test_read_response_accepts_fenced_think_and_prose_wrapped_json(wrapper):
+    payload = answer([item('5'), item('6')])
+    attempt = md.read_response(wrapper(payload), [1, 2])
+    assert attempt.valid_response and attempt.complete
+    assert [i.data.lot_number for i in attempt.items] == ['5', '6']
+
+
+def test_read_response_recovers_truncated_prefix_inside_unclosed_fence_or_preamble():
+    first = json.dumps(item('5'))
+    truncated = 'Here is the JSON:\n```json\n{"descriptions": [' + first + ', {"complete": true, "data": '
+    attempt = md.read_response(truncated, [2, 3])
+    assert [i.data.lot_number for i in attempt.items] == ['5']
+    assert attempt.issue == 'invalid_json'
+    bad = 'Here:\n```json\n{"other":[], "descriptions": [' + first + ', '
+    assert not md.read_response(bad, [1]).items
+
+
+@pytest.mark.parametrize('status', [401, 403])
+def test_parse_pages_stops_retrying_on_auth_error(status):
+    class AuthError(Exception):
+        status_code = status
+
+    calls = []
+    def send(*a):
+        calls.append(1)
+        raise AuthError('SECRET KEY')
+
+    result = call(send)
+    assert len(calls) == 1
+    assert len(result.attempts) == 1
+    assert result.attempts[0].failure_kind == f'http_{status}'
+
+
+def test_read_response_normalizes_direct_description_extra_notes_and_bare_items():
+    direct = item('7')['data']
+    att_direct = md.read_response(json.dumps(direct), [1])
+    assert att_direct.valid_response and att_direct.complete
+    assert [i.data.lot_number for i in att_direct.items] == ['7']
+
+    with_notes = json.dumps({'descriptions': [item('8')], 'complete': True, 'note': 'Schedule A', 'reason': 'ok'})
+    att_notes = md.read_response(with_notes, [2])
+    assert att_notes.valid_response and att_notes.complete
+    assert [i.data.lot_number for i in att_notes.items] == ['8']
+
+    bare_in_list = json.dumps({'descriptions': [{**item('9')['data'], 'note': 'extra'}]})
+    att_bare = md.read_response(bare_in_list, [3])
+    assert att_bare.valid_response and att_bare.complete
+    assert [i.data.lot_number for i in att_bare.items] == ['9']
+
+    raw_list = json.dumps([item('10')])
+    att_list = md.read_response(raw_list, [4])
+    assert att_list.valid_response and [i.data.lot_number for i in att_list.items] == ['10']
+
+    empty_with_reason = json.dumps({'descriptions': [], 'complete': False, 'reason': 'No description on page'})
+    att_empty = md.read_response(empty_with_reason, [1])
+    assert not att_empty.valid_response and att_empty.issue == 'no_usable_result'
+
+    empty_confirmed = json.dumps({'descriptions': [], 'complete': True, 'note': 'short form only'})
+    att_confirmed = md.read_response(empty_confirmed, [1])
+    assert att_confirmed.valid_response and att_confirmed.complete and not att_confirmed.items
+
+
+def test_read_response_invalid_envelope_records_safe_keys_only():
+    att = md.read_response(json.dumps({'foo': 'SECRET_TEXT', 'bar_baz': 123}), [1])
+    assert not att.valid_response and att.issue == 'invalid_envelope'
+    assert att.issue_detail == 'тип dict, ключи: foo, bar_baz'
+    assert 'SECRET_TEXT' not in att.issue_detail
+
+
+def test_degenerate_line_or_bowtie_retries_and_loses_to_valid_contour():
+    # Regression for 383 Ridgewood LOT 98: if Vision drops 80° to 0° and collapses a
+    # parcel into a vertical line (area=0.0, closure=0.04 ft), read_response must flag
+    # degenerate_geometry so parse_pages retries and _closure_score prefers the real lot.
+    def seg(ns, d, m, s, ew, dist):
+        return dict(ns=ns, degrees=d, minutes=m, seconds=s, ew=ew, distance_ft=dist)
+
+    collapsed_line = {
+        'complete': True,
+        'data': {
+            'lot_number': '98',
+            'main_street': 'Cortelyou Avenue',
+            'segments': [
+                seg('S', 0, 0, 0, 'W', 113.05),
+                seg('N', 0, 0, 0, 'W', 35.00),
+                seg('N', 0, 0, 0, 'E', 113.09),
+                seg('S', 0, 0, 0, 'E', 35.00),
+            ],
+        },
+    }
+    bowtie_lot = {
+        'complete': True,
+        'data': {
+            'lot_number': '98',
+            'main_street': 'Cortelyou Avenue',
+            'segments': [
+                seg('N', 90, 0, 0, 'E', 100.0),
+                seg('N', 68, 11, 55, 'W', 107.7033),
+                seg('N', 90, 0, 0, 'E', 80.0),
+                seg('S', 63, 26, 6, 'W', 89.4427),
+            ],
+        },
+    }
+    valid_lot98 = {
+        'complete': True,
+        'data': {
+            'lot_number': '98',
+            'main_street': 'Cortelyou Avenue',
+            'distance_to_corner_ft': 317.74,
+            'pob_direction': 'northerly',
+            'corner_to_pob_bearing': None,
+            'segments': [
+                seg('S', 80, 23, 13, 'W', 113.05),
+                seg('N', 9, 36, 31, 'W', 35.00),
+                seg('N', 80, 23, 13, 'E', 113.09),
+                seg('S', 9, 36, 47, 'E', 35.00),
+            ],
+        },
+    }
+    bad_attempt = md.read_response(answer([collapsed_line]), [1])
+    assert not bad_attempt.valid_response and bad_attempt.issue == 'degenerate_geometry'
+    assert len(bad_attempt.items) == 1
+
+    bowtie_attempt = md.read_response(answer([bowtie_lot]), [1])
+    assert not bowtie_attempt.valid_response and bowtie_attempt.issue == 'degenerate_geometry'
+
+    responses = iter([answer([collapsed_line]), answer([valid_lot98])])
+    calls = []
+    def send(imgs, ctx):
+        calls.append(1)
+        return next(responses)
+
+    res = call(send, n=1)
+    assert len(calls) == 2
+    assert res.items[0].data.segments[0].degrees == 80
+    assert res.items[0].data.pob_direction == 'northerly'
+    assert res.items[0].data.corner_to_pob_bearing is None
+    assert md._closure_score(md.read_response(answer([valid_lot98]), [1])) > md._closure_score(bad_attempt)
+

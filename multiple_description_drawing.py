@@ -21,6 +21,7 @@ from acad_builder import (
     build_side_lines, closure_error, compute_pob_point, description_uses_feet_inches, estimate_text_width, text_rotation,
 )
 from multiple_description_parse import DescriptionItem
+from scene_orientation import align_scene_plans
 
 
 def plan_partial(
@@ -75,17 +76,21 @@ def plan_partial(
                                       rotation=angle, kind=f'side-{index}' if row == 0 else f'side-{index}-note'))
     xs, ys = zip(*points)
     center = ((min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2)
-    label = f"LOT {lot_identity.effective_number(description) or '?'}"
+    label = lot_identity.lot_label(description)
     texts.append(TextItem(text=label, point=center, rotation=0.0,
                           kind='main-lot-label' if is_main else 'neighbor-label'))
     # Preserve an explicitly available frontage, but do not guess one from an
     # absent value: an open chain does not define a polygon's outside.
     front = description.front_segment_index
     street_indices = ((front,) if is_main and front is not None and 0 <= front < len(boundary) else ())
+    partial_warning = (
+        f"Неполное описание (сторон: {len(description.segments)}): построено незамкнутой полилинией."
+    )
     return DrawPlan(description=description, scale=scale, text_height=height, vertices=points,
                     closure=closure_error(points), items=texts, boundary_lines=boundary,
                     street_boundary_indices=street_indices, pob=points[0],
-                    is_neighbor=not is_main, open_traverse=True)
+                    is_neighbor=not is_main, open_traverse=True,
+                    warnings=[partial_warning])
 
 
 # A placement must be established by the caller; matching a filename or a
@@ -157,22 +162,65 @@ def _drawing_description(record: DescriptionSource):
     дистанции на чертеже нет. Поэтому для построения румб выводится здесь
     тем же ``infer_corner_to_pob_bearing``; исходное описание и кэш не
     меняются, якоря это не касается.
+
+    Дополнительно применяются безопасные санитарные правила старого метода
+    (``_repair_llm_geometry`` без изменения цифр/направлений): сброс
+    заведомо неверного ``front_segment_index`` на ``PARALLEL WITH`` /
+    ``AT RIGHT ANGLES``, сброс углового ``cross_street_side_index`` для
+    рядовых участков (``distance_to_corner_ft > 0.5``) и выравнивание
+    номинальной привязки вдоль напечатанной оси улицы (``align_corner_tie_to_street``).
     """
     desc = lot_identity.bind_filename(record.item.data, record.source)
+    updates: dict[str, Any] = {}
+    f_idx = getattr(desc, 'front_segment_index', None)
+    segs = getattr(desc, 'segments', None) or ()
+    if f_idx is not None and 0 <= f_idx < len(segs):
+        c_note = str(getattr(segs[f_idx], 'course_note', '') or '').upper()
+        if 'PARALLEL WITH' in c_note or 'AT RIGHT ANGLES' in c_note:
+            updates['front_segment_index'] = None
+    if (getattr(desc, 'cross_street_side_index', None) is not None
+            and float(getattr(desc, 'distance_to_corner_ft', 0.0) or 0.0) > 0.5):
+        updates['cross_street_side_index'] = None
+    local_text = ''
+    src_path = Path(record.source)
+    if src_path.is_file():
+        from multiple_description_pipeline import _safe_local_pdf_text, matching_lot_pob_hint
+        local_text = _safe_local_pdf_text(src_path)
+    else:
+        matching_lot_pob_hint = None  # type: ignore[assignment]
     if (getattr(desc, 'corner_to_pob_bearing', None) is None
             and float(getattr(desc, 'distance_to_corner_ft', 0.0) or 0.0) > 1e-6
-            and getattr(desc, 'segments', None)):
+            and segs):
         try:
+            pob_dir, explicit_tie = (
+                matching_lot_pob_hint(desc, local_text)
+                if (local_text and matching_lot_pob_hint is not None)
+                else (None, None)
+            )
+            pob_dir = pob_dir or getattr(desc, 'pob_direction', None)
             inferred = lp.infer_corner_to_pob_bearing(
-                desc.segments,
+                segs,
                 distance_to_corner_ft=desc.distance_to_corner_ft,
-                front_segment_index=desc.front_segment_index,
+                front_segment_index=updates.get('front_segment_index', f_idx),
                 front_side=desc.front_side,
+                pob_direction=pob_dir,
+                explicit_tie_segment=explicit_tie,
             )
         except Exception:  # noqa: BLE001 - построение не должно падать из-за привязки
             inferred = None
         if inferred is not None:
-            desc = desc.model_copy(update={'corner_to_pob_bearing': inferred})
+            updates['corner_to_pob_bearing'] = inferred
+    if updates:
+        desc = desc.model_copy(update=updates)
+    if local_text:
+        try:
+            desc = lp._ensure_street_width(desc, local_text)
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        desc, _ = lp.align_corner_tie_to_street(desc)
+    except Exception:  # noqa: BLE001
+        pass
     return desc
 
 
@@ -186,29 +234,34 @@ def _plan_description(builder: AcadBuilder, record: DescriptionSource, scale: fl
     известных сторон), рисуем открытые известные стороны — в обычном
     режиме такое описание просто не построилось бы.
 
-    Сосед строится тем же полным построением, что и основной участок
-    (улицы, привязка до перекрёстка, подписи сторон), и только потом
-    помечается соседом с подписью ``neighbor-label``: урезанная ветка
-    ``is_neighbor=True`` построителя — оформление одиночного соседа
-    старого режима, а в сцене автопотока она прятала перекрёсток и
-    дистанцию до него у всех соседних участков (живой сбой 25.11.2026).
+    Сосед строится как в обычном режиме (``is_neighbor=True``): позиция от
+    перекрёстка сохраняется, а в чертёж (слой ``NEIGHBOR_LOT``) идут только
+    голубой контур, подпись лота и пометки об исправлении названия улицы,
+    без подписей сторон, дуг и уличных линий.
     """
     desc = _drawing_description(record)
+    extra_warnings: list[str] = []
+    if record.is_main and lot_identity.is_old_tag(record.source):
+        extra_warnings.append(
+            f"Использован OUR OLD вместо OUR NEW — в DWG лот подписан как {lot_identity.lot_label(desc)}."
+        )
     try:
-        plan = builder.plan(desc, scale=scale, is_neighbor=False)
+        plan = builder.plan(desc, scale=scale, is_neighbor=not record.is_main)
     except Exception:
         if record.item.complete:
             raise
         start = record.anchor.pob if record.anchor is not None else compute_pob_point(desc)
         plan = plan_partial(builder, record.item, source=record.source, is_main=record.is_main,
                             scale=scale, start=start)
+        if extra_warnings:
+            plan = dc_replace(plan, warnings=[*plan.warnings, *extra_warnings])
         return plan, 'partial_description'
-    if not record.is_main:
-        plan = dc_replace(
-            plan, is_neighbor=True,
-            items=[dc_replace(item, kind='neighbor-label') if item.kind == 'main-lot-label'
-                   else item for item in plan.items],
-        )
+    if extra_warnings:
+        merged = list(plan.warnings)
+        for warning in extra_warnings:
+            if warning not in merged:
+                merged.append(warning)
+        plan = dc_replace(plan, warnings=merged)
     return plan, None if record.item.complete else 'partial_description'
 
 
@@ -288,6 +341,17 @@ def plan_scene(builder: AcadBuilder, sources: Sequence[DescriptionSource], *, sc
         prepared.append(PlannedDescription(Path(source.source), source.is_main, index, plan,
                                            anchor.group if anchor else None, anchor is not None,
                                            reason if anchor is not None else (reason or 'unresolved_position')))
+    prepared = [
+        dc_replace(entry, plan=aligned)
+        for entry, aligned in zip(
+            prepared,
+            align_scene_plans(
+                [entry.plan for entry in prepared],
+                source_paths=[entry.source for entry in prepared],
+                apply_in_place=False,
+            )[0] if prepared else (),
+        )
+    ] if prepared else prepared
     return SceneResult(tuple(prepared), tuple(failures))
 
 

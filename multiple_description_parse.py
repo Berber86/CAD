@@ -17,8 +17,8 @@ import re
 import time
 from typing import Any, Callable, Mapping, Sequence
 
-from llm_parser import LegalDescription, Segment
-from pydantic import model_validator
+from llm_parser import LegalDescription, Segment, _align_vision_loop_walk_order, make_strict_schema
+from pydantic import BaseModel, ConfigDict, model_validator
 from legal_street_policy import NYC_STREET_INSTRUCTION
 
 MAX_IMAGES = 50
@@ -26,16 +26,58 @@ MAX_PARSE_CALLS = 4
 MAX_ORDINARY_FAILURES = 3
 SCHEMA_VERSION = "multiple-legal-descriptions-v4"
 INSTRUCTION = (
+    "You are a senior licensed New York / USA land-survey technician. "
     "Read all supplied whole PDF pages. Return every separate land boundary "
     "description as a separate item in document order, including repeated "
     "descriptions. Do not select a single lot. Keep each description's sides "
-    "together and in order. Lot identifiers from the filename and portal are "
-    "context only, not a reason to exclude a description. Do not invent "
-    "unreadable sides or claim a cut-off description is complete. Return JSON "
-    "with descriptions (each item: complete, data) and complete (boolean). "
+    "together and in continuous loop order. Lot identifiers from the filename "
+    "and portal are context only, not a reason to exclude a description. Do not "
+    "invent unreadable sides or claim a cut-off description is complete. Return "
+    "JSON with descriptions (each item: complete, data) and complete (boolean). "
     "For corner_to_pob_bearing give a bearing only when the document explicitly "
     "states that bearing from the intersection to POB; otherwise use null. "
-    "Do not calculate or infer this bearing from a frontage or from a word direction."
+    "Do not calculate or infer this bearing from a frontage or from a word direction. "
+    "When the POB tie sentence prints a cardinal or intercardinal word direction from "
+    "the intersection to POB (e.g. 'northerly', 'easterly', 'southwesterly'), copy that "
+    "exact word into pob_direction (otherwise null); never infer pob_direction from frontage. "
+    "SURVEY EXTRACTION RULES: "
+    "(1) Orientation & North arrow first: if a scan or survey plat is tilted, sideways "
+    "(90°/270°), or upside-down (180°), determine true orientation from the title block, "
+    "street labels, and drawn NORTH ARROW before determining front_side or directions; "
+    "double-check upside-down or faded 1980s/dot-matrix glyphs (6<->9, 3<->8, 5<->6, "
+    "1<->7, 0<->8, 80° vs 8°/9°/0°). "
+    "(2) Tie lines & offsets: NEVER include COMMENCING / corner tie calls from a street "
+    "intersection to POB in segments (even when the word 'feet' is omitted, e.g. "
+    "'a distance of 317.74 from the intersection' — record that distance in "
+    "distance_to_corner_ft, 0.0 for a corner lot, and compound/dual ties in tie_note); "
+    "NEVER include building wall dimensions or fence/setback offsets (FE. 0.1'W, GARAGE, "
+    "SHED, 2-sty frame) in segments. "
+    "(3) Strict verbatim rule: ALWAYS keep the exact printed numbers, bearings, degrees, "
+    "minutes, seconds, and quadrant letters in segments even when a polygon does not close; "
+    "NEVER silently substitute digits (such as changing 54 to 56) to force closure — report "
+    "any suspected typo or blurred glyph in Russian in anomaly_note (otherwise null). "
+    "(4) Courses, relative NYC directions & inches: use has_bearing=false when a side uses "
+    "cardinal/intercardinal/relative wording (PARALLEL WITH ..., AT RIGHT ANGLES TO ..., "
+    "interior_angle, 'easterly', 'westerly', 'northerly', 'southerly', 'northeasterly', "
+    "'southeasterly', 'southwesterly', 'northwesterly') without a printed compass bearing — "
+    "for cardinal/intercardinal wording without printed degrees, use N 0° E for northerly, "
+    "S 0° E for southerly, N 90° E for easterly, N 90° W for westerly, N 45° E for "
+    "northeasterly, S 45° E for southeasterly, S 45° W for southwesterly, and N 45° W for "
+    "northwesterly (never 0° for east/west, and never set has_bearing=true when no degree "
+    "number is printed in the source); "
+    "capture exact vertex interior_angle when shown; "
+    "convert feet-and-inches and fractional inches accurately to decimal feet (e.g. "
+    "25'-6 1/2\" -> 25.5417) while keeping the printed form in distance_source; set "
+    "party_wall=true only when explicitly stated as a party wall; use chord bearing + "
+    "chord distance for curved boundaries. "
+    "(5) Streets & frontage: keep main_street and cross_street verbatim (putting parenthetical "
+    "easements/widths in main_street_note and former/a/k/a street names in main_street_former "
+    "/ cross_street_former); pick front_segment_index strictly on main_street (never a "
+    "PARALLEL WITH / AT RIGHT ANGLES rear/side wall); for the frontage segment ONLY, set "
+    "course_note to the clean printed street name without 'along the northerly side of' or "
+    "direction phrases, while keeping non-frontage course_note values verbatim; extract "
+    "lot_number ONLY when explicitly labeled Lot / Tax Lot — NEVER use a street/building "
+    "house number (such as '15' from '15 MOSEL LOOP') as lot_number, otherwise return null."
 )
 
 
@@ -47,17 +89,30 @@ COMPARISON_INSTRUCTION = (
 )
 
 
+def envelope_json_schema() -> dict[str, Any]:
+    """Strict JSON schema for the top-level multiple-descriptions envelope."""
+    schema_data = make_strict_schema(DescriptionEnvelope)
+    defs = schema_data.get("$defs")
+    if isinstance(defs, dict) and isinstance(defs.get("LegalDescription"), dict):
+        props = defs["LegalDescription"].get("properties")
+        if isinstance(props, dict) and isinstance(props.get("corner_to_pob_bearing"), dict):
+            props["corner_to_pob_bearing"]["description"] = (
+                "Bearing from intersection to POB only if explicitly stated in the document; otherwise null. "
+                "Never infer from frontage or a word direction."
+            )
+    return schema_data
+
+
 def system_instruction() -> str:
     """Exact static parsing prompt; changes invalidate the diagnostic cache."""
-    schema_data = LegalDescription.model_json_schema()
-    schema_data['properties']['corner_to_pob_bearing']['description'] = (
-        'Bearing from intersection to POB only if explicitly stated in the document; otherwise null. '
-        'Never infer from frontage or a word direction.'
+    schema = json.dumps(envelope_json_schema(), ensure_ascii=False, separators=(',', ':'))
+    return (
+        INSTRUCTION + '\n' + NYC_STREET_INSTRUCTION
+        + '\nThe entire JSON response must strictly conform to this JSON schema: ' + schema
+        + '\nUse top-level object {"descriptions": [{"complete": true|false, "data": <LegalDescription>}], '
+        + '"complete": true|false}. If no boundary description exists on the supplied pages, return '
+        + '{"descriptions": [], "complete": true}. Return JSON only.'
     )
-    schema = json.dumps(schema_data, ensure_ascii=False, separators=(',', ':'))
-    return (INSTRUCTION + '\n' + NYC_STREET_INSTRUCTION + '\nEach item data must conform to this JSON schema: ' + schema +
-            '\nUse exactly the keys descriptions and complete at the top level, and exactly '
-            'the keys complete and data for each item. Return JSON only.')
 
 
 class ParseDisabled(RuntimeError):
@@ -77,6 +132,18 @@ class ImageSizeRejected(Exception):
 class PageImage:
     number: int
     data_url: str
+
+
+class DescriptionEnvelopeItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    complete: bool
+    data: LegalDescription
+
+
+class DescriptionEnvelope(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    descriptions: list[DescriptionEnvelopeItem]
+    complete: bool
 
 
 class PartialLegalDescription(LegalDescription):
@@ -108,6 +175,7 @@ class Attempt:
     issue: str | None
     failure_kind: str | None = None
     elapsed_seconds: float | None = None
+    issue_detail: str | None = None
 
 
 @dataclass(frozen=True)
@@ -240,31 +308,258 @@ def _recover_prefix(text: str) -> list[Any]:
     return recovered
 
 
+def extract_json_text(raw: str) -> str:
+    """Strip reasoning tags and Markdown fences around a JSON reply."""
+    text = raw.strip()
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE).strip()
+    lower = text.lower()
+    if "</think>" in lower:
+        idx = lower.rfind("</think>")
+        text = text[idx + len("</think>") :].strip()
+    fences = re.findall(r"```(?:json)?\s*([\s\S]*?)```", text, flags=re.IGNORECASE)
+    for inner in fences:
+        stripped = inner.strip()
+        if stripped.startswith("{"):
+            return stripped
+    fences = re.findall(r"```(?:json)?\s*([\s\S]*?)```", text, flags=re.IGNORECASE)
+    for inner in fences:
+        stripped = inner.strip()
+        if stripped.startswith("{") or stripped.startswith("["):
+            return stripped
+    if fences:
+        return fences[0].strip()
+    open_fence = re.search(r"```(?:json)?\s*([\s\S]+)$", text, flags=re.IGNORECASE)
+    if open_fence:
+        return open_fence.group(1).strip()
+    return text
+
+
+def decode_json_object(raw: str, *, expected_keys: frozenset[str] | None = None) -> tuple[Any, str]:
+    """Decode a complete JSON value from wrapped/prose text, returning (value, cleaned_text)."""
+    cleaned = extract_json_text(raw)
+    try:
+        return json.loads(cleaned), cleaned
+    except (ValueError, RecursionError):
+        pass
+    decoder = json.JSONDecoder()
+    if cleaned.startswith("{"):
+        value, end = decoder.raw_decode(cleaned, 0)
+        if not isinstance(value, dict) or cleaned[end:].strip().startswith("{"):
+            raise ValueError("invalid json envelope")
+        return value, cleaned
+    if cleaned.startswith("["):
+        value, end = decoder.raw_decode(cleaned, 0)
+        if not isinstance(value, list) or cleaned[end:].strip().startswith(("{", "[")):
+            raise ValueError("invalid json envelope")
+        return value, cleaned
+    fallback_value: Any = None
+    has_fallback = False
+    pos = cleaned.find("{")
+    while pos != -1:
+        try:
+            value, _end = decoder.raw_decode(cleaned, pos)
+        except (ValueError, RecursionError):
+            pos = cleaned.find("{", pos + 1)
+            continue
+        if isinstance(value, dict):
+            if expected_keys is None or set(value) == expected_keys:
+                return value, cleaned
+            if not has_fallback:
+                fallback_value = value
+                has_fallback = True
+        pos = cleaned.find("{", pos + 1)
+    if has_fallback:
+        return fallback_value, cleaned
+    raise ValueError("no json object found")
+
+
+def _safe_structure_note(value: Any) -> str:
+    """Short, value-free structure summary (only top-level key names/types, never content)."""
+    if isinstance(value, dict):
+        keys = []
+        for raw_key in list(value.keys())[:6]:
+            clean = re.sub(r"[^A-Za-z0-9_]", "", str(raw_key))[:24]
+            if clean:
+                keys.append(clean)
+        return f"тип dict, ключи: {', '.join(keys)}" if keys else "тип dict, ключи нераспознаны"
+    return f"тип {type(value).__name__}"
+
+
+_ENVELOPE_META_KEYS = frozenset({
+    "complete", "note", "notes", "reason", "explanation",
+    "summary", "message", "page", "pages", "comment",
+})
+
+
+def _strip_envelope_meta(raw_data: dict[str, Any]) -> dict[str, Any]:
+    """Drop outer envelope/comment keys (not in LegalDescription fields) when unwrapping."""
+    allowed = LegalDescription.model_fields
+    return {
+        k: v for k, v in raw_data.items()
+        if k in allowed or k not in _ENVELOPE_META_KEYS
+    }
+
+
+def _normalize_envelope_item(entry: Any) -> Any:
+    """Normalize a single item into {complete, data} while keeping invalid shapes detectable."""
+    if not isinstance(entry, dict):
+        return entry
+    if isinstance(entry.get("data"), dict):
+        comp = entry.get("complete")
+        if not isinstance(comp, bool):
+            segs = entry["data"].get("segments")
+            if isinstance(segs, list) and segs:
+                comp = len(segs) >= 3
+        return {"complete": comp, "data": _strip_envelope_meta(entry["data"])}
+    if isinstance(entry.get("segments"), list):
+        segs = entry["segments"]
+        comp = entry["complete"] if isinstance(entry.get("complete"), bool) else len(segs) >= 3
+        return {"complete": comp, "data": _strip_envelope_meta(entry)}
+    return entry
+
+
+def _normalize_envelope(value: Any) -> dict[str, Any] | None:
+    """Accept common LLM JSON wrappers around LegalDescription(s) without inventing geometry."""
+    if isinstance(value, list):
+        if not value:
+            return {"descriptions": [], "complete": False}
+        norm = [_normalize_envelope_item(entry) for entry in value]
+        if not any(isinstance(e, dict) and isinstance(e.get("data"), dict) for e in norm):
+            return None
+        flags = [e.get("complete") for e in norm if isinstance(e, dict) and isinstance(e.get("complete"), bool)]
+        comp = all(flags) if len(flags) == len(norm) and flags else False
+        return {"descriptions": norm, "complete": comp}
+    if not isinstance(value, dict):
+        return None
+    raw_list: Any = None
+    if isinstance(value.get("descriptions"), list):
+        raw_list = value["descriptions"]
+    else:
+        for alt_key in ("items", "results", "legal_descriptions", "parcels", "lots"):
+            candidate = value.get(alt_key)
+            if isinstance(candidate, list) and (
+                (not candidate and "segments" not in value)
+                or any(isinstance(e, dict) and (isinstance(e.get("segments"), list) or isinstance(e.get("data"), dict))
+                       for e in candidate)
+            ):
+                raw_list = candidate
+                break
+    if raw_list is not None:
+        norm = [_normalize_envelope_item(entry) for entry in raw_list]
+        if isinstance(value.get("complete"), bool):
+            comp = value["complete"]
+        elif not norm:
+            comp = False
+        else:
+            flags = [e.get("complete") for e in norm if isinstance(e, dict) and isinstance(e.get("complete"), bool)]
+            comp = all(flags) if len(flags) == len(norm) and flags else False
+        return {"descriptions": norm, "complete": comp}
+    if isinstance(value.get("data"), dict) and isinstance(value["data"].get("segments"), list):
+        item_norm = _normalize_envelope_item(value)
+        comp = item_norm["complete"] if isinstance(item_norm.get("complete"), bool) else False
+        return {"descriptions": [item_norm], "complete": comp}
+    if isinstance(value.get("segments"), list):
+        item_norm = _normalize_envelope_item(value)
+        comp = item_norm["complete"] if isinstance(item_norm.get("complete"), bool) else False
+        return {"descriptions": [item_norm], "complete": comp}
+    return None
+
+
+def _segments_intersect_proper(
+    a1: tuple[float, float], a2: tuple[float, float],
+    b1: tuple[float, float], b2: tuple[float, float],
+) -> bool:
+    """True when two closed segments strictly cross in their interiors."""
+    def _orient(p: tuple[float, float], q: tuple[float, float], r: tuple[float, float]) -> float:
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+
+    d1 = _orient(a1, a2, b1)
+    d2 = _orient(a1, a2, b2)
+    d3 = _orient(b1, b2, a1)
+    d4 = _orient(b1, b2, a2)
+    return ((d1 > 1e-6 and d2 < -1e-6) or (d1 < -1e-6 and d2 > 1e-6)) and (
+        (d3 > 1e-6 and d4 < -1e-6) or (d3 < -1e-6 and d4 > 1e-6)
+    )
+
+
+def _item_geometry_issue(item: DescriptionItem) -> str | None:
+    """Detect collapsed line polygons, self-crossings or gross >25% closures."""
+    segs = list(item.data.segments)
+    if not item.complete or len(segs) < 3:
+        return None
+    all_measured = all(s.has_bearing and not s.bearing_solved for s in segs)
+    aligned = _align_vision_loop_walk_order(segs, from_vision=True)[0] if all_measured else segs
+    pts: list[tuple[float, float]] = [(0.0, 0.0)]
+    x, y = 0.0, 0.0
+    perimeter = 0.0
+    for seg in aligned:
+        dx, dy = seg.vector
+        if not (math.isfinite(dx) and math.isfinite(dy) and math.isfinite(seg.distance_ft)):
+            return "degenerate_geometry"
+        x += dx
+        y += dy
+        perimeter += seg.distance_ft
+        pts.append((x, y))
+    closure = math.hypot(x, y)
+    if perimeter >= 20.0:
+        verts = pts[:-1]
+        n = len(verts)
+        signed_area = 0.5 * sum(
+            verts[i][0] * verts[(i + 1) % n][1] - verts[(i + 1) % n][0] * verts[i][1]
+            for i in range(n)
+        )
+        if abs(signed_area) < max(1.0, 0.002 * (perimeter / 4.0) ** 2):
+            return "degenerate_geometry"
+        for i in range(n):
+            a1, a2 = verts[i], verts[(i + 1) % n]
+            for j in range(i + 2, n):
+                if i == 0 and j == n - 1:
+                    continue
+                if _segments_intersect_proper(a1, a2, verts[j], verts[(j + 1) % n]):
+                    return "degenerate_geometry"
+    if all_measured and closure > max(20.0, 0.25 * perimeter):
+        return "degenerate_geometry"
+    return None
+
+
 def read_response(raw: str, pages: Sequence[int]) -> Attempt:
     """Validate entries independently; never store raw response or image data."""
     if not isinstance(raw, str):
-        return Attempt(tuple(pages), (), False, False, "invalid_response")
+        return Attempt(tuple(pages), (), False, False, "invalid_response",
+                       issue_detail=_safe_structure_note(raw))
+    cleaned = extract_json_text(raw)
     try:
-        value = json.loads(raw)
+        value, cleaned = decode_json_object(raw, expected_keys=frozenset({"descriptions", "complete"}))
     except (ValueError, RecursionError):
-        items, _ = _items(_recover_prefix(raw))
-        return Attempt(tuple(pages), items, False, False, "invalid_json")
-    if (not isinstance(value, dict) or set(value) != {"descriptions", "complete"}
-            or not isinstance(value["complete"], bool)):
-        return Attempt(tuple(pages), (), False, False, "invalid_envelope")
-    items, all_valid = _items(value["descriptions"])
+        recovery_text = cleaned
+        if not recovery_text.startswith("{"):
+            match = re.search(r'\{\s*"descriptions"\s*:\s*\[', recovery_text)
+            if match is not None:
+                recovery_text = recovery_text[match.start():]
+        items, _ = _items(_recover_prefix(recovery_text))
+        detail = "нет JSON-объекта" if "{" not in cleaned else "обрыв или некорректный JSON"
+        return Attempt(tuple(pages), items, False, False, "invalid_json", issue_detail=detail)
+    envelope = _normalize_envelope(value)
+    if envelope is None:
+        return Attempt(tuple(pages), (), False, False, "invalid_envelope",
+                       issue_detail=_safe_structure_note(value))
+    items, all_valid = _items(envelope["descriptions"])
     if not all_valid:
         return Attempt(tuple(pages), items, False, False, "invalid_item")
-    if not value["complete"] and not items:
+    if not envelope["complete"] and not items:
         return Attempt(tuple(pages), (), False, False, "no_usable_result")
     # A complete document cannot contain an item explicitly marked incomplete.
-    if value["complete"] and any(not item.complete for item in items):
+    if envelope["complete"] and any(not item.complete for item in items):
         return Attempt(tuple(pages), items, False, False, "inconsistent_completeness")
-    return Attempt(tuple(pages), items, value["complete"], True, None)
+    if any(_item_geometry_issue(item) is not None for item in items):
+        return Attempt(tuple(pages), items, envelope["complete"], False, "degenerate_geometry",
+                       issue_detail="сплющенный в линию, самопересекающийся или разорванный контур")
+    return Attempt(tuple(pages), items, envelope["complete"], True, None)
 
 
-def _closure_score(attempt: Attempt) -> tuple[int, float]:
-    """More measurable complete contours first, then smaller worst error."""
+def _closure_score(attempt: Attempt) -> tuple[int, int, float]:
+    """Non-degenerate contours first, more measurable contours second, then smaller worst error."""
+    non_degenerate = 0
     closures = []
     for item in attempt.items:
         if (not item.complete or len(item.data.segments) < 3
@@ -276,7 +571,9 @@ def _closure_score(attempt: Attempt) -> tuple[int, float]:
         distance = math.hypot(sum(v[0] for v in vectors), sum(v[1] for v in vectors))
         if math.isfinite(distance):
             closures.append(distance)
-    return (len(closures), -max(closures) if closures else 0.0)
+            if _item_geometry_issue(item) is None:
+                non_degenerate += 1
+    return (non_degenerate, len(closures), -max(closures) if closures else 0.0)
 
 
 def parse_pages(
@@ -365,6 +662,9 @@ def parse_pages(
             attempts.append(Attempt(tuple(p.number for p in current), (), False, False, "request_failed", kind, elapsed))
             ordinary_failures += 1
             error = "request_failed"
+            if kind in ("http_401", "http_403"):
+                emit(progress, "Разбор: доступ отклонён провайдером (ошибка авторизации) — повторы остановлены.")
+                break
             continue
         check(current_job)
         attempt = read_response(response, [p.number for p in current])
@@ -372,10 +672,14 @@ def parse_pages(
         attempts.append(attempt)
         issues = {"invalid_json": "некорректный JSON", "invalid_envelope": "неверная структура ответа",
                   "invalid_item": "повреждено описание", "no_usable_result": "нет пригодных сторон",
-                  "inconsistent_completeness": "противоречие в признаке полноты"}
+                  "inconsistent_completeness": "противоречие в признаке полноты",
+                  "degenerate_geometry": "вырожденная или разорванная геометрия контура"}
+        issue_label = issues.get(attempt.issue, "неясный ответ")
+        if attempt.issue_detail and not attempt.valid_response:
+            issue_label = f"{issue_label} ({attempt.issue_detail})"
         emit(progress, f"Разбор: получено описаний {len(attempt.items)}, "
                        + ("ответ принят." if attempt.valid_response else
-                          f"ответ неполный или повреждён: {issues.get(attempt.issue, 'неясный ответ')}."))
+                          f"ответ неполный или повреждён: {issue_label}."))
         if attempt.valid_response:
             selected = len(attempts) - 1
             rest = tuple(n for n in candidates if n not in attempt.pages)

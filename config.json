@@ -1,6 +1,7 @@
 {
   "multiple_description_search": {
     "enabled": false,
+    "threshold": 0.30,
     "vision_fallback": {
       "provider": "hydra",
       "model": "grok-4.7",
@@ -19,6 +20,7 @@
     "vision_dpi": 220,
     "vision_max_pages": 8,
     "vision_enhance_scans": true,
+    "vision_output_format": "auto",
     "vision_auto_orient": false,
     "ask_on_doubt": true,
     "providers": {
@@ -1034,7 +1036,11 @@
     "comment": "локальное распознавание сканов (бесплатно, без ИИ): dpi — рендер страницы; на Шаге 0 можно менять поле OCR DPI (50–1200), настройка сохраняется; выше разрешения картинки в PDF не рендерим"
   },
   "deed_intake": {
-    "comment": "Шаг 0: в Windows Ctrl+S отправляется однократно только окну поддерживаемого браузера после загрузки PDF, не во время Cloudflare"
+    "preferred_browser": "auto",
+    "downloads_dir": "",
+    "ai_doctor_enabled": true,
+    "acris_open_mode": "auto",
+    "comment": "Шаг 0: preferred_browser ('auto', 'chrome', 'edge', 'yandex', 'firefox', 'brave', 'opera') задаёт приоритетный браузер для NYC Portal, ACRIS и Клерка; downloads_dir — необязательный явный каталог загрузок браузера (пусто = автоопределение из Chrome/Edge/Yandex/Firefox и Windows); ai_doctor_enabled включает ИИ-доктора браузера (Hydra gpt-6-luna, reasoning medium, до 2 раундов) в автопотоке; acris_open_mode ('auto', 'list_img', 'direct') — способ открытия документов ACRIS: auto = сначала прямая ссылка и автоматический запасной клик IMG в браузере при любом сбое (включая HTTP 429), list_img = сразу через общий список и клик IMG, direct = только прямая ссылка"
   },
   "telemetry": {
     "enabled": true,

@@ -448,3 +448,92 @@ def test_unavailable_autocad_reports_unsaved_file(gui, tmp_path, monkeypatch):
     smoke._wait_for_gui_worker(app)
     assert "AutoCAD unavailable" in app.status_var.get() and "DWG не сохранён" in app.status_var.get()
     assert not list((tmp_path / "project" / "01_описания").glob("*.dwg"))
+
+
+def test_multi_scene_warnings_file_includes_checks_tab_findings_without_blocking(gui, tmp_path, monkeypatch, fake_autocad):
+    """Point 4: В многоконтурном автосохранении DWG в .warnings.txt попадают все замечания вкладки «Проверки»."""
+    import multiple_description_handoff as handoff
+    import multiple_description_runtime as runtime
+    from acad_builder import LotSuspicionReport, SuspicionItem
+    from pdf_set import PdfSetItem
+    from test_multiple_description_handoff import batch
+    from test_multiple_description_parse import answer, item
+    from test_multiple_description_runtime import config, searcher
+
+    app = gui.SurveyApp()
+    app.multi_pdf_mode_var.set(True)
+    app._on_multi_pdf_mode_changed()
+    original = batch(tmp_path)
+    bad = item('6', delta=3.5)
+    target = runtime.ResolvedTarget('hydra', 'grok', 'https://example.test', 'test', 10)
+    result = runtime.run_batch(
+        [f.job for f in original.files], config(), target=target,
+        search_api_key='key', search_send=searcher, choose=None, force_parse=True,
+        send=lambda imgs, ctx: answer([bad]),
+    )
+    app.pdf_set = [PdfSetItem(path=f.job.path, page_texts=['', ''], is_main=f.job.is_main) for f in result.files]
+    view = handoff.build_handoff(result)
+    # Ensure one main plan has an explicit suspicion finding and test both warning + suspicion output.
+    view.drawable[0].plan.suspicion = LotSuspicionReport(
+        shape_kind="четырёхугольник",
+        status="error",
+        items=[
+            SuspicionItem(code="closure", severity="error", title="Подозрительная невязка",
+                          detail="разрыв 3.500 ft между концами обхода", segment_indices=[4])
+        ],
+    )
+    app._install_multi_scene(view)
+
+    data_dir = tmp_path / "project" / "01_описания"
+    data_dir.mkdir(parents=True)
+    sig = app._source_signature(mode="📄 PDF")
+    app._ready_source_signature = sig
+    app._input_incomplete = False
+    app._auto_dwg_context = (("block", "lot", "BORO", "32"), data_dir, sig, view)
+
+    builder, doc = fake_autocad(None)
+    doc.SaveAs = lambda path: Path(path).write_bytes(b"DWG simulated")
+    monkeypatch.setattr(gui, "AcadBuilder", lambda cfg: builder)
+    monkeypatch.setattr(gui.sys, "platform", "win32")
+
+    app._start_draw_multi_scene()
+    smoke._wait_for_gui_worker(app)
+
+    dwg, = data_dir.glob("lot_32_*.dwg")
+    warnings_file = data_dir / f"{dwg.stem}.warnings.txt"
+    text = warnings_file.read_text(encoding="utf-8")
+    assert "Подозрительная невязка" in text
+    assert "разрыв 3.500 ft" in text
+    # Print draft section should not repeat the main lot's checks findings as if it were checked separately.
+    draft_section = text.split("== Черновик для печати: #1 ==")[-1].split("==")[0] if "== Черновик для печати: #1 ==" in text else ""
+    assert "Подозрительная невязка" not in draft_section
+
+
+def test_empty_contours_do_not_arm_auto_dwg_context(gui, tmp_path):
+    from types import SimpleNamespace
+    from multiple_description_drawing import SceneResult
+    from multiple_description_handoff import DocumentView, SceneHandoff
+    from pdf_set import PdfSetItem
+
+    app = gui.SurveyApp()
+    app._multi_pdf_active = True
+    pdf = tmp_path / "01_описания" / "OUR LOT 52 NEW.pdf"
+    pdf.parent.mkdir(parents=True)
+    pdf.write_bytes(b"%PDF")
+    app.pdf_set = [PdfSetItem(path=pdf, page_texts=[""], is_main=True)]
+    app._step0_auto_identity = ("11 MOSEL LOOP", "Staten Island", "2882", "52")
+    app._step0_outcome = SimpleNamespace(folder=str(pdf.parent))
+    app._step0_auto_stage = "parse"
+    app._auto_dwg_context = ("stale",)
+
+    doc = DocumentView(source=pdf, is_main=True, status="failed", pdf_sha256=None,
+                       cached=False, complete=False, descriptions=())
+    empty_view = SceneHandoff((doc,), SceneResult((), ()))
+    sig = app._source_signature(mode="📄 PDF")
+    app._handle_multi_pdf_done(empty_view, sig)
+    assert app._auto_dwg_context is None
+    assert app._input_incomplete is True
+    assert app._ready_source_signature is None
+    assert app._step0_auto_stage is None
+    assert any("автосохранение DWG отключено" in line for _lvl, line in app._step0_lines)
+

@@ -274,3 +274,40 @@ def test_historic_v3_without_new_fields_and_pair_validation(tmp_path, old_prompt
     body['runs'] = body['runs'][-1:]
     path.write_text(json.dumps(body), encoding='utf-8')
     assert cache.load_latest_offline(pdf) is None
+
+
+def test_historic_v4_without_pob_direction_restored_offline(tmp_path):
+    pdf = tmp_path / 'OUR 25.pdf'
+    pdf.write_bytes(b'original')
+    ctx = context(pdf, filename_lot='25')
+    ctx.update(
+        response_format='multiple-legal-descriptions-v4',
+        instruction_sha256='1b8ed4cad7aa5b38bd843f174470a89e4d92161126f6f58a1dffab1faf623694',
+        description_schema_sha256='b0a1cb5171fd4facfb6034e7bb379f61228d688b715e6844a29a66d00742155b',
+    )
+    cache.save_result(pdf, ctx, parse(), portal_lot=None)
+    path = cache.diagnostics_path(pdf)
+    body = json.loads(path.read_text(encoding='utf-8'))
+    for item in body['runs'][-1]['items']:
+        item['data'].pop('pob_direction', None)
+    path.write_text(json.dumps(body), encoding='utf-8')
+    restored = cache.load_latest_offline(pdf)
+    assert restored is not None and restored[0].items[0].data.pob_direction is None
+    assert cache.load_result(pdf, context(pdf, filename_lot='25')) is None
+
+
+def test_historic_v4_pre_intercardinal_prompt_restored_offline_only(tmp_path):
+    pdf = tmp_path / 'OUR 53.pdf'
+    pdf.write_bytes(b'original')
+    ctx = context(pdf, filename_lot='53')
+    ctx.update(
+        response_format='multiple-legal-descriptions-v4',
+        instruction_sha256='d421e7e22c9bb513b97f427f6b0ebadac4bd5183817357364dd1e748614e3a45',
+        description_schema_sha256='4eb1b68de705f9a74a09f0e26a6b4c9ec6ff0ff18e960b5e7f5c93d869df5a51',
+    )
+    cache.save_result(pdf, ctx, parse(), portal_lot='53')
+    restored = cache.load_latest_offline(pdf)
+    assert restored is not None
+    assert cache.load_result(pdf, context(pdf, filename_lot='53')) is None
+
+

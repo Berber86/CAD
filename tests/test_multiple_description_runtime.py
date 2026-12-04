@@ -482,3 +482,131 @@ def test_hedge_is_disabled_by_default(monkeypatch):
         send([PageImage(1, 'data:image/png;base64,AA==')], {})
     assert calls == [(runtime.HYDRA_GROK_MODEL, 'hydra-key')]
     assert created_keys == ['hydra-key']  # клиент RouterAI даже не создавался
+
+
+def test_fetch_hydra_catalog_retries_and_uses_cache_fallback(tmp_path, monkeypatch):
+    import httpx
+    cache_file = tmp_path / 'hydra_models.json'
+    monkeypatch.setattr(runtime, '_HYDRA_CATALOG_CACHE', None)
+    payload = {'data': [{'id': 'claude-haiku-5.5', 'input_modalities': ['text', 'image'], 'max_file_count': 10}]}
+    calls = []
+
+    def flaky_get(url, **kwargs):
+        calls.append(url)
+        req = httpx.Request('GET', url)
+        if len(calls) == 1:
+            raise httpx.ReadTimeout('slow', request=req)
+        return httpx.Response(200, request=req, json=payload)
+
+    monkeypatch.setattr(runtime.httpx, 'get', flaky_get)
+    got = runtime.fetch_hydra_catalog(cache_path=cache_file, sleep=lambda _s: None)
+    assert got == payload and len(calls) == 2 and cache_file.is_file()
+
+    # Clear in-memory cache and simulate total outage: persistent fallback preserves limit=10.
+    monkeypatch.setattr(runtime, '_HYDRA_CATALOG_CACHE', None)
+    monkeypatch.setattr(runtime.httpx, 'get', lambda url, **kw: (_ for _ in ()).throw(
+        httpx.ReadTimeout('down', request=httpx.Request('GET', url))))
+    cached = runtime.fetch_hydra_catalog(attempts=2, cache_path=cache_file, sleep=lambda _s: None)
+    assert runtime.model_capability(cached, 'claude-haiku-5.5') == ('yes', 10)
+
+    # Without cache, outage still raises cleanly so prepare_runtime handles unknown.
+    cache_file.unlink()
+    with pytest.raises(httpx.ReadTimeout):
+        runtime.fetch_hydra_catalog(attempts=2, cache_path=cache_file, sleep=lambda _s: None)
+
+
+def test_restore_cached_batch_deduplicates_within_each_pdf_only(tmp_path):
+    """Point 2: Кэш-восстановление схлопывает дубли внутри каждого PDF, но хранит копии в разных PDF."""
+    import json
+    from test_multiple_description_parse import item as make_item
+    first = tmp_path / 'OUR 6.pdf'
+    second = tmp_path / 'LOT 5.pdf'
+    make_pdf(first, 2)
+    make_pdf(second, 2)
+    target = runtime.ResolvedTarget('hydra', 'grok', 'https://example.test', 'secret', 10)
+    jobs = [runtime.FileJob(first, True), runtime.FileJob(second, False)]
+    batch = runtime.run_batch(
+        jobs, config(), target=target, search_api_key='router',
+        send=lambda imgs, ctx: answer([make_item('6' if ctx['filename_lot'] == '6' else '5')]),
+        choose=None, search_send=searcher,
+    )
+    assert len(batch.files) == 2
+
+    # Inject a duplicate item inside first.pdf's sidecar AND copy an identical lot into second.pdf's sidecar.
+    first_sidecar = first.parent / f'{first.name}.multi-parse.json'
+    data_1 = json.loads(first_sidecar.read_text(encoding='utf-8'))
+    dup = dict(data_1['runs'][-1]['items'][0])
+    data_1['runs'][-1]['items'].append(dup)
+    first_sidecar.write_text(json.dumps(data_1), encoding='utf-8')
+
+    second_sidecar = second.parent / f'{second.name}.multi-parse.json'
+    data_2 = json.loads(second_sidecar.read_text(encoding='utf-8'))
+    data_2['runs'][-1]['items'] = [dict(dup)]
+    second_sidecar.write_text(json.dumps(data_2), encoding='utf-8')
+
+    restored_1 = runtime.restore_cached_batch(jobs[0], config())
+    restored_2 = runtime.restore_cached_batch(jobs[1], config())
+    # Inside OUR 6.pdf the duplicate collapsed 2 -> 1; across OUR 6.pdf and LOT 5.pdf both remain!
+    assert len(restored_1.files[0].result.parse.items) == 1
+    assert len(restored_2.files[0].result.parse.items) == 1
+    assert len(restored_1.scene.plans) == 1 and len(restored_2.scene.plans) == 1
+
+    # Also verify live multi-PDF run_batch never deduplicates identical parcels across two different PDFs.
+    first_x = tmp_path / 'OUR 7.pdf'
+    second_x = tmp_path / 'LOT 7.pdf'
+    make_pdf(first_x, 2)
+    make_pdf(second_x, 2)
+    same_item = make_item('7')
+    batch_same = runtime.run_batch(
+        [runtime.FileJob(first_x, True), runtime.FileJob(second_x, False)],
+        config(), target=target, search_api_key='router',
+        send=lambda imgs, ctx: answer([same_item]),
+        choose=None, search_send=searcher,
+    )
+    assert len(batch_same.scene.plans) == 2
+    assert [p.plan.is_neighbor for p in batch_same.scene.plans] == [False, True]
+
+
+def test_reserve_hydra_target_receives_key_secret_and_surfaces_safe_error(tmp_path, monkeypatch):
+    """2.4: key_secret передаётся в provider_target для резервного ключа Hydra и ошибки в detail не маскируются."""
+    pdf = tmp_path / 'OUR 8.pdf'
+    make_pdf(pdf, 2)
+    cfg = copy.deepcopy(lp.DEFAULT_CONFIG)
+    cfg['multiple_description_search']['enabled'] = True
+    cfg['api']['provider'] = 'routerai'
+    cfg['api']['model'] = 'x-ai/grok-4.7'
+    cfg['api']['providers']['routerai']['api_key'] = 'ROUTER_KEY'
+    cfg['api']['providers']['hydra']['api_key'] = lp.protect_api_key(
+        'hydra', 'DECRYPTED_HYDRA_KEY', secret='vault-secret'
+    )
+    monkeypatch.delenv('HYDRA_API_KEY', raising=False)
+
+    seen_hydra_keys = []
+    orig_parse_pdf = pipeline.parse_pdf
+    def spy_parse_pdf(*args, **kwargs):
+        seen_hydra_keys.append(kwargs.get('hydra_api_key'))
+        return orig_parse_pdf(*args, **kwargs)
+    monkeypatch.setattr(pipeline, 'parse_pdf', spy_parse_pdf)
+
+    target = runtime.ResolvedTarget('routerai', 'x-ai/grok-4.7', 'https://routerai.test/v1', 'ROUTER_KEY', 10)
+    runtime.run_batch(
+        [runtime.FileJob(pdf, True)], cfg, target=target, search_api_key='ROUTER_KEY',
+        key_secret='vault-secret',
+        send=lambda *a: answer([described('8', 55)]),
+        choose=None, search_send=searcher,
+    )
+    assert seen_hydra_keys == ['DECRYPTED_HYDRA_KEY']
+
+    # Unhandled exception in parse_pdf emits sanitized reason in detail without leaking secret message.
+    monkeypatch.setattr(pipeline, 'parse_pdf', lambda *a, **k: (_ for _ in ()).throw(TimeoutError('SECRET token')))
+    details = []
+    batch_err = runtime.run_batch(
+        [runtime.FileJob(pdf, True)], cfg, target=target, search_api_key='ROUTER_KEY',
+        key_secret='vault-secret', send=lambda *a: answer([described('8', 55)]),
+        choose=None, search_send=searcher, detail=details.append,
+    )
+    assert batch_err.files[0].status == 'processing_failed'
+    assert any('тайм-аут' in line and 'SECRET' not in line for line in details)
+
+
+

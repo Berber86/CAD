@@ -227,3 +227,181 @@ def test_sort_widget_without_tbody_keeps_doc_date():
     assert len(page.rows) == 1
     assert page.rows[0].doc_date == date(2024, 9, 11)
     assert page.rows[0].recorded == datetime(2024, 10, 10, 15, 0, 18)
+
+
+def test_parse_datetime_iso_format():
+    assert acris._parse_datetime("2024-10-10T15:00:18.000") == datetime(2024, 10, 10, 15, 0, 18)
+    assert acris._parse_datetime("2024-10-10") == datetime(2024, 10, 10, 0, 0)
+
+
+def test_fetch_results_httpx_follows_307_on_post_with_cookies(results_html):
+    import httpx
+
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, str(request.url), request.headers.get("cookie", ""), request.content.decode("utf-8", errors="ignore")))
+        if request.method == "GET" and request.url.path == "/DS/DocumentSearch/BBL":
+            return httpx.Response(200, text="<html><title>ACRIS Search By Parcel Identifier</title></html>", headers={"set-cookie": "ASP.NET_SessionId=s1; Path=/"})
+        if request.method == "POST" and request.url.path == "/DS/DocumentSearch/BBLResult":
+            return httpx.Response(307, headers={"location": "/DS/DocumentSearch/BBLResult2", "set-cookie": "waf=ok; Path=/"})
+        if request.method == "POST" and request.url.path == "/DS/DocumentSearch/BBLResult2":
+            return httpx.Response(200, text=results_html)
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    payload, _charset = acris._fetch_results_httpx(
+        "https://a836-acris.nyc.gov/DS/DocumentSearch/BBLResult",
+        "https://a836-acris.nyc.gov/DS/DocumentSearch/BBL",
+        b"hid_borough=3&hid_block=1330&hid_lot=8",
+        {
+            "User-Agent": "Mozilla/5.0",
+            "Accept": "text/html",
+            "Accept-Language": "en-US",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Origin": "https://a836-acris.nyc.gov",
+            "Referer": "https://a836-acris.nyc.gov/DS/DocumentSearch/BBL",
+        },
+        transport=transport,
+    )
+    assert seen[0][0] == "GET"
+    assert seen[1][0] == "POST" and "ASP.NET_SessionId=s1" in seen[1][2]
+    assert seen[2][0] == "POST" and "waf=ok" in seen[2][2] and "hid_borough=3" in seen[2][3]
+    assert acris.parse_result_rows(payload.decode("utf-8"))[0].crfn == "2026000324679"
+
+
+def test_fetch_results_httpx_redirect_to_form_or_loop_raises_acris_blocked():
+    import httpx
+
+    def loop_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, text="<html>form</html>")
+        return httpx.Response(307, headers={"location": "/DS/DocumentSearch/BBLResult"})
+
+    with pytest.raises(acris.AcrisBlocked) as exc_info:
+        acris._fetch_results_httpx(
+            "https://a836-acris.nyc.gov/DS/DocumentSearch/BBLResult",
+            "https://a836-acris.nyc.gov/DS/DocumentSearch/BBL",
+            b"hid_borough=3",
+            {
+                "User-Agent": "Mozilla/5.0",
+                "Accept": "text/html",
+                "Accept-Language": "en-US",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+            transport=httpx.MockTransport(loop_handler),
+        )
+    assert "307" in str(exc_info.value)
+
+    def back_to_form(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, text="<html><title>ACRIS Search By Parcel Identifier</title></html>")
+        return httpx.Response(307, headers={"location": "/DS/DocumentSearch/BBL"})
+
+    with pytest.raises(acris.AcrisBlocked):
+        acris._fetch_results_httpx(
+            "https://a836-acris.nyc.gov/DS/DocumentSearch/BBLResult",
+            "https://a836-acris.nyc.gov/DS/DocumentSearch/BBL",
+            b"hid_borough=3",
+            {
+                "User-Agent": "Mozilla/5.0",
+                "Accept": "text/html",
+                "Accept-Language": "en-US",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+            transport=httpx.MockTransport(back_to_form),
+        )
+
+
+def test_fetch_open_data_rows_queries_legals_and_master_and_sorts():
+    import json
+
+    seen = []
+
+    def opener(request, timeout):
+        url = request.full_url
+        seen.append(url)
+        if "8h5j-fqxa.json" in url:
+            assert "borough=3" in url and "block=1330" in url and "lot=8" in url
+            return _FakeResponse(json.dumps([
+                {"document_id": "FT_3100000826110"},
+                {"document_id": "2024101000085001"},
+                {"document_id": "FT_3100000826110"},
+            ]).encode("utf-8"))
+        return _FakeResponse(json.dumps([
+            {
+                "document_id": "FT_3100000826110",
+                "crfn": "",
+                "doc_type": "DEED",
+                "document_date": "1998-06-14T00:00:00.000",
+                "recorded_datetime": "1998-06-20T00:00:00.000",
+            },
+            {
+                "document_id": "2024101000085001",
+                "crfn": "2024000265906",
+                "doc_type": "DEEDO",
+                "document_date": "2024-09-11T00:00:00.000",
+                "recorded_datetime": "2024-10-10T15:00:18.000",
+            },
+        ]).encode("utf-8"))
+
+    rows = acris.fetch_open_data_rows("Brooklyn", 1330, 8, opener=opener)
+    assert len(seen) == 2
+    assert [r.document_id for r in rows] == ["2024101000085001", "FT_3100000826110"]
+    assert rows[0].kind == rcclerk.KIND_DEED
+    assert rows[0].recorded == datetime(2024, 10, 10, 15, 0, 18)
+    assert rows[1].image_url.endswith("doc_id=FT_3100000826110")
+
+
+def test_open_data_retries_once_on_transient_503(monkeypatch):
+    import json
+    import urllib.error
+
+    monkeypatch.setattr("time.sleep", lambda _sec: None)
+    calls = {"n": 0}
+
+    def opener(request, timeout=0):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise urllib.error.HTTPError(request.full_url, 503, "Service Unavailable", {}, None)
+        if "8h5j-fqxa" in request.full_url:
+            return _FakeResponse(json.dumps([{"document_id": "2020022600961001"}]).encode("utf-8"))
+        return _FakeResponse(json.dumps([{
+            "document_id": "2020022600961001",
+            "crfn": "2020000099999",
+            "doc_type": "DEED",
+            "document_date": "2020-02-26T00:00:00.000",
+            "recorded_datetime": "2020-03-01T10:00:00.000",
+        }]).encode("utf-8"))
+
+    rows = acris.fetch_open_data_rows("Brooklyn", 8799, 130, opener=opener)
+    assert calls["n"] == 3
+    assert [r.document_id for r in rows] == ["2020022600961001"]
+
+
+def test_open_data_retries_twice_on_transient_503_before_succeeding(monkeypatch):
+    import json
+    import urllib.error
+
+    monkeypatch.setattr("time.sleep", lambda _sec: None)
+    calls = {"n": 0}
+
+    def opener(request, timeout=0):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise urllib.error.HTTPError(request.full_url, 503, "Service Unavailable", {}, None)
+        if "8h5j-fqxa" in request.full_url:
+            return _FakeResponse(json.dumps([{"document_id": "2020022600961001"}]).encode("utf-8"))
+        return _FakeResponse(json.dumps([{
+            "document_id": "2020022600961001",
+            "crfn": "2020000099999",
+            "doc_type": "DEED",
+            "document_date": "2020-02-26T00:00:00.000",
+            "recorded_datetime": "2020-03-01T10:00:00.000",
+        }]).encode("utf-8"))
+
+    rows = acris.fetch_open_data_rows("Brooklyn", 8799, 130, opener=opener)
+    assert calls["n"] == 4
+    assert [r.document_id for r in rows] == ["2020022600961001"]
+
+

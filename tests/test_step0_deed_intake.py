@@ -666,16 +666,21 @@ def test_mortgage_is_taken_only_when_there_is_no_deed_on_the_real_page():
     "doc_type, kind",
     [
         ("DEED", rcclerk.KIND_DEED),
+        ("DEEDO", rcclerk.KIND_DEED),
+        ("DEEDP", rcclerk.KIND_DEED),
+        ("CORRD", rcclerk.KIND_DEED),
         ("WAR DEED", rcclerk.KIND_DEED),
         ("Поступок", rcclerk.KIND_DEED),
         ("ПОСТУПОК", rcclerk.KIND_DEED),
         ("Акт купли-продажи", rcclerk.KIND_DEED),
         ("MORTGAGE", rcclerk.KIND_MORTGAGE),
+        ("MTGE", rcclerk.KIND_MORTGAGE),
         ("Ипотека", rcclerk.KIND_MORTGAGE),
         ("ИПОТЕКА", rcclerk.KIND_MORTGAGE),
         ("Погашение ипотеки", rcclerk.KIND_SATISFACTION),
         ("САТ", rcclerk.KIND_SATISFACTION),
         ("SAT", rcclerk.KIND_SATISFACTION),
+        ("ASST", rcclerk.KIND_SATISFACTION),
         ("A/MTG", rcclerk.KIND_SATISFACTION),
         ("Assignment of mortgage", rcclerk.KIND_SATISFACTION),
         ("", rcclerk.KIND_OTHER),
@@ -952,3 +957,112 @@ def test_browser_doctor_reports_window_titles():
     rcclerk.browser_doctor("42", emit=lines.append, windows_fn=lambda: windows)
     joined = "\n".join(lines)
     assert "Cloudflare" in joined and "PDF" in joined
+
+
+def test_download_with_fallback_skips_prior_rcc_pdf_left_in_downloads(tmp_path):
+    """Документ №2 в серии (<1 с после документа №1) не должен подхватить чужой RCC-*.pdf."""
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    prior_pdf = downloads / "RCC-1712449-143758-5538.pdf"
+    prior_pdf.write_bytes(b"%PDF-1.7 prior-doc")
+
+    # Document 2 hasn't written its own PDF yet: must NOT grab prior_pdf even though mtime is <1s old!
+    with pytest.raises(rcclerk.ManualStepNeeded):
+        rcclerk.download_with_fallback(
+            "1799244", tmp_path / "doc2.pdf",
+            opener=lambda request, timeout=0: _Response(b"<html>Just a moment...</html>", "text/html"),
+            open_browser=lambda url: None,
+            downloads_dir=downloads, watch_timeout=0.15, poll=0.05,
+        )
+
+    # When doc 2's own Adobe/Chrome download finishes after open_browser, it IS adopted.
+    path, rung = rcclerk.download_with_fallback(
+        "1799244", tmp_path / "doc2.pdf",
+        opener=lambda request, timeout=0: _Response(b"<html>Just a moment...</html>", "text/html"),
+        open_browser=lambda _url: (downloads / "RCC-1799244-143758-5538.pdf").write_bytes(b"%PDF-1.7 doc2"),
+        downloads_dir=downloads, watch_timeout=1.0, poll=0.05,
+    )
+    assert rung == "browser"
+    assert path.read_bytes() == b"%PDF-1.7 doc2"
+
+
+def test_download_with_fallback_calls_auto_save_cleanup_after_failure_shot(tmp_path):
+    """Аварийный снимок снимается ДО cleanup (чтобы видеть зависший диалог), а потом диалог закрывается."""
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    timeline: list[tuple[str, str]] = []
+
+    def hook(_eid):
+        return None
+
+    hook.before_open = lambda eid: timeline.append(("before_open", str(eid)))
+    hook.state = lambda _eid: "диалог «Сохранение» завис"
+    hook.cleanup = lambda eid: timeline.append(("cleanup", str(eid)))
+
+    def fake_shot(_shot_dir, eid):
+        timeline.append(("shot", str(eid)))
+        return " Снимок экрана: fail.png."
+
+    with pytest.raises(rcclerk.ManualStepNeeded):
+        rcclerk.download_with_fallback(
+            "591091", tmp_path / "out.pdf",
+            opener=lambda request, timeout=0: _Response(b"<html>Just a moment...</html>", "text/html"),
+            open_browser=lambda _url: None,
+            downloads_dir=downloads, watch_timeout=0.08, poll=0.03,
+            auto_save=hook, shot_fn=fake_shot,
+        )
+    assert timeline == [
+        ("before_open", "591091"),
+        ("shot", "591091"),
+        ("cleanup", "591091"),
+    ]
+
+    # Same cleanup on user stop (DownloadStopped)
+    timeline.clear()
+    stop_calls = {"n": 0}
+
+    def stop_on_second():
+        stop_calls["n"] += 1
+        return stop_calls["n"] >= 2
+
+    with pytest.raises(rcclerk.DownloadStopped):
+        rcclerk.download_with_fallback(
+            "2559052", tmp_path / "out2.pdf",
+            opener=lambda request, timeout=0: _Response(b"<html>Just a moment...</html>", "text/html"),
+            open_browser=lambda _url: None,
+            downloads_dir=downloads, watch_timeout=1.0, poll=0.03,
+            auto_save=hook, should_stop=stop_on_second,
+        )
+    assert timeline == [
+        ("before_open", "2559052"),
+        ("cleanup", "2559052"),
+    ]
+
+
+def test_download_with_fallback_calls_cleanup_on_browser_success(tmp_path):
+    """После скачивания PDF из браузера закрываем возможный запоздавший диалог 'Сохранение (1)'."""
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    timeline: list[str] = []
+
+    def hook(_eid):
+        return None
+
+    hook.before_open = lambda eid: timeline.append(f"before:{eid}")
+    hook.cleanup = lambda eid: timeline.append(f"cleanup:{eid}")
+
+    def open_and_download(_url):
+        (downloads / "RCC-229472-287469-15613.pdf").write_bytes(b"%PDF-1.7 rcc")
+
+    out, rung = rcclerk.download_with_fallback(
+        "287469", tmp_path / "out.pdf",
+        opener=lambda request, timeout=0: _Response(b"<html>Just a moment...</html>", "text/html"),
+        open_browser=open_and_download,
+        downloads_dir=downloads, watch_timeout=0.5, poll=0.02,
+        auto_save=hook,
+    )
+    assert rung == "browser"
+    assert out.read_bytes() == b"%PDF-1.7 rcc"
+    assert timeline == ["before:287469", "cleanup:287469"]
+
+

@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Sequence
 
 from acad_builder import DrawPlan
-from llm_parser import ParseOutcome
+from llm_parser import ParseOutcome, detect_typo_suspicions
 from multiple_description_drawing import PlannedDescription, SceneResult, _shape_matches
 from multiple_description_runtime import BatchResult, FileJob
 
@@ -121,7 +121,14 @@ def build_handoff(batch: BatchResult, *, expected_jobs: Sequence[FileJob] | None
     for index, (file_index, ordinal, item) in enumerate(parsed):
         file = batch.files[file_index]
         entry = plans.get(index)
-        outcome = ParseOutcome(data=item.data, source='llm:multi', provider=batch.provider, model=batch.model)
+        suspicions = []
+        if item.complete and len(getattr(item.data, 'segments', ()) or ()) >= 3:
+            try:
+                suspicions = detect_typo_suspicions(item.data)
+            except Exception:  # noqa: BLE001
+                suspicions = []
+        outcome = ParseOutcome(data=item.data, source='llm:multi', provider=batch.provider,
+                               model=batch.model, typo_suspicions=suspicions)
         descriptions[file_index].append(DescriptionView(
             source=file.job.path, file_index=file_index, description_index=index, ordinal=ordinal,
             complete=item.complete, outcome=outcome, plan=entry.plan if entry else None,

@@ -46,11 +46,11 @@ from __future__ import annotations
 
 import re
 import shutil
+import threading
 import time
-import webbrowser
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 import acris
 import browser_save
@@ -68,8 +68,16 @@ FAST_OK_DELAY_SEC = 1.0
 #: Если после быстрого OK PDF так и не пошёл, один снимок спасает ситуацию:
 #: диалог ещё открыт — OK нажимается уже по свежему OCR.
 FAST_OK_GRACE_SEC = 8.0
+#: Интервал между проверками экрана во время ожидания скачивания PDF.
+PDF_PROBE_INTERVAL_SEC = 8.0
+#: Пауза охлаждения при ответе сервера «HTTP 429 Too Many Requests».
+DEFAULT_RATE_LIMIT_COOLDOWN_SEC = 30.0
 #: Смещение центра OK относительно точки дискеты по размеру окна браузера.
 _OK_POINT_CACHE: dict[tuple[str, int, int], tuple[int, int]] = {}
+#: Общая пауза охлаждения между живыми документами ACRIS после HTTP 429.
+_RATE_LIMIT_LOCK = threading.Lock()
+_RATE_LIMIT_UNTIL: float = 0.0
+_RATE_LIMIT_STREAK: int = 0
 
 Progress = Callable[[str], None]
 StopCheck = Callable[[], bool]
@@ -98,11 +106,12 @@ def _normalise(text: str) -> str:
 
 
 def looks_like_viewer(rows: Sequence[ScreenText]) -> bool:
-    """Открылась именно читалка документа: «DOCUMENT ID» или «of N» + масштаб."""
+    """Открылась именно читалка документа: «DOCUMENT ID»/перевод или «of N» + масштаб."""
     joined = " ".join(row.text for row in rows)
-    if "documentid" in _normalise(joined):
+    norm = _normalise(joined)
+    if "documentid" in norm or "идентификатордокумента" in norm:
         return True
-    return bool(re.search(r"\bof\s+\d+", joined, re.IGNORECASE)) and "%" in joined
+    return bool(re.search(r"\b(?:of|из)\s+\d+", joined, re.IGNORECASE)) and "%" in joined
 
 
 def _zoom_anchor(rows: Sequence[ScreenText]) -> Optional[ScreenText]:
@@ -116,6 +125,23 @@ def _of_anchor(rows: Sequence[ScreenText]) -> Optional[ScreenText]:
     for row in rows:
         if re.search(r"\bof\s+\d+", row.text, re.IGNORECASE):
             return row
+    return None
+
+
+def viewer_page_count(rows: Sequence[ScreenText]) -> Optional[int]:
+    """Число страниц документа из тулбара читалки («of 145» / «из 145»)."""
+    for row in rows:
+        match = re.search(r"\b(?:of|из)\s+(\d{1,5})\b", row.text or "", re.IGNORECASE)
+        if match:
+            count = int(match.group(1))
+            if count > 0:
+                return count
+    joined = " ".join(row.text for row in rows)
+    match = re.search(r"\b(?:of|из)\s+(\d{1,5})\b", joined, re.IGNORECASE)
+    if match:
+        count = int(match.group(1))
+        if count > 0:
+            return count
     return None
 
 
@@ -183,17 +209,70 @@ def _remember_ok_point(window: Optional[browser_save.BrowserWindow],
 
 
 _HTTP_ERROR_RE = re.compile(
-    r"http\s*(?:error\s*)?\d{3}\b|\b\d{3}\s+method\s+not\s+allowed|method\s+not\s+allowed",
+    r"http\s*(?:error\s*)?(?:40[0-9]|429|50[0-9])"
+    r"|429\s*too\s*many(?:\s*requests?)?"
+    r"|too\s*many\s*requests?"
+    r"|\b(?:403|404|405|429|500|502|503|504)\s+"
+    r"(?:forbidden|not\s+found|method\s+not\s+allowed|too\s+many|"
+    r"internal\s+server|bad\s+gateway|service\s+unavailable|gateway\s+timeout)"
+    r"|method\s*not\s*allowed"
+    r"|service\s*unavailable"
+    r"|bad\s*gateway"
+    r"|gateway\s*timeout",
     re.IGNORECASE,
 )
+
+
+def _is_rate_limit_error(error: Optional[str]) -> bool:
+    low = str(error or "").lower()
+    return "429" in low or "too many request" in low
+
+
+def _set_rate_limit_cooldown(seconds: float) -> None:
+    until = time.monotonic() + max(0.0, float(seconds))
+    with _RATE_LIMIT_LOCK:
+        global _RATE_LIMIT_UNTIL
+        if until > _RATE_LIMIT_UNTIL:
+            _RATE_LIMIT_UNTIL = until
+
+
+def _bump_rate_limit_streak() -> int:
+    with _RATE_LIMIT_LOCK:
+        global _RATE_LIMIT_STREAK
+        _RATE_LIMIT_STREAK += 1
+        return _RATE_LIMIT_STREAK
+
+
+def _clear_rate_limit_streak() -> None:
+    with _RATE_LIMIT_LOCK:
+        global _RATE_LIMIT_STREAK
+        _RATE_LIMIT_STREAK = 0
+
+
+def _current_rate_limit_streak() -> int:
+    with _RATE_LIMIT_LOCK:
+        return _RATE_LIMIT_STREAK
+
+
+def _rate_limit_remaining() -> float:
+    with _RATE_LIMIT_LOCK:
+        return max(0.0, _RATE_LIMIT_UNTIL - time.monotonic())
+
+
+def reset_rate_limit_cooldown() -> None:
+    with _RATE_LIMIT_LOCK:
+        global _RATE_LIMIT_UNTIL, _RATE_LIMIT_STREAK
+        _RATE_LIMIT_UNTIL = 0.0
+        _RATE_LIMIT_STREAK = 0
 
 
 def http_error_text(rows: Sequence[ScreenText]) -> Optional[str]:
     """
     Текст серверной ошибки вместо страницы документа («HTTP 405 Method Not
-    Allowed»): тулбар читалки есть, а VTU страницу не отдал. Ищем и по
-    строкам, и по склейке — OCR может разрезать фразу. Голая цифра вроде
-    «405» в тексте самого документа ошибкой не считается.
+    Allowed», «HTTP 429 Too Many Requests»): тулбар читалки есть, а VTU
+    страницу или PDF не отдал. Ищем и по строкам, и по склейке — OCR может
+    разрезать или обрезать начало фразы. Голая цифра вроде «405» или «429»
+    в тексте самого документа ошибкой не считается.
     """
     for row in rows:
         if _HTTP_ERROR_RE.search(row.text or ""):
@@ -263,12 +342,9 @@ def _click(handle: int, x: int, y: int) -> bool:
 
 
 def _pick_window(windows_fn, active_fn) -> Optional[browser_save.BrowserWindow]:
-    """Окно поддерживаемого браузера: сначала активное, иначе первое видимое."""
+    """Окно поддерживаемого браузера с учётом выбранного приоритетного браузера."""
     try:
-        windows = [
-            window for window in windows_fn()
-            if browser_save.is_supported_browser(window.executable, window.image_path)
-        ]
+        windows = list(windows_fn())
     except Exception:  # noqa: BLE001
         return None
     if not windows:
@@ -277,7 +353,9 @@ def _pick_window(windows_fn, active_fn) -> Optional[browser_save.BrowserWindow]:
         active = int(active_fn())
     except Exception:  # noqa: BLE001
         active = 0
-    return next((w for w in windows if w.handle == active), windows[0])
+    return browser_save.pick_browser_window(
+        windows, active, remember=(windows_fn is browser_save.list_windows),
+    )
 
 
 _MANUAL_HINT = (
@@ -314,18 +392,23 @@ def download_pdf_via_viewer(
     capture_rows_fn: Optional[Callable[[int], list[ScreenText]]] = None,
     click_fn: Optional[Callable[[int, int, int], bool]] = None,
     focus_fn: Optional[Callable[[int], bool]] = None,
+    reload_fn: Optional[Callable[[int], bool]] = None,
     find_pdf_fn: Callable[..., Optional[Path]] = rcclerk.find_new_pdf,
     viewer_wait_sec: float = 90.0,
     dialog_wait_sec: float = 20.0,
     download_wait_sec: float = 45.0,
     fast_ok_delay_sec: float = FAST_OK_DELAY_SEC,
     fast_ok_grace_sec: float = FAST_OK_GRACE_SEC,
+    rate_limit_cooldown_sec: float = DEFAULT_RATE_LIMIT_COOLDOWN_SEC,
+    max_rate_limit_retries: int = 1,
     poll_sec: float = 1.0,
     sleep: Callable[[float], None] = time.sleep,
     monotonic: Callable[[], float] = time.monotonic,
     progress: Progress | None = None,
     should_stop: StopCheck | None = None,
     shot_fn: Optional[Callable[[int, Path], str]] = None,
+    fail_dir: str | Path | None = None,
+    ui_doctor: Optional[Callable[..., Any]] = None,
 ) -> tuple[Path, str]:
     """
     Скачивает PDF одного документа читалкой: дискета → OK → «Загрузки».
@@ -339,6 +422,12 @@ def download_pdf_via_viewer(
     нет в NYC Open Data); URL тогда не открываем, а дожидаемся живую
     читалку и дальше работаем как обычно.
 
+    При ``HTTP 429 Too Many Requests`` (как при открытии, так и при сборке PDF
+    после OK) программа НЕ жмёт повторно Save/OK вслепую и НЕ тратит
+    раунды ИИ-доктора: выдерживает паузу охлаждения и один раз перезагружает
+    текущую вкладку (``F5``), а при повторном отказе запоминает паузу для
+    следующих документов очереди.
+
     Возвращает ``(путь, "browser")`` — как ступень лестницы Клерка.
     Не вышло автоматически — ``rcclerk.ManualStepNeeded`` (ссылка + папка
     загрузок внутри): человек дожимает два клика руками, а свежий PDF потом
@@ -349,7 +438,21 @@ def download_pdf_via_viewer(
     focus = focus_fn or _focus
     target = Path(destination)
     target.parent.mkdir(parents=True, exist_ok=True)
-    folder = Path(downloads_dir) if downloads_dir is not None else rcclerk.default_downloads_dir()
+    watch_dirs = rcclerk.candidate_downloads_dirs(downloads_dir)
+    folder = watch_dirs[0]
+    extra_dirs_note = f" (а также: {', '.join(str(p) for p in watch_dirs[1:])})" if len(watch_dirs) > 1 else ""
+    artifact_dir = Path(fail_dir) if fail_dir is not None else target.parent
+    live_cooldown = sleep is time.sleep and monotonic is time.monotonic
+    seen_before = rcclerk._pdf_snapshot(watch_dirs)  # noqa: SLF001 - защита от уже лежащих PDF
+
+    def _find_pdf_any(since_ts: float) -> Optional[Path]:
+        if find_pdf_fn is rcclerk.find_new_pdf:
+            return rcclerk.find_new_pdf(watch_dirs, since=since_ts, ignore_snapshot=seen_before)
+        for cand_dir in watch_dirs:
+            found_cand = find_pdf_fn(cand_dir, since=since_ts)
+            if found_cand is not None:
+                return Path(found_cand)
+        return None
 
     def say(message: str) -> None:
         if progress is not None:
@@ -359,22 +462,56 @@ def download_pdf_via_viewer(
         if should_stop is not None and should_stop():
             raise rcclerk.DownloadStopped("остановлено пользователем")
 
-    def manual(message: str) -> rcclerk.ManualStepNeeded:
-        return rcclerk.ManualStepNeeded(f"{message} " + _MANUAL_HINT.format(url=url), url, folder=folder)
+    def sleep_checked(seconds: float) -> None:
+        end = monotonic() + max(0.0, float(seconds))
+        step = max(0.05, min(float(poll_sec), 0.25))
+        while True:
+            check_stop()
+            rem = end - monotonic()
+            if rem <= 0.0:
+                break
+            sleep(min(rem, step))
+
+    def record_live_cooldown() -> None:
+        if live_cooldown:
+            streak = _bump_rate_limit_streak()
+            factor = min(3, max(1, streak))
+            _set_rate_limit_cooldown(max(15.0, float(rate_limit_cooldown_sec)) * factor)
+
+    def manual(message: str, *, reason: str = "") -> rcclerk.ManualStepNeeded:
+        return rcclerk.ManualStepNeeded(
+            f"{message} " + _MANUAL_HINT.format(url=url),
+            url, folder=folder, reason=reason,
+        )
 
     def manual_http_error(error: str) -> rcclerk.ManualStepNeeded:
-        # Прямая ссылка при такой ошибке не поможет и человеку: документ надо
-        # открывать из результатов поиска, где у сайта есть сессия.
+        if _is_rate_limit_error(error):
+            return rcclerk.ManualStepNeeded(
+                f"сервер ACRIS временно ограничил частоту запросов ({error}). "
+                "Подождите 1–2 минуты или перезагрузите / смените VPN (IP-адрес — при "
+                "блокировке сайт ACRIS может также показывать 0 документов в поиске по "
+                "участку), обновите страницу документа в браузере (F5), нажмите дискету "
+                "(Save) и сразу OK — PDF упадёт в «Загрузки», его подберёт кнопка "
+                "«📂 Загрузки» в Шаге 0.",
+                url, folder=folder, reason="rate_limit",
+            )
+        # Прямая ссылка при ошибке сессии (например 405) не поможет и человеку:
+        # документ надо открывать из результатов поиска, где у сайта есть сессия.
         return rcclerk.ManualStepNeeded(
             f"сервер читалки не отдал страницу документа ({error}). "
             "Откройте ACRIS, выполните поиск по Block/Lot и откройте документ "
             "значком просмотра из результатов; дождитесь страницы документа, "
             "нажмите дискету (Save) и сразу OK — PDF упадёт в «Загрузки», "
             "его подберёт кнопка «📂 Загрузки» в Шаге 0.",
-            url, folder=folder,
+            url, folder=folder, reason="http_error",
         )
 
     check_stop()
+    if live_cooldown:
+        rem = _rate_limit_remaining()
+        if rem > 0.5:
+            say(f"выдерживаю паузу охлаждения ACRIS после недавнего HTTP 429 (осталось {int(round(rem))} с)…")
+            sleep_checked(rem)
     since = time.time() - 1.0
 
     def wait_for(predicate, timeout: float):
@@ -389,7 +526,12 @@ def download_pdf_via_viewer(
             sleep(max(0.05, float(poll_sec)))
 
     window: Optional[browser_save.BrowserWindow] = None
-    probe_state: dict[str, object] = {"error_seq": 0, "last_error": ""}
+    probe_state: dict[str, object] = {
+        "error_seq": 0,
+        "error_hits": 0,
+        "last_error": "",
+        "saw_rate_limit": False,
+    }
 
     def probe_viewer() -> Optional[list[ScreenText]]:
         """Один снимок окна: строки здоровой читалки; None — рано или битая."""
@@ -403,13 +545,16 @@ def download_pdf_via_viewer(
         try:
             rows = capture_rows(window.handle)
         except _ViewerUnavailable as exc:
-            raise manual(f"автоматика экрана недоступна ({exc}).") from exc
-        if not looks_like_viewer(rows):
-            return None
+            raise manual(f"автоматика экрана недоступна ({exc}).", reason="viewer_unavailable") from exc
         error = http_error_text(rows)
         if error:
             probe_state["error_seq"] = int(probe_state["error_seq"]) + 1
+            probe_state["error_hits"] = int(probe_state["error_hits"]) + 1
             probe_state["last_error"] = error
+            if _is_rate_limit_error(error):
+                probe_state["saw_rate_limit"] = True
+            return None
+        if not looks_like_viewer(rows):
             return None
         probe_state["error_seq"] = 0
         return rows
@@ -417,9 +562,13 @@ def download_pdf_via_viewer(
     def wait_healthy() -> Optional[list[ScreenText]]:
         """
         Дождаться живой читалки: два здоровых снимка подряд — открылась;
-        два снимка с HTTP-ошибкой подряд — битая.
+        если же внутри читалки появилась серверная ошибка (HTTP 429/405/403/503),
+        немедленно выходим: VTU сам без перезагрузки страницу не восстановит, а
+        ждать «пока фрейм побелеет» и нажимать Save → OK на битом документе
+        нельзя.
         """
         probe_state["error_seq"] = 0
+        probe_state["error_hits"] = 0
         probe_state["last_error"] = ""
         healthy = 0
         announced = False
@@ -428,16 +577,20 @@ def download_pdf_via_viewer(
             check_stop()
             rows = probe_viewer()
             if rows is not None:
+                if int(probe_state["error_hits"]) > 0:
+                    return None
                 healthy += 1
                 if healthy >= 2:
+                    probe_state["error_hits"] = 0
+                    probe_state["last_error"] = ""
                     return rows
             else:
                 healthy = 0
-                if int(probe_state["error_seq"]) == 1 and not announced:
-                    announced = True
-                    say("читалка открылась, но страница документа не загрузилась: "
-                        f"«{probe_state['last_error']}»")
-                if int(probe_state["error_seq"]) >= 2:
+                if int(probe_state["error_hits"]) >= 1:
+                    if not announced:
+                        announced = True
+                        say("читалка открылась, но страница документа не загрузилась: "
+                            f"«{probe_state['last_error']}»")
                     return None
             if monotonic() >= deadline:
                 return None
@@ -446,10 +599,20 @@ def download_pdf_via_viewer(
     def open_and_wait(target_url: str) -> Optional[list[ScreenText]]:
         """Открыть читалку по ссылке и дождаться живой страницы."""
         try:
-            (open_browser or webbrowser.open)(target_url)
+            (open_browser or browser_save.open_url)(target_url)
         except Exception as exc:  # noqa: BLE001 - браузера может не быть вовсе
-            raise manual(f"не удалось открыть браузер ({exc}).") from exc
+            raise manual(f"не удалось открыть браузер ({exc}).", reason="open_failed") from exc
         return wait_healthy()
+
+    def reload_current_tab() -> bool:
+        """Обновляет текущую вкладку читалки (F5), не плодя новых вкладок."""
+        if window is None:
+            return False
+        if reload_fn is not None:
+            return bool(reload_fn(window.handle))
+        if browser_save.available() and focus(window.handle):
+            return bool(browser_save.press_named_key("F5"))
+        return False
 
     def screen_has_rows() -> bool:
         """На экране браузера хоть что-то есть — поиск в браузере выполнился."""
@@ -465,138 +628,425 @@ def download_pdf_via_viewer(
         except _ViewerUnavailable:
             return False
 
-    if already_open:
-        say("читалка уже открыта кликом из результатов — жду живую страницу документа…")
-        rows = wait_healthy()
-    else:
-        say("открываю документ в браузере…")
-        rows = open_and_wait(url)
-    if rows is None and warmup_url and not already_open:
-        # У браузера не было серверной сессии поиска — VTU показывает
-        # HTTP 405 вместо страницы. Прогреваем сессию поиском по этому же
-        # участку в браузере и открываем документ ещё раз.
-        say("прогреваю сессию ACRIS поиском по участку в браузере и открываю документ ещё раз…")
+    def call_ui_doctor(symptom: str, *, goal: str, verify_fn):
+        if ui_doctor is None:
+            return None
+        hwnd = window.handle if window is not None else None
+        if hwnd is None:
+            picked = _pick_window(windows_fn, active_fn)
+            if picked is not None:
+                hwnd = picked.handle
         try:
-            (open_browser or webbrowser.open)(warmup_url)
-        except Exception:  # noqa: BLE001 - не вышло: ниже честный ручной шаг
-            pass
-        wait_for(screen_has_rows, 25.0)
-        rows = open_and_wait(url)
-    if not rows or window is None:
-        if probe_state["last_error"]:
-            raise manual_http_error(str(probe_state["last_error"]))
-        raise manual("читалка ACRIS не открылась за отведённое время.")
-    say("читалка открылась — нажимаю дискету (Save)")
+            return ui_doctor(
+                stage="acris_viewer",
+                item_id=Path(url).name or "acris",
+                hwnd=hwnd,
+                folder=artifact_dir,
+                goal=goal,
+                symptom=symptom,
+                verify_fn=verify_fn,
+            )
+        except rcclerk.DownloadStopped:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if "DoctorStopped" in type(exc).__name__:
+                raise rcclerk.DownloadStopped(str(exc) or "остановлено пользователем") from exc
+            return None
 
-    bounds = bounds_fn(window.handle)
-    point = save_button_point(rows)
-    if bounds is None or point is None:
-        raise manual("не нашёл на экране тулбар читалки с дискетой.")
-    if not click(window.handle, bounds[0] + point[0], bounds[1] + point[1]):
-        raise manual("не удалось нажать дискету в окне браузера.")
-
-    def dialog_ok() -> Optional[ScreenText]:
-        try:
-            current = capture_rows(window.handle)  # type: ignore[union-attr]
-        except _ViewerUnavailable as exc:
-            raise manual(f"автоматика экрана недоступна ({exc}).") from exc
-        return ok_button(current)
-
-    # Быстрый путь после первого документа: место OK уже вычислено по первому
-    # проходу. Не делаем снимок и OCR между дискетой и OK — просто выдерживаем
-    # секунду, как предложил пользователь, и нажимаем запомненную точку.
-    fast_ok_deadline: Optional[float] = None
-    if _cached_ok_point(window, bounds, point) is not None:
-        say("диалог Save уже калиброван — через секунду нажму OK без промежуточного снимка")
-        check_stop()
-        sleep(max(0.0, float(fast_ok_delay_sec)))
-        check_stop()
-        ok_bounds = bounds_fn(window.handle)
-        fast_point = _cached_ok_point(window, ok_bounds, point)
-        if ok_bounds is not None and fast_point is not None and click(
-                window.handle, ok_bounds[0] + fast_point[0], ok_bounds[1] + fast_point[1]):
-            fast_ok_deadline = monotonic() + max(0.0, float(fast_ok_grace_sec))
-        else:
-            say("быстрое нажатие OK не подтвердилось — проверяю диалог Save по снимку")
-
-    if fast_ok_deadline is None:
-        ok_row = wait_for(dialog_ok, dialog_wait_sec)
-        if ok_row is None:
-            raise manual("диалог Save после дискеты не появился.")
-        say("диалог Save на месте — нажимаю OK (All уже выбрано)")
-        ok_bounds = bounds_fn(window.handle)
-        if ok_bounds is None:
-            raise manual("окно браузера изменилось перед нажатием OK.")
-        _remember_ok_point(window, ok_bounds, point, ok_row.center)
-        ocx, ocy = ok_row.center
-        if not click(window.handle, ok_bounds[0] + ocx, ok_bounds[1] + ocy):
-            raise manual("не удалось нажать OK в диалоге Save.")
-    # Отсечка для «Загрузок» ставится после OK, а не до открытия читалки:
-    # PDF предыдущего документа, оставшийся в папке, не должен приниматься
-    # за результат этого клика. Секундный запас — на расхождение часов ФС.
-    since = time.time() - 1.0
-    say(f"жду, пока PDF упадёт в «{folder}»…")
-
-    found: Optional[Path] = None
-    download_deadline = monotonic() + max(0.0, float(download_wait_sec))
-    next_probe = monotonic() + 15.0
-    while found is None:
-        check_stop()
-        found = find_pdf_fn(folder, since=since)
-        if found is not None:
-            break
-        if monotonic() >= download_deadline:
-            break
-        now = monotonic()
-        if fast_ok_deadline is not None and now >= fast_ok_deadline:
-            # Быстрый клик не дал PDF за короткий срок. Это не промежуточная
-            # проверка на успешном пути, а спасение: если диалог всё ещё открыт,
-            # значит запомненная точка устарела — нажимаем OK по свежему снимку
-            # и заодно перекалибровываем её для следующих документов.
-            fast_ok_deadline = None
+    def pdf_or_save_dialog():
+        found_pdf = _find_pdf_any(since)
+        if found_pdf is not None:
+            return ("pdf", Path(found_pdf))
+        if window is not None and browser_save.available():
             try:
-                current = capture_rows(window.handle)  # type: ignore[union-attr]
-            except _ViewerUnavailable:
-                current = []
-            error = http_error_text(current)
-            if error:
-                raise manual_http_error(error)
-            rescue = ok_button(current)
-            if rescue is not None:
-                say("PDF после быстрого OK не пошёл — диалог Save ещё открыт, нажимаю OK по снимку")
-                rescue_bounds = bounds_fn(window.handle)  # type: ignore[union-attr]
-                if rescue_bounds is None:
-                    raise manual("окно браузера изменилось перед повторным нажатием OK.")
-                _remember_ok_point(window, rescue_bounds, point, rescue.center)
-                rcx, rcy = rescue.center
-                if not click(window.handle, rescue_bounds[0] + rcx, rescue_bounds[1] + rcy):  # type: ignore[union-attr]
-                    raise manual("не удалось нажать OK в диалоге Save.")
-            next_probe = monotonic() + 15.0
-        elif window is not None and now >= next_probe:
-            next_probe = monotonic() + 15.0
-            try:
-                current = capture_rows(window.handle)
-            except _ViewerUnavailable:
-                current = []
-            error = http_error_text(current)
-            if error:
-                raise manual_http_error(error)
-        # Папка загрузок проверяется чаще, чем экран: это дешёвая файловая
-        # проверка, а снимок+OCR здесь не нужны.
-        sleep(max(0.05, min(float(poll_sec), 0.25)))
-    if found is None:
-        # Аварийный снимок окна читалки в папку задания — почему PDF нет,
-        # из одного текста не понять (см. CLERK_FAIL у Клерка).
-        shot = ""
+                browser_save.confirm_open_save_dialog(window.handle)
+            except Exception:  # noqa: BLE001
+                pass
+            found_pdf = _find_pdf_any(since)
+            if found_pdf is not None:
+                return ("pdf", Path(found_pdf))
         if window is not None:
             try:
-                shot = (shot_fn or _default_timeout_shot)(window.handle, target.parent)
-            except Exception:  # noqa: BLE001 - диагностика не ломает остановку
-                shot = ""
-        raise manual(f"PDF не появился в «{folder}» за {int(download_wait_sec)} с.{shot}")
-    shutil.copyfile(found, target)
-    say(f"файл взят из загрузок: {Path(found).name}")
-    return target, "browser"
+                current = capture_rows(window.handle)
+                ok_row_now = ok_button(current)
+                if ok_row_now is not None:
+                    return ("ok", ok_row_now)
+            except _ViewerUnavailable:
+                pass
+        return None
+
+    rate_limit_retries_left = max(0, int(max_rate_limit_retries))
+    tried_warmup = False
+    attempt = 0
+
+    while True:
+        check_stop()
+        seen_before = rcclerk._pdf_snapshot(watch_dirs)  # noqa: SLF001 - обновляем снимок на попытку
+        if attempt == 0:
+            if already_open:
+                say("читалка уже открыта кликом из результатов — жду живую страницу документа…")
+                rows = wait_healthy()
+            else:
+                say("открываю документ в браузере…")
+                rows = open_and_wait(url)
+        else:
+            say("перезагружаю вкладку читалки после паузы охлаждения…")
+            reloaded = reload_current_tab()
+            if reloaded:
+                sleep_checked(min(1.5, max(0.3, float(poll_sec))))
+                rows = wait_healthy()
+            elif not already_open:
+                rows = open_and_wait(url)
+            else:
+                rows = wait_healthy()
+
+        if rows is None and _is_rate_limit_error(str(probe_state["last_error"])):
+            err_429 = str(probe_state["last_error"])
+            if rate_limit_retries_left > 0:
+                rate_limit_retries_left -= 1
+                say(
+                    f"сервер ACRIS временно ограничил запросы ({err_429}) — "
+                    f"жду {int(round(rate_limit_cooldown_sec))} с и повторяю один раз"
+                )
+                sleep_checked(rate_limit_cooldown_sec)
+                attempt += 1
+                continue
+            record_live_cooldown()
+            raise manual_http_error(err_429)
+
+        if rows is None and warmup_url and not already_open and not tried_warmup:
+            # У браузера не было серверной сессии поиска — VTU показывает
+            # HTTP 405 вместо страницы. Прогреваем сессию поиском по этому же
+            # участку в браузере и открываем документ ещё раз.
+            tried_warmup = True
+            say("прогреваю сессию ACRIS поиском по участку в браузере и открываю документ ещё раз…")
+            try:
+                (open_browser or browser_save.open_url)(warmup_url)
+            except Exception:  # noqa: BLE001 - не вышло: ниже честный ручной шаг
+                pass
+            wait_for(screen_has_rows, 25.0)
+            rows = open_and_wait(url)
+            if rows is None and _is_rate_limit_error(str(probe_state["last_error"])):
+                err_429 = str(probe_state["last_error"])
+                if rate_limit_retries_left > 0:
+                    rate_limit_retries_left -= 1
+                    say(
+                        f"сервер ACRIS временно ограничил запросы ({err_429}) — "
+                        f"жду {int(round(rate_limit_cooldown_sec))} с и повторяю один раз"
+                    )
+                    sleep_checked(rate_limit_cooldown_sec)
+                    attempt += 1
+                    continue
+                record_live_cooldown()
+                raise manual_http_error(err_429)
+
+        if (not rows or window is None) and ui_doctor is not None \
+                and not _is_rate_limit_error(str(probe_state["last_error"])) \
+                and not bool(probe_state.get("saw_rate_limit")):
+            doc_res = call_ui_doctor(
+                symptom=(
+                    f"читалка показала ошибку ({probe_state['last_error']})"
+                    if probe_state["last_error"]
+                    else "читалка ACRIS не загрузилась за отведённое время"
+                ),
+                goal=(
+                    "Открыть живую читалку ACRIS в окне браузера (должны отображаться DOCUMENT ID, "
+                    "масштаб документа и дискета Save, без баннеров или HTTP-ошибок). "
+                    "Если на странице видна ошибка HTTP 429 Too Many Requests или отказ сервера, "
+                    "вернуть status='give_up' с give_up_reason='http_429_rate_limit'."
+                ),
+                verify_fn=probe_viewer,
+            )
+            if doc_res is not None and getattr(doc_res, "resolved", False) and getattr(doc_res, "verify_result", None):
+                rows = doc_res.verify_result
+            elif doc_res is not None and getattr(doc_res, "acted", False):
+                rows = wait_for(probe_viewer, 10.0) or rows
+        if not rows or window is None:
+            if probe_state["last_error"]:
+                if _is_rate_limit_error(str(probe_state["last_error"])):
+                    record_live_cooldown()
+                raise manual_http_error(str(probe_state["last_error"]))
+            raise manual("читалка ACRIS не открылась за отведённое время.", reason="viewer_timeout")
+        say("читалка открылась — нажимаю дискету (Save)")
+
+        bounds = bounds_fn(window.handle)
+        point = save_button_point(rows)
+        clicked_save = bool(
+            bounds is not None and point is not None
+            and click(window.handle, bounds[0] + point[0], bounds[1] + point[1])
+        )
+        fast_ok_deadline: Optional[float] = None
+        skip_save_dialog = False
+        if not clicked_save:
+            if ui_doctor is not None:
+                doc_res = call_ui_doctor(
+                    symptom=(
+                        "не нашёл на экране тулбар читалки с дискетой."
+                        if (bounds is None or point is None)
+                        else "не удалось нажать дискету в окне браузера."
+                    ),
+                    goal="Нажать кнопку дискеты (Save) в читалке ACRIS и подтвердить сохранение (OK), чтобы скачать PDF в «Загрузки».",
+                    verify_fn=pdf_or_save_dialog,
+                )
+                verified = getattr(doc_res, "verify_result", None) if doc_res is not None else None
+                if getattr(doc_res, "resolved", False) and isinstance(verified, tuple):
+                    if verified[0] == "pdf":
+                        shutil.copyfile(verified[1], target)
+                        say(f"файл взят из загрузок (после ИИ-доктора): {Path(verified[1]).name}")
+                        return target, "browser"
+                    if verified[0] == "ok":
+                        clicked_save = True
+                        skip_save_dialog = False
+                elif doc_res is not None and getattr(doc_res, "acted", False):
+                    clicked_save = True
+            if not clicked_save:
+                if bounds is None or point is None:
+                    raise manual("не нашёл на экране тулбар читалки с дискетой.", reason="save_toolbar")
+                raise manual("не удалось нажать дискету в окне браузера.", reason="save_toolbar")
+
+        def dialog_ok() -> Optional[ScreenText]:
+            try:
+                current = capture_rows(window.handle)  # type: ignore[union-attr]
+            except _ViewerUnavailable as exc:
+                raise manual(f"автоматика экрана недоступна ({exc}).", reason="viewer_unavailable") from exc
+            return ok_button(current)
+
+        # Быстрый путь после первого документа: место OK уже вычислено по первому
+        # проходу. Не делаем снимок и OCR между дискетой и OK — просто выдерживаем
+        # секунду, как предложил пользователь, и нажимаем запомненную точку.
+        if bounds is not None and point is not None and _cached_ok_point(window, bounds, point) is not None:
+            say("диалог Save уже калиброван — через секунду нажимаю OK без промежуточного снимка")
+            check_stop()
+            sleep(max(0.0, float(fast_ok_delay_sec)))
+            check_stop()
+            ok_bounds = bounds_fn(window.handle)
+            fast_point = _cached_ok_point(window, ok_bounds, point)
+            if ok_bounds is not None and fast_point is not None and click(
+                    window.handle, ok_bounds[0] + fast_point[0], ok_bounds[1] + fast_point[1]):
+                fast_ok_deadline = monotonic() + max(0.0, float(fast_ok_grace_sec))
+            else:
+                say("быстрое нажатие OK не подтвердилось — проверяю диалог Save по снимку")
+
+        if fast_ok_deadline is None:
+            ok_row = wait_for(dialog_ok, dialog_wait_sec)
+            if ok_row is None and ui_doctor is not None:
+                doc_res = call_ui_doctor(
+                    symptom="диалог Save после нажатия дискеты не появился.",
+                    goal="Сохранить документ из читалки ACRIS (нажать Save/дискету и подтвердить OK), чтобы PDF попал в «Загрузки».",
+                    verify_fn=pdf_or_save_dialog,
+                )
+                verified = getattr(doc_res, "verify_result", None) if doc_res is not None else None
+                if getattr(doc_res, "resolved", False) and isinstance(verified, tuple):
+                    if verified[0] == "pdf":
+                        shutil.copyfile(verified[1], target)
+                        say(f"файл взят из загрузок (после ИИ-доктора): {Path(verified[1]).name}")
+                        return target, "browser"
+                    if verified[0] == "ok":
+                        ok_row = verified[1]
+                elif doc_res is not None and getattr(doc_res, "acted", False):
+                    # Доктор уже нажал OK / запустил скачивание — пропускаем ошибку диалога и идём ждать PDF
+                    skip_save_dialog = True
+            if ok_row is None and not skip_save_dialog:
+                raise manual("диалог Save после дискеты не появился.", reason="save_dialog")
+            if ok_row is not None:
+                say("диалог Save на месте — нажимаю OK (All уже выбрано)")
+                ok_bounds = bounds_fn(window.handle)
+                if ok_bounds is None:
+                    raise manual("окно браузера изменилось перед нажатием OK.", reason="save_dialog")
+                if point is not None:
+                    _remember_ok_point(window, ok_bounds, point, ok_row.center)
+                ocx, ocy = ok_row.center
+                if not click(window.handle, ok_bounds[0] + ocx, ok_bounds[1] + ocy):
+                    raise manual("не удалось нажать OK в диалоге Save.", reason="save_dialog")
+        # Отсечка для «Загрузок» ставится после OK, а не до открытия читалки:
+        # PDF предыдущего документа, оставшийся в папке, не должен приниматься
+        # за результат этого клика. Секундный запас — на расхождение часов ФС.
+        since = time.time() - 1.0
+        doc_pages = viewer_page_count(rows)
+        effective_download_wait = max(0.0, float(download_wait_sec))
+        if doc_pages is not None and doc_pages > 25:
+            scaled_wait = min(300.0, effective_download_wait + float(doc_pages - 20) * 1.5)
+            if scaled_wait > effective_download_wait + 1.0:
+                effective_download_wait = scaled_wait
+                say(
+                    f"документ большой ({doc_pages} стр.) — увеличиваю ожидание PDF до "
+                    f"{int(round(effective_download_wait))} с"
+                )
+        say(f"жду, пока PDF упадёт в «{folder}»{extra_dirs_note}…")
+
+        found: Optional[Path] = None
+        retry_429_error = ""
+        download_deadline = monotonic() + effective_download_wait
+        active_grace_cap = download_deadline + 120.0
+        announced_active_download = False
+        next_probe = monotonic() + PDF_PROBE_INTERVAL_SEC
+        seen_save_dialogs: set[int] = set()
+        while found is None:
+            check_stop()
+            found = _find_pdf_any(since)
+            if found is not None:
+                break
+            now = monotonic()
+            if now >= download_deadline:
+                if now < active_grace_cap and rcclerk.has_active_download(watch_dirs, since=since):
+                    if not announced_active_download:
+                        announced_active_download = True
+                        say("браузер ещё докачивает PDF в «Загрузки» — жду завершения…")
+                    download_deadline = min(active_grace_cap, now + 5.0)
+                else:
+                    break
+            if window is not None and browser_save.available():
+                dlg_res = browser_save.confirm_open_save_dialog(
+                    window.handle, seen_dialogs=seen_save_dialogs,
+                )
+                if dlg_res == "confirmed":
+                    say("браузер открыл «Сохранить как» — подтверждаю сохранение PDF в Загрузки")
+                elif dlg_res == "webpage_cancelled":
+                    raise manual(
+                        browser_save.last_save_note()
+                        or "браузер открыл «Сохранение» веб-страницы вместо PDF.",
+                        reason="webpage_save",
+                    )
+            now = monotonic()
+            if fast_ok_deadline is not None and now >= fast_ok_deadline:
+                # Быстрый клик не дал PDF за короткий срок. Это не промежуточная
+                # проверка на успешном пути, а спасение: если диалог всё ещё открыт,
+                # значит запомненная точка устарела — нажимаем OK по свежему снимку
+                # и заодно перекалибровываем её для следующих документов.
+                fast_ok_deadline = None
+                try:
+                    current = capture_rows(window.handle)  # type: ignore[union-attr]
+                except _ViewerUnavailable:
+                    current = []
+                error = http_error_text(current)
+                if error:
+                    if _is_rate_limit_error(error):
+                        probe_state["saw_rate_limit"] = True
+                    if _is_rate_limit_error(error) and rate_limit_retries_left > 0:
+                        retry_429_error = error
+                        break
+                    if _is_rate_limit_error(error):
+                        record_live_cooldown()
+                    raise manual_http_error(error)
+                rescue = ok_button(current)
+                if rescue is not None:
+                    say("PDF после быстрого OK не пошёл — диалог Save ещё открыт, нажимаю OK по снимку")
+                    rescue_bounds = bounds_fn(window.handle)  # type: ignore[union-attr]
+                    if rescue_bounds is None:
+                        raise manual("окно браузера изменилось перед повторным нажатием OK.")
+                    _remember_ok_point(window, rescue_bounds, point, rescue.center)
+                    rcx, rcy = rescue.center
+                    if not click(window.handle, rescue_bounds[0] + rcx, rescue_bounds[1] + rcy):  # type: ignore[union-attr]
+                        raise manual("не удалось нажать OK в диалоге Save.")
+                next_probe = monotonic() + PDF_PROBE_INTERVAL_SEC
+            elif window is not None and now >= next_probe:
+                try:
+                    current = capture_rows(window.handle)
+                except _ViewerUnavailable:
+                    current = []
+                next_probe = monotonic() + PDF_PROBE_INTERVAL_SEC
+                error = http_error_text(current)
+                if error:
+                    if _is_rate_limit_error(error):
+                        probe_state["saw_rate_limit"] = True
+                    if _is_rate_limit_error(error) and rate_limit_retries_left > 0:
+                        retry_429_error = error
+                        break
+                    if _is_rate_limit_error(error):
+                        record_live_cooldown()
+                    raise manual_http_error(error)
+            # Папка загрузок проверяется чаще, чем экран: это дешёвая файловая
+            # проверка, а снимок+OCR здесь не нужны.
+            sleep(max(0.05, min(float(poll_sec), 0.25)))
+
+        if found is None and not retry_429_error and window is not None:
+            try:
+                final_rows = capture_rows(window.handle)
+            except _ViewerUnavailable:
+                final_rows = []
+            final_error = http_error_text(final_rows)
+            if final_error:
+                if _is_rate_limit_error(final_error):
+                    probe_state["saw_rate_limit"] = True
+                if _is_rate_limit_error(final_error) and rate_limit_retries_left > 0:
+                    retry_429_error = final_error
+                else:
+                    if _is_rate_limit_error(final_error):
+                        record_live_cooldown()
+                    raise manual_http_error(final_error)
+
+        if retry_429_error:
+            rate_limit_retries_left -= 1
+            say(
+                f"сервер ACRIS ограничил выдачу PDF ({retry_429_error}) — "
+                f"жду {int(round(rate_limit_cooldown_sec))} с и повторяю сохранение"
+            )
+            sleep_checked(rate_limit_cooldown_sec)
+            attempt += 1
+            continue
+
+        if found is None and bool(probe_state.get("saw_rate_limit")):
+            record_live_cooldown()
+            raise manual_http_error(str(probe_state.get("last_error") or "HTTP 429 Too Many Requests"))
+
+        if found is None and ui_doctor is not None:
+            doc_res = call_ui_doctor(
+                symptom=f"после нажатия OK PDF не появился в «{folder}»{extra_dirs_note} за {int(effective_download_wait)} с.",
+                goal=(
+                    "Довести сохранение PDF документа ACRIS до скачивания в «Загрузки» "
+                    "(подтвердить диалог сохранения, нажать OK или разрешить загрузку). "
+                    "ВАЖНО: если поверх документа появилась надпись «HTTP 429 Too Many Requests» "
+                    "или другая HTTP-ошибка (403/405/503), НЕ нажимайте Save или OK — это "
+                    "усугубляет блокировку! Верните status='give_up', give_up_reason='http_429_rate_limit'."
+                ),
+                verify_fn=lambda: _find_pdf_any(since),
+            )
+            if doc_res is not None and getattr(doc_res, "resolved", False) and getattr(doc_res, "verify_result", None):
+                found = Path(doc_res.verify_result)
+            elif doc_res is not None and getattr(doc_res, "acted", False):
+                found = wait_for(lambda: _find_pdf_any(since), 8.0)
+            if found is None:
+                give_reason = str(getattr(doc_res, "give_up_reason", "") or "").lower()
+                if "429" in give_reason or "rate" in give_reason:
+                    record_live_cooldown()
+                    raise manual_http_error("HTTP 429 Too Many Requests")
+                if window is not None:
+                    try:
+                        post_doc_err = http_error_text(capture_rows(window.handle))
+                    except _ViewerUnavailable:
+                        post_doc_err = None
+                    if post_doc_err:
+                        if _is_rate_limit_error(post_doc_err):
+                            record_live_cooldown()
+                        raise manual_http_error(post_doc_err)
+
+        if found is None:
+            # Аварийный снимок окна читалки в папку задания — почему PDF нет,
+            # из одного текста не понять (см. CLERK_FAIL у Клерка).
+            shot = ""
+            if window is not None:
+                try:
+                    shot = (shot_fn or _default_timeout_shot)(window.handle, artifact_dir)
+                except Exception:  # noqa: BLE001 - диагностика не ломает остановку
+                    shot = ""
+            if windows_fn is browser_save.list_windows and browser_save.available():
+                try:
+                    browser_save.dismiss_stale_save_dialogs()
+                except Exception:  # noqa: BLE001
+                    pass
+            raise manual(
+                f"PDF не появился в «{folder}»{extra_dirs_note} за {int(effective_download_wait)} с.{shot}",
+                reason="download_timeout",
+            )
+        _clear_rate_limit_streak()
+        shutil.copyfile(found, target)
+        if windows_fn is browser_save.list_windows and browser_save.available():
+            try:
+                browser_save.dismiss_stale_save_dialogs()
+            except Exception:  # noqa: BLE001
+                pass
+        say(f"файл взят из загрузок: {Path(found).name}")
+        return target, "browser"
 
 
 def download_row_pdf(

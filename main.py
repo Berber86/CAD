@@ -772,8 +772,8 @@ class SurveyApp(ctk.CTk):
         )
         self.step0_manual_role_var = ctk.StringVar(value=STEP0_MANUAL_ROLES[0])
         self.step0_manual_lot_var = ctk.StringVar(value="")
-        self.catch_hang_var = ctk.BooleanVar(value=False)
-        self._catch_hang_flag = False
+        self.catch_hang_var = ctk.BooleanVar(value=True)
+        self._catch_hang_flag = True
         try:
             trace_add = getattr(self.catch_hang_var, "trace_add", None)
             if callable(trace_add):
@@ -3851,12 +3851,12 @@ class SurveyApp(ctk.CTk):
 
     def _catch_hang_enabled(self) -> bool:
         if threading.current_thread() is not threading.main_thread():
-            return bool(getattr(self, "_catch_hang_flag", False))
+            return bool(getattr(self, "_catch_hang_flag", True))
         var = getattr(self, "catch_hang_var", None)
         try:
-            enabled = bool(var.get()) if var is not None else False
+            enabled = bool(var.get()) if var is not None else True
         except Exception:  # noqa: BLE001
-            enabled = bool(getattr(self, "_catch_hang_flag", False))
+            enabled = bool(getattr(self, "_catch_hang_flag", True))
         self._catch_hang_flag = enabled
         return enabled
 
@@ -3905,14 +3905,14 @@ class SurveyApp(ctk.CTk):
                 path = (
                     Path(first_path).parent / job_queue.SESSION_LOG_NAME
                     if first_path is not None
-                    else Path.cwd() / job_queue.SESSION_LOG_NAME
+                    else Path.cwd() / "logs" / job_queue.SESSION_LOG_NAME
                 )
             else:
-                path = Path.cwd() / job_queue.SESSION_LOG_NAME
+                path = Path.cwd() / "logs" / job_queue.SESSION_LOG_NAME
             self._cached_session_log_path = path
         else:
             path = getattr(self, "_cached_session_log_path", None) or (
-                Path.cwd() / job_queue.SESSION_LOG_NAME
+                Path.cwd() / "logs" / job_queue.SESSION_LOG_NAME
             )
 
         if is_main:
@@ -4444,13 +4444,7 @@ class SurveyApp(ctk.CTk):
     def _job_write_log(self) -> None:
         if not (0 <= self._job_current < len(self._job_tasks)):
             return
-        lock = getattr(self, "_session_log_lock", None)
-        raw = self._catch_hang_enabled()
-        if lock is None:
-            self._write_session_log_unlocked(finished=True, raw=raw, for_queue_task=True)
-            return
-        with lock:
-            self._write_session_log_unlocked(finished=True, raw=raw, for_queue_task=True)
+        self._flush_session_log_now(finished=True, for_queue_task=True)
 
     def _job_finish_queue(self) -> None:
         for task in self._job_tasks:

@@ -6493,34 +6493,50 @@ def test_log_windows_append_chronologically_and_scroll_to_end(gui):
     assert ("yview_moveto", 1.0) in app.log_box._scroll_calls
 
 
-def test_catch_hang_checkboxes_default_off_synced_and_flush_per_line(gui, tmp_path, monkeypatch):
+def test_catch_hang_checkboxes_default_on_synced_and_flush_per_line(gui, tmp_path, monkeypatch):
     import job_queue
 
     monkeypatch.chdir(tmp_path)
     app = gui.SurveyApp()
 
-    # На обеих вкладках («Данные» и «Шаг 0») чекбокс по умолчанию выключен и синхронизирован.
-    assert app.catch_hang_var.get() is False
+    # На обеих вкладках («Данные» и «Шаг 0») чекбокс по умолчанию ВКЛЮЧЁН и синхронизирован.
+    assert app.catch_hang_var.get() is True
+    assert app._catch_hang_enabled() is True
     assert "зависание" in app.data_catch_hang_check.cget("text").lower()
     assert "зависание" in app.step0_catch_hang_check.cget("text").lower()
     assert app.data_catch_hang_check.cget("variable") is app.catch_hang_var
     assert app.step0_catch_hang_check.cget("variable") is app.catch_hang_var
 
-    # 1. Когда галочка выключена — в очереди session_log.txt не создаётся на каждую строку.
-    job_off = tmp_path / "100#10 MAIN ST"
-    job_off.mkdir()
-    app._data_add_folders([job_off])
+    # 1. Сразу из коробки (по умолчанию включено) session_log.txt пишется на каждую строку.
+    job_default = tmp_path / "099#5 DEFAULT ST"
+    job_default.mkdir()
+    app._data_add_folders([job_default])
     app._job_runner_active = True
     app._job_current = 0
     app._job_tasks[0]["status"] = "выполняется"
     app._job_log_sink = []
-    app._job_started_at = "2026-11-30 12:00:00"
+    app._job_started_at = "2026-12-04 18:25:00"
+    app._sink_job("очередь", "Старт по умолчанию")
+    default_log_path = job_queue.session_log_path(job_default)
+    assert default_log_path.is_file()
+    assert "Старт по умолчанию" in default_log_path.read_text(encoding="utf-8")
+
+    # 2. Когда галочка вручную выключена — в очереди session_log.txt не создаётся на каждую строку.
+    app.catch_hang_var.set(False)
+    app._on_catch_hang_changed()
+    job_off = tmp_path / "100#10 MAIN ST"
+    job_off.mkdir()
+    app._data_add_folders([job_off])
+    app._job_current = 1
+    app._job_tasks[1]["status"] = "выполняется"
+    app._job_log_sink = []
+    app._session_hang_log.clear()
     app._sink_job("очередь", "Старт задачи")
     app._step0_log("1/3 пробую скачать напрямую…")
     off_log_path = job_queue.session_log_path(job_off)
     assert not off_log_path.exists()
 
-    # 2. Когда галочка включена (на Данные или Шаге 0) — файл перезаписывается на каждую новую строку.
+    # 3. Когда галочка снова включена (на Данные или Шаге 0) — файл перезаписывается на каждую новую строку.
     app.catch_hang_var.set(True)
     app._on_catch_hang_changed()
     assert off_log_path.is_file()

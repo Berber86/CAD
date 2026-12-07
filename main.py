@@ -4265,6 +4265,58 @@ class SurveyApp(ctk.CTk):
             return str(exc)
         return None
 
+    def _preflight_autocad_async(self, require_drawing: bool, callback: Any, *, context: str) -> None:
+        """Проба не блокирует Tk; продолжение выполняется через очередь событий."""
+        if getattr(self, "_acad_preflight_pending", None) is not None:
+            self._set_status("Дождитесь проверки AutoCAD.", warn=True)
+            return
+        token = object()
+        generation = self._generation
+        self._acad_preflight_pending = (token, context)
+        if not self._busy:
+            self._set_controls_busy(True)
+        if context == "_start_job_queue":
+            self._data_set_controls(running=True)
+        if context == "_start_step0_auto":
+            self.step0_auto_button.configure(state="disabled")
+            self.step0_stop_button.configure(state="normal")
+        self._set_status("Проверяю AutoCAD…")
+
+        def run() -> None:
+            try:
+                error = self._preflight_autocad(require_drawing=require_drawing)
+            except Exception as exc:  # noqa: BLE001 - ошибка проверки не должна запускать работу
+                error = f"Ошибка проверки AutoCAD: {type(exc).__name__}: {exc}"
+            self._post("acad_preflight_done", (token, callback, error), generation=generation)
+
+        threading.Thread(target=run, name="autocad-preflight-wait", daemon=True).start()
+
+    def _cancel_autocad_preflight(self) -> None:
+        pending = getattr(self, "_acad_preflight_pending", None)
+        self._acad_preflight_pending = None
+        if not pending:
+            return
+        if not self._busy:
+            self._set_controls_busy(False)
+        if pending[1] == "_start_job_queue" and not self._job_runner_active:
+            self._data_set_controls(running=False)
+        if pending[1] == "_start_step0_auto":
+            self.step0_auto_button.configure(state="normal")
+            if not self._step0_auto_stage:
+                self.step0_stop_button.configure(state="disabled")
+
+    def _finish_autocad_preflight(self, payload: Any) -> None:
+        token, callback, error = payload
+        pending = getattr(self, "_acad_preflight_pending", None)
+        if pending is None or pending[0] is not token:
+            return
+        self._cancel_autocad_preflight()
+        callback(error)
+        deferred = getattr(self, "_acad_deferred_portal_done", None)
+        if deferred is not None and getattr(self, "_acad_preflight_pending", None) is None:
+            self._acad_deferred_portal_done = None
+            self._finish_step0_portal_lookup(*deferred)
+
     def _start_job_queue(self) -> None:
         if self._job_runner_active:
             return
@@ -4278,33 +4330,47 @@ class SurveyApp(ctk.CTk):
         if self.step0_fast_mode_var.get():
             self._set_status("Для очереди выключите быстрый режим поиска на Шаге 0.", warn=True)
             return
-        acad_error = self._preflight_autocad(require_drawing=False)
-        if acad_error:
-            brief = acad_error.splitlines()[0].strip()
-            msg = (
-                "Очередь не запущена (AutoCAD не запущен, дальнейшие шаги пропущены): "
-                f"{acad_error}"
-            )
-            self._log_line(msg, level=log_mode.LEVEL_ERROR)
-            self.data_status_var.set(f"Очередь пропущена: {brief}")
-            self._set_status(f"Очередь пропущена — сначала запустите AutoCAD ({brief})", error=True)
-            return
-        for task in self._job_tasks:
-            if task["info"] and task["status"] != "готово":
-                task["status"] = "ожидает"
-                task["detail"] = ""
-        self._job_runner_active = True
-        self._job_stop_requested = False
-        self._job_current = -1
-        self._job_phase = ""
-        self._data_set_controls(running=True)
-        total = sum(1 for task in self._job_tasks if task["info"])
-        self.data_status_var.set(f"Очередь запущена: заданий — {total}.")
-        self._job_advance()
+        def continue_after_autocad(acad_error: str | None) -> None:
+            if acad_error:
+                brief = acad_error.splitlines()[0].strip()
+                msg = (
+                    "Очередь не запущена (AutoCAD недоступен или не отвечает, дальнейшие шаги пропущены): "
+                    f"{acad_error}"
+                )
+                self._log_line(msg, level=log_mode.LEVEL_ERROR)
+                self.data_status_var.set(f"Очередь пропущена: {brief}")
+                self._set_status(f"Очередь пропущена — проверьте AutoCAD ({brief})", error=True)
+                return
+            for task in self._job_tasks:
+                if task["info"] and task["status"] != "готово":
+                    task["status"] = "ожидает"
+                    task["detail"] = ""
+            self._job_runner_active = True
+            self._job_stop_requested = False
+            self._job_current = -1
+            self._job_phase = ""
+            self._data_set_controls(running=True)
+            total = sum(1 for task in self._job_tasks if task["info"])
+            self.data_status_var.set(f"Очередь запущена: заданий — {total}.")
+            self._job_advance()
+        self._preflight_autocad_async(False, continue_after_autocad, context="_start_job_queue")
 
     def _stop_job_queue(self) -> None:
+        pending = getattr(self, "_acad_preflight_pending", None)
+        if pending and pending[1] in {"_start_job_queue", "_job_start_task", "_start_step0_auto"}:
+            self._cancel_autocad_preflight()
+            if self._job_runner_active:
+                self._job_stop_requested = True
+                self._job_abort_current() if self._job_current >= 0 else self._job_finish_queue()
+            else:
+                self._set_status("Очередь остановлена.", warn=True)
+            return
         if self._job_runner_active:
             self._job_stop_requested = True
+            if self._step0_auto_stage:
+                self._stop_step0_intake()
+            elif pending:
+                self._cancel_autocad_preflight()
             self.data_status_var.set("Останавливаю очередь после текущего шага…")
 
     def _job_advance(self) -> None:
@@ -4318,71 +4384,73 @@ class SurveyApp(ctk.CTk):
             return
         self._job_current = nxt
         self._job_start_task(self._job_tasks[nxt])
-        if self._job_runner_active and self._job_phase:
-            self.after(400, self._job_queue_tick)
 
     def _job_start_task(self, task: dict[str, Any]) -> None:
         info = task["info"]
-        acad_error = self._preflight_autocad(require_drawing=False)
-        if acad_error:
-            brief = acad_error.splitlines()[0].strip()
-            self._job_stop_requested = True
-            msg = (
-                f"Очередь остановлена перед заданием {info.title} "
-                f"(AutoCAD не запущен, дальнейшие шаги пропущены): {acad_error}"
-            )
-            self._log_line(msg, level=log_mode.LEVEL_ERROR)
-            task["status"] = "пропущено"
-            task["detail"] = f"AutoCAD не запущен — шаги пропущены ({brief})"
-            self._job_finish_queue()
-            self.data_status_var.set(f"Очередь остановлена — AutoCAD не запущен ({brief})")
-            self._set_status(f"Очередь остановлена — сначала запустите AutoCAD ({brief})", error=True)
-            return
-        data_dir = job_queue.data_dir_for(task["path"])
-        try:
-            data_dir.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            task["status"] = "ошибка"
-            task["detail"] = f"не создал data: {exc}"
+        def continue_after_autocad(acad_error: str | None) -> None:
+            if acad_error:
+                brief = acad_error.splitlines()[0].strip()
+                self._job_stop_requested = True
+                msg = (
+                    f"Очередь остановлена перед заданием {info.title} "
+                    f"(AutoCAD недоступен или не отвечает, дальнейшие шаги пропущены): {acad_error}"
+                )
+                self._log_line(msg, level=log_mode.LEVEL_ERROR)
+                task["status"] = "пропущено"
+                task["detail"] = f"AutoCAD недоступен или не отвечает — шаги пропущены ({brief})"
+                self._job_finish_queue()
+                self.data_status_var.set(f"Очередь остановлена — AutoCAD недоступен или не отвечает ({brief})")
+                self._set_status(f"Очередь остановлена — проверьте AutoCAD ({brief})", error=True)
+                return
+            data_dir = job_queue.data_dir_for(task["path"])
+            try:
+                data_dir.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                task["status"] = "ошибка"
+                task["detail"] = f"не создал data: {exc}"
+                self._refresh_data_task_list()
+                self.after(50, self._job_advance)
+                return
+            task["status"] = "выполняется"
+            task["detail"] = "автопоток: адрес → PDF → разбор…"
+            # Сброс сеанса — до создания _job_log_sink, иначе первая строка
+            # session_log.txt путает пользователя: «Начните с загрузки PDF».
+            self._job_log_sink = None
+            self._suppress_hang_flush = True
+            try:
+                self._reset_session()
+            finally:
+                self._suppress_hang_flush = False
+            with self._session_log_lock:
+                self._session_hang_log.clear()
+                self._post_flushed_counts.clear()
+            self._job_log_sink = []
+            self._job_started_at = time.strftime("%Y-%m-%d %H:%M:%S")
+            self._sink_job("очередь", f"Задание {info.title}; папка {task['path']}")
+            # Чистый сеанс и поля Шага 0 под это задание: адрес из имени папки,
+            # папка описаний — data (все PDF, обрезки, кэш и JSON падают туда).
+            self._auto_dwg_context = None
+            self._step0_outcome = None
+            self.step0_address_var.set(info.address)
+            self.step0_borough_var.set("")
+            self.step0_block_var.set("")
+            self.step0_lot_var.set("")
+            self.step0_folder_var.set(str(data_dir))
+            self._select_step_tab(STEP_TAB_DEEDS)
+            done = sum(1 for t in self._job_tasks if t["status"] == "готово")
+            total = sum(1 for t in self._job_tasks if t["info"])
+            self.data_status_var.set(
+                f"Очередь: задание {done + 1} из {total} — {info.title} (автопоток…)")
             self._refresh_data_task_list()
-            self.after(50, self._job_advance)
-            return
-        task["status"] = "выполняется"
-        task["detail"] = "автопоток: адрес → PDF → разбор…"
-        # Сброс сеанса — до создания _job_log_sink, иначе первая строка
-        # session_log.txt путает пользователя: «Начните с загрузки PDF».
-        self._job_log_sink = None
-        self._suppress_hang_flush = True
-        try:
-            self._reset_session()
-        finally:
-            self._suppress_hang_flush = False
-        with self._session_log_lock:
-            self._session_hang_log.clear()
-            self._post_flushed_counts.clear()
-        self._job_log_sink = []
-        self._job_started_at = time.strftime("%Y-%m-%d %H:%M:%S")
-        self._sink_job("очередь", f"Задание {info.title}; папка {task['path']}")
-        # Чистый сеанс и поля Шага 0 под это задание: адрес из имени папки,
-        # папка описаний — data (все PDF, обрезки, кэш и JSON падают туда).
-        self._auto_dwg_context = None
-        self._step0_outcome = None
-        self.step0_address_var.set(info.address)
-        self.step0_borough_var.set("")
-        self.step0_block_var.set("")
-        self.step0_lot_var.set("")
-        self.step0_folder_var.set(str(data_dir))
-        self._select_step_tab(STEP_TAB_DEEDS)
-        done = sum(1 for t in self._job_tasks if t["status"] == "готово")
-        total = sum(1 for t in self._job_tasks if t["info"])
-        self.data_status_var.set(
-            f"Очередь: задание {done + 1} из {total} — {info.title} (автопоток…)")
-        self._refresh_data_task_list()
-        self._job_phase = "autoflow"
-        self._job_phase_deadline = time.monotonic() + self._JOB_AUTOFLOW_TIMEOUT_SEC
-        self._start_step0_auto()
-        if not self._step0_auto_stage and not self._step0_portal_running:
-            self._job_fail_task("автопоток не запустился (см. журнал Шага 0)")
+            self._job_phase = "autoflow"
+            self._job_phase_deadline = time.monotonic() + self._JOB_AUTOFLOW_TIMEOUT_SEC
+            self._start_step0_auto()
+            if (not self._step0_auto_stage and not self._step0_portal_running
+                    and not getattr(self, "_acad_preflight_pending", None)):
+                self._job_fail_task("автопоток не запустился (см. журнал Шага 0)")
+            if self._job_runner_active and self._job_phase:
+                self.after(400, self._job_queue_tick)
+        self._preflight_autocad_async(False, continue_after_autocad, context="_job_start_task")
 
     def _job_queue_tick(self) -> None:
         if not self._job_runner_active or self._job_current < 0:
@@ -4396,7 +4464,8 @@ class SurveyApp(ctk.CTk):
         task = self._job_tasks[self._job_current]
         if self._job_phase == "autoflow":
             if (self._step0_auto_stage is None and not self._step0_portal_running
-                    and not self._step0_running and not self._busy):
+                    and not self._step0_running and not self._busy
+                    and not getattr(self, "_acad_preflight_pending", None)):
                 self._job_after_autoflow(task)
         elif self._job_phase == "draw":
             if not self._busy:
@@ -4479,7 +4548,7 @@ class SurveyApp(ctk.CTk):
     def _job_abort_current(self) -> None:
         self._step0_stop.set()
         self._reset_step0_early()
-        if getattr(self, "_step0_running", False):
+        if getattr(self, "_step0_running", False) or self._step0_auto_stage:
             self._stop_step0_intake()
         task = self._job_tasks[self._job_current]
         task["status"] = "остановлено"
@@ -4488,6 +4557,10 @@ class SurveyApp(ctk.CTk):
         self._job_close_task()
 
     def _job_fail_task(self, detail: str) -> None:
+        if self._step0_auto_stage:
+            self._stop_step0_intake()
+        else:
+            self._cancel_autocad_preflight()
         self._step0_stop.set()
         self._reset_step0_early()
         task = self._job_tasks[self._job_current]
@@ -4949,44 +5022,48 @@ class SurveyApp(ctk.CTk):
         if self.step0_fast_mode_var.get():
             self._set_status("Для автопотока выберите надёжный или оптимальный поиск: быстрый режим может не проверить адрес и CAPTCHA.", warn=True)
             return
-        acad_error = self._preflight_autocad(require_drawing=False)
-        if acad_error:
-            brief = acad_error.splitlines()[0].strip()
-            self._step0_auto_last_error = f"AutoCAD не запущен — дальнейшие шаги пропущены ({brief})"
-            msg = (
-                "Автопоток не запущен (AutoCAD не включён — дальнейшие шаги пропущены, "
-                f"поиск адреса, сбор PDF и запросы к ИИ не выполнялись): {acad_error}"
+        def continue_after_autocad(acad_error: str | None) -> None:
+            if acad_error:
+                brief = acad_error.splitlines()[0].strip()
+                self._step0_auto_last_error = f"AutoCAD недоступен или не отвечает — дальнейшие шаги пропущены ({brief})"
+                msg = (
+                    "Автопоток не запущен (AutoCAD недоступен или не отвечает — дальнейшие шаги пропущены, "
+                    f"поиск адреса, сбор PDF и запросы к ИИ не выполнялись): {acad_error}"
+                )
+                self._step0_log(msg, level=log_mode.LEVEL_ERROR)
+                self._log_line(msg, level=log_mode.LEVEL_ERROR)
+                self._set_status(f"Автопоток пропущен — проверьте AutoCAD ({brief})", error=True)
+                return
+            if str(self.step0_address_var.get() or "").strip() != address:
+                self._set_status("Автопоток остановлен: адрес изменился во время проверки.", warn=True)
+                return
+            self._step0_exact_manual_active = bool(self.data_manual_mode_var.get())
+            self._step0_exact_auto_context = None
+            self._step0_exact_auto_fallback_pending = False
+            self._step0_exact_auto_partial_draw = False
+            self._auto_dwg_context = None
+            self._step0_auto_stage = "portal"
+            self._step0_auto_address = address
+            self._step0_auto_identity = None
+            self._step0_our_old_tried = False
+            self._step0_our_new_backup = None
+            self._step0_auto_last_error = ""
+            self._step0_auto_skip_failed = {}
+            self._reset_step0_early()
+            self._step0_stop.clear()
+            self._start_step0_portal_lookup()
+            if not self._step0_portal_running:
+                self._step0_auto_stage = None
+                return
+            self.step0_auto_button.configure(state="disabled")
+            self.step0_stop_button.configure(state="normal")
+            self._step0_log(
+                "Автопоток: поиск адреса → сбор PDF → разбор описаний → новый DWG в AutoCAD (возможны платные запросы)."
+                if self._job_runner_active else
+                "Автопоток: поиск адреса → сбор PDF → поиск и разбор описаний; возможны платные запросы. AutoCAD не запускается автоматически. После ручной отрисовки активный документ сохраняется под новым именем в папке описаний, даже если результат неполный.",
+                level=log_mode.LEVEL_KEY,
             )
-            self._step0_log(msg, level=log_mode.LEVEL_ERROR)
-            self._log_line(msg, level=log_mode.LEVEL_ERROR)
-            self._set_status(f"Автопоток пропущен — сначала запустите AutoCAD ({brief})", error=True)
-            return
-        self._step0_exact_manual_active = bool(self.data_manual_mode_var.get())
-        self._step0_exact_auto_context = None
-        self._step0_exact_auto_fallback_pending = False
-        self._step0_exact_auto_partial_draw = False
-        self._auto_dwg_context = None
-        self._step0_auto_stage = "portal"
-        self._step0_auto_address = address
-        self._step0_auto_identity = None
-        self._step0_our_old_tried = False
-        self._step0_our_new_backup = None
-        self._step0_auto_last_error = ""
-        self._step0_auto_skip_failed = {}
-        self._reset_step0_early()
-        self._step0_stop.clear()
-        self._start_step0_portal_lookup()
-        if not self._step0_portal_running:
-            self._step0_auto_stage = None
-            return
-        self.step0_auto_button.configure(state="disabled")
-        self.step0_stop_button.configure(state="normal")
-        self._step0_log(
-            "Автопоток: поиск адреса → сбор PDF → разбор описаний → новый DWG в AutoCAD (возможны платные запросы)."
-            if self._job_runner_active else
-            "Автопоток: поиск адреса → сбор PDF → поиск и разбор описаний; возможны платные запросы. AutoCAD не запускается автоматически. После ручной отрисовки активный документ сохраняется под новым именем в папке описаний, даже если результат неполный.",
-            level=log_mode.LEVEL_KEY,
-        )
+        self._preflight_autocad_async(False, continue_after_autocad, context="_start_step0_auto")
 
     def _reset_step0_early(self, *, keep_stream: bool = False) -> None:
         """Сбрасывает состояние раннего сбора (наш участок до соседей)."""
@@ -5023,6 +5100,9 @@ class SurveyApp(ctk.CTk):
 
     def _start_step0_portal_lookup(self) -> None:
         """Address → NYC Portal → one user-initiated Vision extraction call."""
+        if getattr(self, "_acad_preflight_pending", None):
+            self._set_status("Дождитесь проверки AutoCAD.", warn=True)
+            return
         if self._step0_early_active:
             self._set_status("Автопоток: ранний сбор уже идёт — дождитесь его завершения.", warn=True)
             return
@@ -5218,29 +5298,35 @@ class SurveyApp(ctk.CTk):
         self.step0_block_var.set(str(block))
         self.step0_lot_var.set(str(lot))
         self._step0_auto_identity = (address, str(borough), str(block), str(lot))
-        acad_error = self._preflight_autocad(require_drawing=False)
-        if acad_error:
-            brief = acad_error.splitlines()[0].strip()
-            self._step0_stop.set()
-            self._step0_auto_last_error = f"AutoCAD закрыт — дальнейшие шаги пропущены ({brief})"
-            self._stop_auto_transition(
-                f"Автопоток остановлен (AutoCAD не запущен — дальнейшие шаги пропущены): {acad_error}"
-            )
-            return
-        self._step0_early_active = True
-        self._step0_early_phase = "our"
-        self._step0_neighbour_lots = None
-        self._step0_our_outcome = None
-        self._step0_auto_stage = "intake"
-        self._start_step0_intake(neighbours_override=[], include_our=True, early=True)
-        if not self._step0_running:
-            self._stop_auto_transition(
-                "Автопоток остановлен: не удалось начать ранний сбор нашего участка.")
-            return
-        self._step0_log(
-            "Автопоток: Block и Lot уже известны — скачиваю наш участок сейчас, "
-            "не дожидаясь номеров соседей от нейронок; соседей докачаю, как только "
-            "придёт первый ответ.", level=log_mode.LEVEL_KEY)
+        def continue_after_autocad(acad_error: str | None) -> None:
+            if (self._step0_auto_stage != "portal"
+                    or str(self.step0_address_var.get() or "").strip() != address):
+                if self._step0_auto_stage == "portal":
+                    self._stop_auto_transition("Автопоток остановлен: адрес изменился во время проверки.")
+                return
+            if acad_error:
+                brief = acad_error.splitlines()[0].strip()
+                self._step0_stop.set()
+                self._step0_auto_last_error = f"AutoCAD недоступен или не отвечает — дальнейшие шаги пропущены ({brief})"
+                self._stop_auto_transition(
+                    f"Автопоток остановлен (AutoCAD недоступен или не отвечает — дальнейшие шаги пропущены): {acad_error}"
+                )
+                return
+            self._step0_early_active = True
+            self._step0_early_phase = "our"
+            self._step0_neighbour_lots = None
+            self._step0_our_outcome = None
+            self._step0_auto_stage = "intake"
+            self._start_step0_intake(neighbours_override=[], include_our=True, early=True)
+            if not self._step0_running:
+                self._stop_auto_transition(
+                    "Автопоток остановлен: не удалось начать ранний сбор нашего участка.")
+                return
+            self._step0_log(
+                "Автопоток: Block и Lot уже известны — скачиваю наш участок сейчас, "
+                "не дожидаясь номеров соседей от нейронок; соседей докачаю, как только "
+                "придёт первый ответ.", level=log_mode.LEVEL_KEY)
+        self._preflight_autocad_async(False, continue_after_autocad, context="_handle_step0_portal_identified")
 
     def _continue_after_neighbours(self) -> None:
         """Наш участок собран и номера соседей известны: докачать или на разбор."""
@@ -5267,6 +5353,10 @@ class SurveyApp(ctk.CTk):
             self._auto_submit_step0_outcome(our)
 
     def _finish_step0_portal_lookup(self, status: str, payload: Any) -> None:
+        pending = getattr(self, "_acad_preflight_pending", None)
+        if pending and pending[1] == "_handle_step0_portal_identified":
+            self._acad_deferred_portal_done = (status, payload)
+            return
         self._step0_portal_running = False
         if self._step0_portal_restore_topmost is not None:
             self.attributes("-topmost", self._step0_portal_restore_topmost)
@@ -5352,20 +5442,27 @@ class SurveyApp(ctk.CTk):
             if not deed_intake.step0_source_name(result.borough):
                 self._stop_auto_transition("Автопоток остановлен: район не подтверждён или пока не поддерживается (нужен Staten Island, Manhattan, Bronx, Brooklyn или Queens).")
                 return
-            acad_error = self._preflight_autocad(require_drawing=False)
-            if acad_error:
-                brief = acad_error.splitlines()[0].strip()
-                self._step0_auto_last_error = f"AutoCAD не запущен — дальнейшие шаги пропущены ({brief})"
-                self._stop_auto_transition(
-                    f"Автопоток остановлен (AutoCAD не запущен — дальнейшие шаги пропущены): {acad_error}"
-                )
+            def continue_after_autocad(acad_error: str | None) -> None:
+                if (self._step0_auto_stage != "portal"
+                        or str(self.step0_address_var.get() or "").strip() != self._step0_auto_address):
+                    if self._step0_auto_stage == "portal":
+                        self._stop_auto_transition("Автопоток остановлен: адрес изменился во время проверки.")
+                    return
+                if acad_error:
+                    brief = acad_error.splitlines()[0].strip()
+                    self._step0_auto_last_error = f"AutoCAD недоступен или не отвечает — дальнейшие шаги пропущены ({brief})"
+                    self._stop_auto_transition(
+                        f"Автопоток остановлен (AutoCAD недоступен или не отвечает — дальнейшие шаги пропущены): {acad_error}"
+                    )
+                    return
+                self._step0_auto_identity = (self._step0_auto_address, str(result.borough), str(result.block), str(result.lot))
+                self._step0_auto_stage = "intake"
+                self._step0_log(f"Автопоток: район, Block и Lot получены; собираю документы ({deed_intake.step0_source_name(result.borough)}).", level=log_mode.LEVEL_KEY)
+                self._start_step0_intake()
+                if not self._step0_running:
+                    self._stop_auto_transition("Автопоток остановлен: не удалось начать сбор документов.")
                 return
-            self._step0_auto_identity = (self._step0_auto_address, str(result.borough), str(result.block), str(result.lot))
-            self._step0_auto_stage = "intake"
-            self._step0_log(f"Автопоток: район, Block и Lot получены; собираю документы ({deed_intake.step0_source_name(result.borough)}).", level=log_mode.LEVEL_KEY)
-            self._start_step0_intake()
-            if not self._step0_running:
-                self._stop_auto_transition("Автопоток остановлен: не удалось начать сбор документов.")
+            self._preflight_autocad_async(False, continue_after_autocad, context="_finish_step0_portal_lookup")
             return
         if self._step0_auto_stage == "intake" and self._step0_early_active:
             # Ранний сбор нашего участка уже идёт или завершён: принимаем
@@ -5419,7 +5516,7 @@ class SurveyApp(ctk.CTk):
         затем только соседи. ``early`` разрешает старт, пока поиск портала
         ещё ждёт ответ нейронок про соседей.
         """
-        if self._busy:
+        if self._busy or getattr(self, "_acad_preflight_pending", None):
             self._set_status("Дождитесь окончания текущего разбора перед сбором документов.", warn=True)
             return
         if self._step0_early_active and neighbours_override is None:
@@ -5818,12 +5915,22 @@ class SurveyApp(ctk.CTk):
         self._post("step0_done", ("ok", outcome), generation=worker_generation)
 
     def _stop_step0_intake(self) -> None:
+        pending = getattr(self, "_acad_preflight_pending", None)
+        if pending and (pending[1].startswith("_start_step0") or pending[1] in {
+                "_handle_step0_portal_identified", "_finish_step0_portal_lookup",
+                "_auto_submit_step0_exact_manual", "_finish_auto_submit_step0"}):
+            self._cancel_autocad_preflight()
+            if not self._step0_auto_stage:
+                self._set_status("Автопоток остановлен.", warn=True)
+                return
         if self._step0_auto_stage == "portal_cancelled":
             return
         if self._step0_auto_stage:
             stage = self._step0_auto_stage
             self._step0_stop.set()
-            self._step0_auto_stage = "portal_cancelled" if stage == "portal" else None
+            self._step0_auto_stage = (
+                "portal_cancelled" if stage == "portal" and self._step0_portal_running else None
+            )
             self._step0_auto_identity = None
             self._reset_step0_early()
             self.step0_auto_button.configure(state="normal")
@@ -5836,6 +5943,10 @@ class SurveyApp(ctk.CTk):
                 self.step0_stop_button.configure(state="disabled")
             self._step0_log("Автопоток остановлен; уже отправленный запрос может завершиться и быть платным.", level=log_mode.LEVEL_KEY)
             self._set_status("Автопоток остановлен; отправленный запрос может завершиться и быть платным.", warn=True)
+            deferred = getattr(self, "_acad_deferred_portal_done", None)
+            if deferred is not None:
+                self._acad_deferred_portal_done = None
+                self._finish_step0_portal_lookup(*deferred)
             return
         if not self._step0_running:
             return
@@ -6116,186 +6227,187 @@ class SurveyApp(ctk.CTk):
 
     def _auto_submit_step0_exact_manual(self, outcome: Any, current: tuple[str, str, str, str]) -> None:
         """Передаёт в классический парсер Шага 1 обрезки (если доступны) или полные PDF, всегда через ИИ."""
-        acad_error = self._preflight_autocad(require_drawing=False)
-        if acad_error:
-            brief = acad_error.splitlines()[0].strip()
-            self._step0_auto_last_error = f"AutoCAD не запущен — дальнейшие шаги пропущены ({brief})"
-            self._stop_auto_transition(
-                "Автопоток остановлен перед разбором PDF "
-                f"(AutoCAD не запущен — дальнейшие шаги пропущены): {acad_error}"
-            )
-            return
-        try:
-            folder = Path(outcome.folder).resolve()
-        except (OSError, TypeError, ValueError) as exc:
-            self._stop_auto_transition(f"Автопоток остановлен: папка PDF недоступна ({exc}).")
-            return
-
-        def safe_name(value: Any) -> str:
-            name = str(value or "").strip()
-            if (not name or name in {".", ".."} or "/" in name or "\\" in name
-                    or Path(name).name != name):
-                return ""
-            return name
-
-        main_new: list[Path] = []
-        main_old: list[Path] = []
-        neighbours: list[Path] = []
-        seen: set[Path] = set()
-        for record in getattr(outcome, "records", ()) or ():
-            filename = safe_name(getattr(record, "file", ""))
-            if not filename:
-                self._stop_auto_transition("Автопоток остановлен: недопустимое имя собранного PDF.")
-                return
-            full_path = folder / filename
-            is_our = (str(getattr(record, "role", "") or "").lower() == "our"
-                      or lot_identity.has_our_prefix(full_path))
-            is_old = (str(getattr(record, "tag", "") or "").upper() == "OLD"
-                      or lot_identity.is_old_tag(full_path))
-            candidates: list[Path] = []
-            trimmed_name = safe_name(getattr(record, "trimmed", ""))
-            if trimmed_name:
-                candidates.append(folder / trimmed_name)
-            candidates.append(full_path)
-            source = next((
-                candidate for candidate in candidates
-                if candidate.is_file() and candidate.resolve().parent == folder
-            ), None)
-            if source is None:
-                self._step0_log(
-                    f"Точный ручной режим: PDF не найден — {filename}; пропускаю его.",
-                    level=log_mode.LEVEL_ERROR,
+        def continue_after_autocad(acad_error: str | None) -> None:
+            if acad_error:
+                brief = acad_error.splitlines()[0].strip()
+                self._step0_auto_last_error = f"AutoCAD недоступен или не отвечает — дальнейшие шаги пропущены ({brief})"
+                self._stop_auto_transition(
+                    "Автопоток остановлен перед разбором PDF "
+                    f"(AutoCAD недоступен или не отвечает — дальнейшие шаги пропущены): {acad_error}"
                 )
-                continue
-            if source in seen:
-                continue
-            seen.add(source)
-            if is_our and is_old:
-                main_old.append(source)
-            elif is_our:
-                main_new.append(source)
-            else:
-                neighbours.append(source)
+                return
+            try:
+                folder = Path(outcome.folder).resolve()
+            except (OSError, TypeError, ValueError) as exc:
+                self._stop_auto_transition(f"Автопоток остановлен: папка PDF недоступна ({exc}).")
+                return
 
-        primary_is_new = bool(main_new)
-        primary_path = main_new[0] if main_new else (main_old[0] if main_old else None)
-        fallback_old_path = main_old[0] if primary_is_new and main_old else None
-        using_old = bool(primary_path is not None and not primary_is_new)
-        if primary_is_new and len(main_new) > 1:
-            self._step0_log(
-                f"Точный ручной режим: найдено OUR NEW файлов {len(main_new)}; "
-                f"основным беру первый — {main_new[0].name}.", level=log_mode.LEVEL_WARN,
-            )
-        if primary_is_new and fallback_old_path is not None:
-            self._step0_log(
-                f"OUR OLD ({fallback_old_path.name}) оставляю резервом: попробую его, "
-                "если OUR NEW не разберётся.", level=log_mode.LEVEL_INFO,
-            )
-        elif using_old:
-            lot_tag = lot_identity.lot_from_filename(primary_path) or current[3] or "?"
-            self._step0_our_old_tried = True
-            self._step0_log(
-                f"OUR NEW отсутствует — использую OUR OLD ({primary_path.name}); "
-                f"в DWG участок будет подписан OLD {lot_tag}.", level=log_mode.LEVEL_WARN,
-            )
-        elif primary_path is None:
-            self._step0_log(
-                "OUR NEW/OUR OLD нет среди собранных PDF — продолжу только с соседями, если они есть.",
-                level=log_mode.LEVEL_WARN,
-            )
+            def safe_name(value: Any) -> str:
+                name = str(value or "").strip()
+                if (not name or name in {".", ".."} or "/" in name or "\\" in name
+                        or Path(name).name != name):
+                    return ""
+                return name
 
-        paths = ([primary_path] if primary_path is not None else []) + neighbours
-        if not paths:
-            self._stop_auto_transition(
-                "Автопоток остановлен: не собралось ни одного доступного PDF для разбора."
-            )
-            return
-        # Эта галочка не включает экспериментальный поиск всех описаний даже
-        # при ранее включённом переключателе на Шаге 1.
-        if self._multi_pdf_enabled():
-            self.multi_pdf_mode_var.set(False)
-            self._on_multi_pdf_mode_changed(announce=False)
-        if self._multi_pdf_enabled():
-            self._stop_auto_transition("Автопоток остановлен: не удалось включить классический разбор PDF.")
-            return
-        self._stop_auto_stream()
-        items, errors = self._make_pdf_set_items(paths)
-        for error in errors:
-            self._step0_log(f"Точный ручной режим: PDF не открыт — {error}", level=log_mode.LEVEL_ERROR)
-        item_paths = {item.path for item in items}
-        main_opened = primary_path is not None and primary_path in item_paths
-        old_attempted = using_old
-        if primary_is_new and not main_opened and fallback_old_path is not None:
+            main_new: list[Path] = []
+            main_old: list[Path] = []
+            neighbours: list[Path] = []
+            seen: set[Path] = set()
+            for record in getattr(outcome, "records", ()) or ():
+                filename = safe_name(getattr(record, "file", ""))
+                if not filename:
+                    self._stop_auto_transition("Автопоток остановлен: недопустимое имя собранного PDF.")
+                    return
+                full_path = folder / filename
+                is_our = (str(getattr(record, "role", "") or "").lower() == "our"
+                          or lot_identity.has_our_prefix(full_path))
+                is_old = (str(getattr(record, "tag", "") or "").upper() == "OLD"
+                          or lot_identity.is_old_tag(full_path))
+                candidates: list[Path] = []
+                trimmed_name = safe_name(getattr(record, "trimmed", ""))
+                if trimmed_name:
+                    candidates.append(folder / trimmed_name)
+                candidates.append(full_path)
+                source = next((
+                    candidate for candidate in candidates
+                    if candidate.is_file() and candidate.resolve().parent == folder
+                ), None)
+                if source is None:
+                    self._step0_log(
+                        f"Точный ручной режим: PDF не найден — {filename}; пропускаю его.",
+                        level=log_mode.LEVEL_ERROR,
+                    )
+                    continue
+                if source in seen:
+                    continue
+                seen.add(source)
+                if is_our and is_old:
+                    main_old.append(source)
+                elif is_our:
+                    main_new.append(source)
+                else:
+                    neighbours.append(source)
+
+            primary_is_new = bool(main_new)
+            primary_path = main_new[0] if main_new else (main_old[0] if main_old else None)
+            fallback_old_path = main_old[0] if primary_is_new and main_old else None
+            using_old = bool(primary_path is not None and not primary_is_new)
+            if primary_is_new and len(main_new) > 1:
+                self._step0_log(
+                    f"Точный ручной режим: найдено OUR NEW файлов {len(main_new)}; "
+                    f"основным беру первый — {main_new[0].name}.", level=log_mode.LEVEL_WARN,
+                )
+            if primary_is_new and fallback_old_path is not None:
+                self._step0_log(
+                    f"OUR OLD ({fallback_old_path.name}) оставляю резервом: попробую его, "
+                    "если OUR NEW не разберётся.", level=log_mode.LEVEL_INFO,
+                )
+            elif using_old:
+                lot_tag = lot_identity.lot_from_filename(primary_path) or current[3] or "?"
+                self._step0_our_old_tried = True
+                self._step0_log(
+                    f"OUR NEW отсутствует — использую OUR OLD ({primary_path.name}); "
+                    f"в DWG участок будет подписан OLD {lot_tag}.", level=log_mode.LEVEL_WARN,
+                )
+            elif primary_path is None:
+                self._step0_log(
+                    "OUR NEW/OUR OLD нет среди собранных PDF — продолжу только с соседями, если они есть.",
+                    level=log_mode.LEVEL_WARN,
+                )
+
+            paths = ([primary_path] if primary_path is not None else []) + neighbours
+            if not paths:
+                self._stop_auto_transition(
+                    "Автопоток остановлен: не собралось ни одного доступного PDF для разбора."
+                )
+                return
+            # Эта галочка не включает экспериментальный поиск всех описаний даже
+            # при ранее включённом переключателе на Шаге 1.
+            if self._multi_pdf_enabled():
+                self.multi_pdf_mode_var.set(False)
+                self._on_multi_pdf_mode_changed(announce=False)
+            if self._multi_pdf_enabled():
+                self._stop_auto_transition("Автопоток остановлен: не удалось включить классический разбор PDF.")
+                return
+            self._stop_auto_stream()
+            items, errors = self._make_pdf_set_items(paths)
+            for error in errors:
+                self._step0_log(f"Точный ручной режим: PDF не открыт — {error}", level=log_mode.LEVEL_ERROR)
+            item_paths = {item.path for item in items}
+            main_opened = primary_path is not None and primary_path in item_paths
+            old_attempted = using_old
+            if primary_is_new and not main_opened and fallback_old_path is not None:
+                self._step0_log(
+                    f"OUR NEW не открылся при подготовке PDF; сразу пробую OUR OLD ({fallback_old_path.name}).",
+                    level=log_mode.LEVEL_WARN,
+                )
+                old_items, old_errors = self._make_pdf_set_items([fallback_old_path])
+                for error in old_errors:
+                    self._step0_log(f"OUR OLD PDF не открыт: {error}", level=log_mode.LEVEL_ERROR)
+                old_attempted = True
+                self._step0_our_old_tried = True
+                if old_items:
+                    primary_path = old_items[0].path
+                    items = [*old_items, *items]
+                    using_old = True
+                else:
+                    fallback_old_path = None
+            if not items:
+                self._stop_auto_transition(
+                    "Автопоток остановлен: ни один собранный PDF не открылся — начертить нечего."
+                )
+                return
+            for item in items:
+                item.is_main = primary_path is not None and item.path == primary_path
+                item.set_mode(True)  # каждый файл — принудительно через ИИ, включая PDF с текстовым слоем
+            if errors:
+                self._step0_log(
+                    "Точный ручной режим: часть PDF не открылась — продолжаю с доступными файлами.",
+                    level=log_mode.LEVEL_WARN,
+                )
+            if not any(item.is_main for item in items):
+                self._step0_log(
+                    "Точный ручной режим: OUR участок недоступен; разберу и построю соседей, какие есть.",
+                    level=log_mode.LEVEL_WARN,
+                )
+            if using_old and primary_path is not None:
+                self._step0_our_old_tried = True
+                self._step0_log(
+                    f"Резерв OUR OLD выбран: {primary_path.name}; всегда использую классический парсер Шага 1.",
+                    level=log_mode.LEVEL_KEY,
+                )
+            self._step0_exact_auto_context = {
+                "identity": self._step0_auto_identity,
+                "folder": folder,
+                "primary_path": primary_path if main_opened or using_old else None,
+                "primary_is_new": bool(primary_is_new and main_opened and not using_old),
+                "fallback_old_path": fallback_old_path if primary_is_new and main_opened and not using_old else None,
+                "old_attempted": bool(old_attempted),
+                "using_old": bool(using_old),
+            }
+            self._step0_exact_auto_fallback_pending = False
+            self._auto_dwg_context = None
+            self._step0_auto_stage = "parse"
+            self._step0_auto_last_error = ""
             self._step0_log(
-                f"OUR NEW не открылся при подготовке PDF; сразу пробую OUR OLD ({fallback_old_path.name}).",
-                level=log_mode.LEVEL_WARN,
-            )
-            old_items, old_errors = self._make_pdf_set_items([fallback_old_path])
-            for error in old_errors:
-                self._step0_log(f"OUR OLD PDF не открыт: {error}", level=log_mode.LEVEL_ERROR)
-            old_attempted = True
-            self._step0_our_old_tried = True
-            if old_items:
-                primary_path = old_items[0].path
-                items = [*old_items, *items]
-                using_old = True
-            else:
-                fallback_old_path = None
-        if not items:
-            self._stop_auto_transition(
-                "Автопоток остановлен: ни один собранный PDF не открылся — начертить нечего."
-            )
-            return
-        for item in items:
-            item.is_main = primary_path is not None and item.path == primary_path
-            item.set_mode(True)  # каждый файл — принудительно через ИИ, включая PDF с текстовым слоем
-        if errors:
-            self._step0_log(
-                "Точный ручной режим: часть PDF не открылась — продолжаю с доступными файлами.",
-                level=log_mode.LEVEL_WARN,
-            )
-        if not any(item.is_main for item in items):
-            self._step0_log(
-                "Точный ручной режим: OUR участок недоступен; разберу и построю соседей, какие есть.",
-                level=log_mode.LEVEL_WARN,
-            )
-        if using_old and primary_path is not None:
-            self._step0_our_old_tried = True
-            self._step0_log(
-                f"Резерв OUR OLD выбран: {primary_path.name}; всегда использую классический парсер Шага 1.",
+                f"ТОЧНО КАК В РУЧНОМ РЕЖИМЕ: передаю {len(items)} PDF "
+                "(обрезки Шага 0, если доступны) в классический парсер Шага 1; у каждого выбран ИИ.",
                 level=log_mode.LEVEL_KEY,
             )
-        self._step0_exact_auto_context = {
-            "identity": self._step0_auto_identity,
-            "folder": folder,
-            "primary_path": primary_path if main_opened or using_old else None,
-            "primary_is_new": bool(primary_is_new and main_opened and not using_old),
-            "fallback_old_path": fallback_old_path if primary_is_new and main_opened and not using_old else None,
-            "old_attempted": bool(old_attempted),
-            "using_old": bool(using_old),
-        }
-        self._step0_exact_auto_fallback_pending = False
-        self._auto_dwg_context = None
-        self._step0_auto_stage = "parse"
-        self._step0_auto_last_error = ""
-        self._step0_log(
-            f"ТОЧНО КАК В РУЧНОМ РЕЖИМЕ: передаю {len(items)} PDF "
-            "(обрезки Шага 0, если доступны) в классический парсер Шага 1; у каждого выбран ИИ.",
-            level=log_mode.LEVEL_KEY,
-        )
-        try:
-            self._submit_pdf_set(items, scene_mode="update", fresh=True)
-        except Exception as exc:  # noqa: BLE001 - не оставлять очередь в бесконечном ожидании
-            if self._busy:
-                self._finish_busy()
-            self._stop_auto_transition(
-                f"Автопоток остановлен: не удалось запустить классический разбор ({type(exc).__name__})."
-            )
-            return
-        if not self._busy:
-            self._stop_auto_transition("Автопоток остановлен: классический разбор PDF не запустился.")
-            return
-        self.step0_stop_button.configure(state="normal")
+            try:
+                self._submit_pdf_set(items, scene_mode="update", fresh=True)
+            except Exception as exc:  # noqa: BLE001 - не оставлять очередь в бесконечном ожидании
+                if self._busy:
+                    self._finish_busy()
+                self._stop_auto_transition(
+                    f"Автопоток остановлен: не удалось запустить классический разбор ({type(exc).__name__})."
+                )
+                return
+            if not self._busy:
+                self._stop_auto_transition("Автопоток остановлен: классический разбор PDF не запустился.")
+                return
+            self.step0_stop_button.configure(state="normal")
+        self._preflight_autocad_async(False, continue_after_autocad, context="_auto_submit_step0_exact_manual")
 
     def _finish_auto_submit_step0(
         self, items: list[Any], paths: list[Path], roles: dict[Path, bool],
@@ -6346,32 +6458,33 @@ class SurveyApp(ctk.CTk):
                 return
             self._step0_log("Автопоток: параллельный результат не подошёл к собранному набору — "
                             "разберу обычным этапом.", level=log_mode.LEVEL_WARN)
-        acad_error = self._preflight_autocad(require_drawing=False)
-        if acad_error:
-            brief = acad_error.splitlines()[0].strip()
-            self._step0_auto_last_error = f"AutoCAD не запущен — дальнейшие шаги пропущены ({brief})"
-            self._stop_auto_transition(
-                "Автопоток остановлен перед разбором PDF "
-                f"(AutoCAD не запущен — дальнейшие шаги пропущены): {acad_error}"
+        def continue_after_autocad(acad_error: str | None) -> None:
+            if acad_error:
+                brief = acad_error.splitlines()[0].strip()
+                self._step0_auto_last_error = f"AutoCAD недоступен или не отвечает — дальнейшие шаги пропущены ({brief})"
+                self._stop_auto_transition(
+                    "Автопоток остановлен перед разбором PDF "
+                    f"(AutoCAD недоступен или не отвечает — дальнейшие шаги пропущены): {acad_error}"
+                )
+                return
+            self._step0_auto_stage = "parse"
+            self._step0_log(
+                f"Автопоток: передаю {len(items)} полных PDF на поиск всех описаний"
+                + ("." if getattr(self, "_job_runner_active", False) else ". AutoCAD не запускаю."),
+                level=log_mode.LEVEL_KEY,
             )
-            return
-        self._step0_auto_stage = "parse"
-        self._step0_log(
-            f"Автопоток: передаю {len(items)} полных PDF на поиск всех описаний"
-            + ("." if getattr(self, "_job_runner_active", False) else ". AutoCAD не запускаю."),
-            level=log_mode.LEVEL_KEY,
-        )
-        try:
-            self._submit_pdf_set(items, scene_mode="update", fresh=True)
-        except Exception as exc:  # noqa: BLE001 - invalid configuration or failed worker startup
-            if self._busy:
-                self._finish_busy()
-            self._stop_auto_transition(f"Автопоток остановлен: не удалось запустить разбор ({type(exc).__name__}). Проверьте настройки.")
-            return
-        if not self._busy:
-            self._stop_auto_transition("Автопоток остановлен: разбор PDF не запущен.")
-            return
-        self.step0_stop_button.configure(state="normal")
+            try:
+                self._submit_pdf_set(items, scene_mode="update", fresh=True)
+            except Exception as exc:  # noqa: BLE001 - invalid configuration or failed worker startup
+                if self._busy:
+                    self._finish_busy()
+                self._stop_auto_transition(f"Автопоток остановлен: не удалось запустить разбор ({type(exc).__name__}). Проверьте настройки.")
+                return
+            if not self._busy:
+                self._stop_auto_transition("Автопоток остановлен: разбор PDF не запущен.")
+                return
+            self.step0_stop_button.configure(state="normal")
+        self._preflight_autocad_async(False, continue_after_autocad, context="_finish_auto_submit_step0")
 
     def _open_step0_folder(self) -> None:
         folder = self._step0_folder()
@@ -7105,26 +7218,27 @@ class SurveyApp(ctk.CTk):
         """Шаг 4: область берётся из выделения в AutoCAD; оффсеты ставятся в ней и пишутся в чертёж."""
         if self._busy or getattr(self, "_source_role_dialog", None) is not None:
             return
-        acad_error = self._preflight_autocad(require_drawing=True)
-        if acad_error:
-            self._log_line(
-                f"Шаг 4 пропущен (AutoCAD недоступен, дальнейшие шаги пропущены): {acad_error}",
-                level=log_mode.LEVEL_ERROR,
+        def continue_after_autocad(acad_error: str | None) -> None:
+            if acad_error:
+                self._log_line(
+                    f"Шаг 4 пропущен (AutoCAD недоступен, дальнейшие шаги пропущены): {acad_error}",
+                    level=log_mode.LEVEL_ERROR,
+                )
+                self._handle_offsets_result(None, f"{acad_error}\n\nДальнейшие шаги пропущены.")
+                return
+            scale = self._current_scale()
+            cfg, _provider, _model, _key, _secret = self._build_runtime_config()
+            self._busy = True
+            self._set_controls_busy(True)
+            self.progress.start()
+            self._set_step4_report(
+                "Выполняется…\n\n"
+                "Читаю область, выделенную в AutoCAD. Если ничего не выделено — выделите в AutoCAD "
+                "рамкой область (или замкнутую полилинию) и нажмите кнопку снова."
             )
-            self._handle_offsets_result(None, f"{acad_error}\n\nДальнейшие шаги пропущены.")
-            return
-        scale = self._current_scale()
-        cfg, _provider, _model, _key, _secret = self._build_runtime_config()
-        self._busy = True
-        self._set_controls_busy(True)
-        self.progress.start()
-        self._set_step4_report(
-            "Выполняется…\n\n"
-            "Читаю область, выделенную в AutoCAD. Если ничего не выделено — выделите в AutoCAD "
-            "рамкой область (или замкнутую полилинию) и нажмите кнопку снова."
-        )
-        self._set_status("Шаг 4: читаю область, выделенную в AutoCAD…")
-        self._start_background(self._offsets_worker, args=(cfg, scale))
+            self._set_status("Шаг 4: читаю область, выделенную в AutoCAD…")
+            self._start_background(self._offsets_worker, args=(cfg, scale))
+        self._preflight_autocad_async(True, continue_after_autocad, context="_start_offsets")
 
     def _offsets_worker(self, cfg: dict[str, Any], scale: float) -> None:
         post = self._worker_poster()
@@ -7243,38 +7357,39 @@ class SurveyApp(ctk.CTk):
             )
             self._set_status("Шаг 2 не выполнен: неверная высота текста подписей", error=True)
             return
-        acad_error = self._preflight_autocad(require_drawing=True)
-        if acad_error:
-            self._log_line(
-                f"Шаг 2 пропущен (AutoCAD недоступен, дальнейшие шаги пропущены): {acad_error}",
-                level=log_mode.LEVEL_ERROR,
+        def continue_after_autocad(acad_error: str | None) -> None:
+            if acad_error:
+                self._log_line(
+                    f"Шаг 2 пропущен (AutoCAD недоступен, дальнейшие шаги пропущены): {acad_error}",
+                    level=log_mode.LEVEL_ERROR,
+                )
+                self._handle_feature_label_result(
+                    None, f"{acad_error}\n\nДальнейшие шаги пропущены.", mode,
+                )
+                return
+            cfg, _provider, _model, _key, _secret = self._build_runtime_config()
+            self._busy = True
+            self._set_controls_busy(True)
+            self.progress.start()
+            self._set_step2_report(
+                "Выполняется…\n\n"
+                + (
+                    "Перейдите в AutoCAD: выберите линии границы участка (замкнутую полилинию "
+                    "или все стороны) и нажмите Enter. Esc — отмена."
+                    if mode == "pick"
+                    else "Читаю активный чертёж AutoCAD и ищу участок по слоям границы."
+                )
             )
-            self._handle_feature_label_result(
-                None, f"{acad_error}\n\nДальнейшие шаги пропущены.", mode,
-            )
-            return
-        cfg, _provider, _model, _key, _secret = self._build_runtime_config()
-        self._busy = True
-        self._set_controls_busy(True)
-        self.progress.start()
-        self._set_step2_report(
-            "Выполняется…\n\n"
-            + (
-                "Перейдите в AutoCAD: выберите линии границы участка (замкнутую полилинию "
-                "или все стороны) и нажмите Enter. Esc — отмена."
+            self._set_status(
+                "Шаг 2: жду выбора границы участка в AutoCAD (выберите линии и нажмите Enter)…"
                 if mode == "pick"
-                else "Читаю активный чертёж AutoCAD и ищу участок по слоям границы."
+                else "Шаг 2: автопоиск участка и объектов в активном чертеже AutoCAD…"
             )
-        )
-        self._set_status(
-            "Шаг 2: жду выбора границы участка в AutoCAD (выберите линии и нажмите Enter)…"
-            if mode == "pick"
-            else "Шаг 2: автопоиск участка и объектов в активном чертеже AutoCAD…"
-        )
-        self._start_background(
-            self._feature_label_worker,
-            args=(cfg, mode, house_text, skip_existing, scale, hide_notes, text_height),
-        )
+            self._start_background(
+                self._feature_label_worker,
+                args=(cfg, mode, house_text, skip_existing, scale, hide_notes, text_height),
+            )
+        self._preflight_autocad_async(True, continue_after_autocad, context="_start_feature_labeling")
 
     def _feature_label_worker(
         self,
@@ -11130,6 +11245,8 @@ class SurveyApp(ctk.CTk):
 
     def _reset_session(self) -> None:
         """Очищает текущую работу, не меняя настройки, ключи и файлы на диске."""
+        self._cancel_autocad_preflight()
+        self._acad_deferred_portal_done = None
         was_busy = self._busy
         if self._step0_auto_stage:
             self._step0_stop.set()
@@ -14247,7 +14364,9 @@ class SurveyApp(ctk.CTk):
 
     def _handle_event(self, kind: str, payload: Any) -> None:
         """Обработка одного сообщения из рабочего потока (тело прежнего цикла)."""
-        if kind == "valid_secret":
+        if kind == "acad_preflight_done":
+            self._finish_autocad_preflight(payload)
+        elif kind == "valid_secret":
             self._last_valid_secret = str(payload)
         elif kind == "round_usages":
             self._record_round_usages(payload)
@@ -14911,62 +15030,66 @@ class SurveyApp(ctk.CTk):
         if self.pending_conflict is not None or self.pending_doubt is not None:
             self._set_status("Сначала разрешите конфликт или сомнение в результате разбора.", error=True)
             return
-        if draw:
-            acad_error = self._preflight_autocad(require_drawing=True)
-            if acad_error:
-                brief = acad_error.splitlines()[0].strip()
-                self._log_line(
-                    "Пакетная отрисовка соседей пропущена (AutoCAD недоступен — "
-                    f"разбор файлов и запросы к ИИ не выполнялись): {acad_error}",
-                    level=log_mode.LEVEL_ERROR,
-                )
-                self._set_status(
-                    f"Пакетная отрисовка пропущена — откройте AutoCAD и DWG ({brief})",
-                    error=True,
-                )
-                return
-        # Неудача любого выбранного файла блокирует частичную схему, даже если
-        # позже переключить источник или повторно разобрать другой файл.
-        self._pending_neighbor_files.update(file_list)
-        attached_batch = (
-            self._current_source_mode() == "📄 PDF" and bool(self.neighbor_pdf_paths)
-            and set(file_list).issubset(set(self.neighbor_pdf_paths))
-        )
-        self._running_batch_attached = attached_batch
-        if attached_batch:
-            self._running_source_signature = self._source_signature()
-            self._running_source_path = None
-            self._running_source_label = None
-            self._ready_source_signature = None
-            self._input_incomplete = True
-            # Повторный разбор может завершиться ошибкой: старый план файла
-            # не должен считаться новым успешно обработанным результатом.
-            self._pending_neighbor_pdfs.update(file_list)
-            for path in file_list:
-                self._neighbor_parsed_pages.pop(path, None)
-        self._dismiss_conflict_ui()
-        cfg, provider_id, model_name, api_key, key_secret = self._build_runtime_config()
-        use_llm = bool(self.use_llm_var.get())
-        scale = self._current_scale()
-        has_visual = any(is_image_file(p) or p.suffix.lower() == ".pdf" for p in file_list)
-        do_auto_orient = self._consume_one_shot_auto_orient(has_visual)
-        self._busy = True
-        self._set_controls_busy(True)
-        self.progress.start()
-        mode = "ИИ" if use_llm else "бесплатно, локально"
-        action = "Пакетная отрисовка" if draw else "Разбор соседей без AutoCAD"
-        self._set_status(f"{action}: {len(file_list)} файл., {mode}…")
-        self._log_line(f"--- {action} ({len(file_list)} файл., {mode}) ---")
-        args = (
-            list(file_list), cfg, provider_id, model_name, api_key, key_secret,
-            use_llm, scale, do_auto_orient, pdf_pages_spec,
-        )
-        if draw:
-            self._start_background(self._batch_neighbors_worker, args=args)
-        else:
-            self._start_background(
-                self._verify_neighbors_only_worker, args=args + (open_popup,)
+        def continue_after_autocad(acad_error: str | None) -> None:
+            if draw:
+                if acad_error:
+                    brief = acad_error.splitlines()[0].strip()
+                    self._log_line(
+                        "Пакетная отрисовка соседей пропущена (AutoCAD недоступен — "
+                        f"разбор файлов и запросы к ИИ не выполнялись): {acad_error}",
+                        level=log_mode.LEVEL_ERROR,
+                    )
+                    self._set_status(
+                        f"Пакетная отрисовка пропущена — откройте AutoCAD и DWG ({brief})",
+                        error=True,
+                    )
+                    return
+            # Неудача любого выбранного файла блокирует частичную схему, даже если
+            # позже переключить источник или повторно разобрать другой файл.
+            self._pending_neighbor_files.update(file_list)
+            attached_batch = (
+                self._current_source_mode() == "📄 PDF" and bool(self.neighbor_pdf_paths)
+                and set(file_list).issubset(set(self.neighbor_pdf_paths))
             )
+            self._running_batch_attached = attached_batch
+            if attached_batch:
+                self._running_source_signature = self._source_signature()
+                self._running_source_path = None
+                self._running_source_label = None
+                self._ready_source_signature = None
+                self._input_incomplete = True
+                # Повторный разбор может завершиться ошибкой: старый план файла
+                # не должен считаться новым успешно обработанным результатом.
+                self._pending_neighbor_pdfs.update(file_list)
+                for path in file_list:
+                    self._neighbor_parsed_pages.pop(path, None)
+            self._dismiss_conflict_ui()
+            cfg, provider_id, model_name, api_key, key_secret = self._build_runtime_config()
+            use_llm = bool(self.use_llm_var.get())
+            scale = self._current_scale()
+            has_visual = any(is_image_file(p) or p.suffix.lower() == ".pdf" for p in file_list)
+            do_auto_orient = self._consume_one_shot_auto_orient(has_visual)
+            self._busy = True
+            self._set_controls_busy(True)
+            self.progress.start()
+            mode = "ИИ" if use_llm else "бесплатно, локально"
+            action = "Пакетная отрисовка" if draw else "Разбор соседей без AutoCAD"
+            self._set_status(f"{action}: {len(file_list)} файл., {mode}…")
+            self._log_line(f"--- {action} ({len(file_list)} файл., {mode}) ---")
+            args = (
+                list(file_list), cfg, provider_id, model_name, api_key, key_secret,
+                use_llm, scale, do_auto_orient, pdf_pages_spec,
+            )
+            if draw:
+                self._start_background(self._batch_neighbors_worker, args=args)
+            else:
+                self._start_background(
+                    self._verify_neighbors_only_worker, args=args + (open_popup,)
+                )
+        if draw:
+            self._preflight_autocad_async(True, continue_after_autocad, context="_start_neighbor_batch")
+        else:
+            continue_after_autocad(None)
 
     def _parse_neighbor_file(
         self, fpath: Path, cfg: dict[str, Any], provider_id: str, model_name: str,
@@ -15541,7 +15664,8 @@ class SurveyApp(ctk.CTk):
     def _start(
         self, parse_only: bool, *, force_neighbor: bool = False, open_neighbor_popup: bool = False,
     ) -> None:
-        if self._busy or getattr(self, "_source_role_dialog", None) is not None:
+        if (self._busy or getattr(self, "_acad_preflight_pending", None)
+                or getattr(self, "_source_role_dialog", None) is not None):
             return
         if not parse_only:
             self._start_draw_scene(neighbors_only=force_neighbor)

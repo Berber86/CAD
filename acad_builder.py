@@ -2086,6 +2086,10 @@ def _check_autocad_available_inner(
             _co_uninitialize()
 
 
+_AUTOCAD_PROBE_LOCK = threading.Lock()
+_AUTOCAD_PROBE_THREAD: threading.Thread | None = None
+
+
 def check_autocad_available(
     *,
     require_drawing: bool = False,
@@ -2106,24 +2110,14 @@ def check_autocad_available(
     * ``require_drawing=True`` (пакетная отрисовка соседей, Шаг 2, Шаг 4,
       прямой разбор с отрисовкой): требует запущенный AutoCAD и открытый DWG.
 
-    При вызове из главного потока GUI COM-проба выполняется в отдельном
-    короткоживущем STA-потоке с жёстким таймаутом ``probe_timeout``: это не
-    трогает OLE/Tk-апартамент главного окна и гарантирует, что подвисший LRPC
-    AutoCAD никогда не заморозит интерфейс программы.
+    Проверка ожидает результат до таймаута; GUI должен вызывать её в фоне.
+    Одновременно допускается только одна COM-проба, даже после таймаута.
     """
     if sys.platform != "win32":
         raise AcadConnectionError(
             "Отрисовка возможна только в Windows с запущенным AutoCAD "
             f"(текущая ОС: {sys.platform})"
         )
-    if threading.current_thread() is not threading.main_thread():
-        _check_autocad_available_inner(
-            require_drawing=require_drawing,
-            active_document_wait=active_document_wait,
-            sleep=sleep,
-        )
-        return
-
     outcome: list[BaseException | None] = []
 
     def _probe() -> None:
@@ -2140,15 +2134,20 @@ def check_autocad_available(
     wait_budget = max(0.05, float(probe_timeout)) + (
         max(0.0, float(active_document_wait)) if require_drawing else 0.0
     )
-    worker = threading.Thread(target=_probe, name="autocad-com-probe", daemon=True)
-    worker.start()
+    global _AUTOCAD_PROBE_THREAD
+    with _AUTOCAD_PROBE_LOCK:
+        if _AUTOCAD_PROBE_THREAD is not None and _AUTOCAD_PROBE_THREAD.is_alive():
+            raise AcadConnectionError(
+                "Предыдущая проверка AutoCAD ещё не завершилась; состояние неизвестно. Повторите позже."
+            )
+        worker = threading.Thread(target=_probe, name="autocad-com-probe", daemon=True)
+        _AUTOCAD_PROBE_THREAD = worker
+        worker.start()
     worker.join(timeout=wait_budget)
     if worker.is_alive():
-        if not require_drawing:
-            return
         raise AcadConnectionError(
-            "AutoCAD запущен, но не отвечает на COM-запрос (занят тяжёлой операцией "
-            "или модальным окном) — дождитесь отклика AutoCAD и повторите запуск."
+            "Не удалось подтвердить состояние AutoCAD: проверка не отвечает на COM-запрос. "
+            "Дождитесь отклика и повторите запуск."
         )
     if outcome and outcome[0] is not None:
         raise outcome[0]

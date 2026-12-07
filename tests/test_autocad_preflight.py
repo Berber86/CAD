@@ -144,7 +144,7 @@ def test_step0_auto_skips_all_downstream_steps_when_autocad_closed(gui, monkeypa
     assert app._step0_auto_stage is None
     assert app._step0_portal_running is False
     assert app._step0_running is False
-    assert "AutoCAD не запущен" in app._step0_auto_last_error
+    assert "AutoCAD недоступен или не отвечает" in app._step0_auto_last_error
     assert "Автопоток пропущен" in app.status_var.get()
     step0_log_text = "\n".join(line for _lvl, line in app._step0_lines)
     assert "дальнейшие шаги пропущены" in step0_log_text
@@ -204,7 +204,7 @@ def test_step0_auto_stops_mid_stream_if_autocad_closed_during_portal_lookup(gui,
 
     assert intake_calls == []
     assert app._step0_auto_stage is None
-    assert "AutoCAD не запущен" in app._step0_auto_last_error
+    assert "AutoCAD недоступен или не отвечает" in app._step0_auto_last_error
 
 
 def test_job_queue_skips_start_and_mid_queue_tasks_when_autocad_closed(gui, monkeypatch, tmp_path):
@@ -374,16 +374,285 @@ def test_check_autocad_available_probe_timeout_never_freezes_main_thread(monkeyp
 
     try:
         t0 = time.monotonic()
-        acad_builder.check_autocad_available(require_drawing=False, probe_timeout=0.1)
+        with pytest.raises(acad_builder.AcadConnectionError, match="не удалось подтвердить|Не удалось подтвердить"):
+            acad_builder.check_autocad_available(require_drawing=False, probe_timeout=0.1)
         assert time.monotonic() - t0 < 1.0
 
         t1 = time.monotonic()
-        with pytest.raises(acad_builder.AcadConnectionError, match="не отвечает на COM-запрос"):
+        with pytest.raises(acad_builder.AcadConnectionError, match="Предыдущая проверка"):
             acad_builder.check_autocad_available(
                 require_drawing=True, active_document_wait=0.05, probe_timeout=0.1,
             )
         assert time.monotonic() - t1 < 1.0
     finally:
         release.set()
+        acad_builder._AUTOCAD_PROBE_THREAD.join(timeout=2)
 
 
+
+
+def _use_async_preflight(gui, monkeypatch):
+    monkeypatch.setattr(gui.SurveyApp, "_preflight_autocad_async", gui._real_preflight_autocad_async)
+
+
+def _pump_preflight(app, timeout=2):
+    import queue
+    import time
+
+    deadline = time.monotonic() + timeout
+    while getattr(app, "_acad_preflight_pending", None):
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, "preflight did not complete"
+        try:
+            generation, kind, payload = app._events.get(timeout=remaining)
+        except queue.Empty:
+            pytest.fail("preflight event was not posted")
+        if generation == app._generation:
+            app._handle_event(kind, payload)
+
+
+def test_async_preflight_does_not_block_and_cancel_discards_late_success(gui, monkeypatch):
+    import threading
+    import time
+
+    _use_async_preflight(gui, monkeypatch)
+    entered, release, completed = threading.Event(), threading.Event(), threading.Event()
+    def probe(**_kw):
+        entered.set()
+        release.wait(2)
+        completed.set()
+    monkeypatch.setattr(gui, "check_autocad_available", probe)
+    app = gui.SurveyApp()
+    app.step0_address_var.set("74 ALVINE AVENUE")
+    calls = []
+    monkeypatch.setattr(app, "_start_step0_portal_lookup", lambda: calls.append(threading.current_thread()))
+    try:
+        start = time.monotonic()
+        app._start_step0_auto()
+        assert time.monotonic() - start < 0.5
+        assert entered.wait(1)
+        app._start_step0_auto()  # repeated click cannot start another probe
+        assert not calls
+        app._stop_step0_intake()
+        assert app._acad_preflight_pending is None
+        release.set()
+        assert completed.wait(1)
+        generation, kind, payload = app._events.get(timeout=1)
+        assert generation == app._generation
+        app._handle_event(kind, payload)
+        assert not calls
+        assert app._step0_auto_stage is None
+    finally:
+        release.set()
+
+
+def test_async_preflight_continues_on_gui_thread_and_rejects_changed_address(gui, monkeypatch):
+    import threading
+
+    _use_async_preflight(gui, monkeypatch)
+    entered, release = threading.Event(), threading.Event()
+    def probe(**_kw):
+        assert threading.current_thread() is not threading.main_thread()
+        entered.set()
+        release.wait(2)
+    monkeypatch.setattr(gui, "check_autocad_available", probe)
+    app = gui.SurveyApp()
+    app.step0_address_var.set("74 ALVINE AVENUE")
+    calls = []
+    monkeypatch.setattr(app, "_start_step0_portal_lookup", lambda: calls.append(threading.current_thread()))
+    app._start_step0_auto()
+    assert entered.wait(1)
+    app.step0_address_var.set("different address")
+    release.set()
+    _pump_preflight(app)
+    assert not calls
+    assert "адрес изменился" in app.status_var.get()
+
+    app.step0_address_var.set("74 ALVINE AVENUE")
+    def portal():
+        calls.append(threading.current_thread())
+        app._step0_portal_running = True
+    monkeypatch.setattr(app, "_start_step0_portal_lookup", portal)
+    app._start_step0_auto()
+    _pump_preflight(app)
+    assert calls == [threading.main_thread()]
+    assert app._step0_auto_stage == "portal"
+
+
+def test_async_early_portal_defers_final_result_until_probe(gui, monkeypatch):
+    import threading
+
+    _use_async_preflight(gui, monkeypatch)
+    entered, release = threading.Event(), threading.Event()
+    def probe(**_kw):
+        entered.set()
+        release.wait(2)
+    monkeypatch.setattr(gui, "check_autocad_available", probe)
+    app = gui.SurveyApp()
+    address = "74 ALVINE AVENUE"
+    app.step0_address_var.set(address)
+    app._step0_auto_address = address
+    app._step0_lookup_address = address
+    app._step0_auto_stage = "portal"
+    app._step0_portal_running = True
+    calls = []
+    def intake(**kwargs):
+        calls.append(kwargs)
+        app._step0_running = True
+    monkeypatch.setattr(app, "_start_step0_intake", intake)
+    result = gui.nyc_portal.ParcelLookup(
+        block="6323", lot="32", borough="Staten Island", left_neighbour="30",
+        right_neighbour=None, confidence="high", notes="", map_image=Path("map.png"), usage=None,
+    )
+    app._handle_step0_portal_identified((address, "Staten Island", "6323", "32", "ocr", "map.png"))
+    assert entered.wait(1)
+    app._finish_step0_portal_lookup("ok", result)
+    assert app._step0_portal_running and not calls
+    release.set()
+    _pump_preflight(app)
+    assert len(calls) == 1 and calls[0]["early"] is True
+    assert app._step0_neighbour_lots == [30]
+    assert not app._step0_portal_running
+
+
+def test_reset_discards_pending_preflight(gui, monkeypatch):
+    import threading
+
+    _use_async_preflight(gui, monkeypatch)
+    entered, release = threading.Event(), threading.Event()
+    def probe(**_kw):
+        entered.set()
+        release.wait(2)
+    monkeypatch.setattr(gui, "check_autocad_available", probe)
+    app = gui.SurveyApp()
+    app.step0_address_var.set("74 ALVINE AVENUE")
+    calls = []
+    monkeypatch.setattr(app, "_start_step0_portal_lookup", lambda: calls.append(True))
+    app._start_step0_auto()
+    assert entered.wait(1)
+    app._reset_session()
+    release.set()
+    assert app._acad_preflight_pending is None
+    assert not calls
+
+
+def test_async_queue_stop_during_preflight_never_starts_task(gui, monkeypatch, tmp_path):
+    import threading
+
+    _use_async_preflight(gui, monkeypatch)
+    entered, release, completed = threading.Event(), threading.Event(), threading.Event()
+    def probe(**_kw):
+        entered.set()
+        release.wait(2)
+        completed.set()
+    monkeypatch.setattr(gui, "check_autocad_available", probe)
+    app = gui.SurveyApp()
+    folder = tmp_path / "1001#10 FIRST ST"
+    folder.mkdir()
+    app._data_add_folders([folder])
+    calls = []
+    monkeypatch.setattr(app, "_job_start_task", lambda task: calls.append(task))
+    try:
+        app._start_job_queue()
+        assert entered.wait(1)
+        app._stop_job_queue()
+        release.set()
+        assert completed.wait(1)
+        generation, kind, payload = app._events.get(timeout=1)
+        if generation == app._generation:
+            app._handle_event(kind, payload)
+        assert not app._job_runner_active and not calls
+        assert not (folder / "data").exists()
+    finally:
+        release.set()
+
+
+def test_stop_after_portal_result_while_preflight_pending(gui, monkeypatch):
+    import threading
+
+    _use_async_preflight(gui, monkeypatch)
+    entered, release = threading.Event(), threading.Event()
+    def probe(**_kw):
+        entered.set()
+        release.wait(2)
+    monkeypatch.setattr(gui, "check_autocad_available", probe)
+    app = gui.SurveyApp()
+    address = "74 ALVINE AVENUE"
+    app.step0_address_var.set(address)
+    app._step0_auto_address = app._step0_lookup_address = address
+    app._step0_auto_stage = "portal"
+    app._step0_portal_running = True
+    calls = []
+    monkeypatch.setattr(app, "_start_step0_intake", lambda **kw: calls.append(kw))
+    result = gui.nyc_portal.ParcelLookup(
+        block="6323", lot="32", borough="Staten Island", left_neighbour=None,
+        right_neighbour=None, confidence="high", notes="", map_image=Path("map.png"), usage=None,
+    )
+    try:
+        app._finish_step0_portal_lookup("ok", result)
+        assert entered.wait(1)
+        assert not app._step0_portal_running
+        app._stop_step0_intake()
+        assert app._step0_auto_stage is None
+        release.set()
+        generation, kind, payload = app._events.get(timeout=1)
+        if generation == app._generation:
+            app._handle_event(kind, payload)
+        assert not calls
+    finally:
+        release.set()
+
+
+def test_async_queue_runs_successive_checks_without_losing_task(gui, monkeypatch, tmp_path):
+    _use_async_preflight(gui, monkeypatch)
+    monkeypatch.setattr(gui, "check_autocad_available", lambda **kw: None)
+    app = gui.SurveyApp()
+    folder = tmp_path / "1001#10 FIRST ST"
+    folder.mkdir()
+    app._data_add_folders([folder])
+    calls = []
+    def portal():
+        calls.append(app.step0_address_var.get())
+        app._step0_portal_running = True
+    monkeypatch.setattr(app, "_start_step0_portal_lookup", portal)
+    app._start_job_queue()
+    _pump_preflight(app)
+    assert calls == ["10 FIRST ST"]
+    assert app._job_runner_active
+    assert app._job_phase == "autoflow"
+    assert app._step0_auto_stage == "portal"
+
+
+def test_worker_preflight_times_out_and_does_not_accumulate_probes(monkeypatch):
+    import threading
+    import time
+
+    monkeypatch.setattr(acad_builder.sys, "platform", "win32")
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+    def hung(**_kwargs):
+        calls.append(1)
+        entered.set()
+        release.wait(2)
+    monkeypatch.setattr(acad_builder, "_check_autocad_available_inner", hung)
+    errors = []
+    def check():
+        try:
+            acad_builder.check_autocad_available(probe_timeout=0.05)
+        except acad_builder.AcadConnectionError as exc:
+            errors.append(str(exc))
+    try:
+        worker = threading.Thread(target=check)
+        worker.start()
+        assert entered.wait(1)
+        worker.join(1)
+        assert not worker.is_alive() and "Не удалось подтвердить" in errors[0]
+        for _ in range(10):
+            check()
+        assert len(calls) == 1
+        assert all("Предыдущая проверка" in error for error in errors[1:])
+    finally:
+        release.set()
+        acad_builder._AUTOCAD_PROBE_THREAD.join(timeout=1)
+    check()
+    assert len(calls) == 2

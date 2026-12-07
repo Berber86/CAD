@@ -521,6 +521,12 @@ def gui(monkeypatch, tmp_path):
     # открыт ли AutoCAD на тестовой машине.
     gui_module._real_check_autocad_available = gui_module.check_autocad_available
     monkeypatch.setattr(gui_module, "check_autocad_available", lambda **_kw: None)
+    # Legacy headless workflow tests run completions inline; dedicated tests restore
+    # the real asynchronous dispatcher and explicitly pump the event queue.
+    gui_module._real_preflight_autocad_async = gui_module.SurveyApp._preflight_autocad_async
+    def _inline_preflight(self, require_drawing, callback, *, context):
+        callback(self._preflight_autocad(require_drawing=require_drawing))
+    monkeypatch.setattr(gui_module.SurveyApp, "_preflight_autocad_async", _inline_preflight)
 
     # В старых тестах выбор роли эмулируется текстовым переключателем; тесты
     # самого диалога и независимости ролей задают явный ответ отдельно.

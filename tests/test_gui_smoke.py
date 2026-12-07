@@ -6134,6 +6134,233 @@ def test_data_page_is_first_tab_with_queue_controls(gui, tmp_path):
     assert app.main_wrap._gridded is True
 
 
+def test_data_manual_mode_checkbox_defaults_off_persists_and_names_scope(gui):
+    import json
+
+    app = gui.SurveyApp()
+    assert app.data_manual_mode_var.get() is False
+    assert app.data_manual_mode_check.cget("text") == "ТОЧНО КАК В РУЧНОМ РЕЖИМЕ"
+    assert app.data_manual_mode_check.cget("variable") is app.data_manual_mode_var
+
+    app.data_manual_mode_var.set(True)
+    app.data_manual_mode_check.cget("command")()
+    saved = json.loads(gui.LOCAL_CONFIG_PATH.read_text(encoding="utf-8"))
+    assert saved["ui"]["manual_mode_auto"] is True
+    assert app.config_data["ui"]["manual_mode_auto"] is True
+    assert gui.load_config()["ui"]["manual_mode_auto"] is True
+    assert "очереди" in app.status_var.get() and "Автопотока" in app.status_var.get()
+
+    app.data_manual_mode_var.set(False)
+    app.data_manual_mode_check.cget("command")()
+    assert json.loads(gui.LOCAL_CONFIG_PATH.read_text(encoding="utf-8"))["ui"]["manual_mode_auto"] is False
+
+
+def test_exact_manual_mode_does_not_start_parallel_multi_description_stream(gui, tmp_path, monkeypatch):
+    app = gui.SurveyApp()
+    _fill_step0(app, folder=tmp_path)
+    app.step0_ai_doctor_var.set(False)
+    app.step0_address_var.set("10 TEST STREET")
+    app._step0_auto_stage = "intake"
+    app._step0_exact_manual_active = True
+    started = {}
+
+    monkeypatch.setattr(
+        app, "_start_auto_stream_session",
+        lambda *_a, **_kw: pytest.fail("exact manual mode must not start the multi-description stream"),
+    )
+    monkeypatch.setattr(
+        app, "_start_background",
+        lambda worker, **kwargs: started.update(worker=worker, **kwargs),
+    )
+
+    app._start_step0_intake()
+
+    assert app._step0_running is True
+    assert started["args"][11] is None  # No multi-description stream passed to the intake worker.
+    assert any("параллельный многоконтурный разбор отключён" in line for line in _step0_texts(app))
+
+
+def test_exact_manual_autoflow_uses_trimmed_pdfs_and_forces_ai(gui, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    app = gui.SurveyApp()
+    folder = tmp_path / "01_описания"
+    our_new = gui.deed_store.store_pdf(
+        folder, _step0_pdf(tmp_path / "our-new-source.pdf"), role="our", lot=32,
+        tag="NEW", block=6323, pages="2", trimmed_source=_step0_pdf(tmp_path / "trim-new.pdf"),
+    )
+    our_old = gui.deed_store.store_pdf(
+        folder, _step0_pdf(tmp_path / "our-old-source.pdf"), role="our", lot=32,
+        tag="OLD", block=6323,
+    )
+    neighbour = gui.deed_store.store_pdf(
+        folder, _step0_pdf(tmp_path / "neighbour-source.pdf"), role="neighbour", lot=30,
+        tag="NEW", block=6323, pages="2", trimmed_source=_step0_pdf(tmp_path / "trim-neighbour.pdf"),
+    )
+    identity = ("10 TEST STREET", "Staten Island", "6323", "32")
+    _fill_step0(app, block=identity[2], lot=identity[3], folder=folder)
+    app.step0_address_var.set(identity[0])
+    app._step0_auto_identity = identity
+    app._step0_auto_stage = "intake"
+    app._step0_exact_manual_active = True
+    captured = {}
+
+    def submit(items, **kwargs):
+        captured["items"] = list(items)
+        captured["kwargs"] = kwargs
+        app._busy = True
+
+    monkeypatch.setattr(app, "_submit_pdf_set", submit)
+    outcome = SimpleNamespace(ok=True, missing=[], folder=folder, records=[our_new, our_old, neighbour])
+    app._auto_submit_step0_outcome(outcome)
+
+    items = captured["items"]
+    assert {item.path.name for item in items} == {our_new.trimmed, neighbour.trimmed}
+    assert {item.path.name for item in items} == {"OUR LOT 32 NEW_p2.pdf", "LOT 30 NEW_p2.pdf"}
+    assert all(item.use_llm and not item.economy and not item.auto_mode for item in items)
+    assert {item.path.name: item.is_main for item in items} == {
+        "OUR LOT 32 NEW_p2.pdf": True,
+        "LOT 30 NEW_p2.pdf": False,
+    }
+    assert app._step0_exact_auto_context["fallback_old_path"].name == our_old.file
+    assert app._step0_auto_stage == "parse"
+    assert app._multi_pdf_enabled() is False
+    assert captured["kwargs"] == {"scene_mode": "update", "fresh": True}
+
+
+def test_exact_manual_parser_honors_configured_multipass_consensus(gui, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from llm_parser import ASPENWALL_SAMPLES, ParseOutcome, parse_with_regex
+    from pdf_set import PdfSetItem
+
+    app = gui.SurveyApp()
+    sample = ASPENWALL_SAMPLES["Aspenwall St — 365' (Сосед слева)"]
+    description, _ = parse_with_regex(sample)
+    item = PdfSetItem(path=tmp_path / "OUR LOT 32 NEW.pdf", page_texts=[sample], is_main=True)
+    item.set_mode(True)
+    job = gui.make_job(item)
+    outcome = ParseOutcome(data=description, source="llm")
+    calls = []
+
+    def fake_consensus(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(agreed=True, pass_outcomes=[outcome, outcome], selected_outcome=outcome)
+
+    monkeypatch.setattr(gui, "run_multipass_consensus", fake_consensus)
+    app.config_data["api"]["consensus"]["passes"] = 2
+    events = []
+    parsed, counted, issues = app._parse_pdf_set_job(
+        job, app.config_data, "hydra", "test-model", None, "", False,
+        lambda _message: None, lambda *event: events.append(event),
+    )
+
+    assert job.use_llm is True
+    assert calls and calls[0]["passes"] == 2
+    assert calls[0]["text"] == sample
+    assert parsed is outcome and counted is True and issues == []
+    assert events[0][0] == "round_usages"
+
+
+def test_exact_manual_failed_new_retries_old_and_reuses_successful_neighbours(gui, tmp_path, monkeypatch):
+    from pdf_set import PdfSetItem
+
+    app = gui.SurveyApp()
+    new_path = tmp_path / "OUR LOT 32 NEW_p2.pdf"
+    old_path = tmp_path / "OUR LOT 32 OLD_p2.pdf"
+    neighbour_path = tmp_path / "LOT 30 NEW_p2.pdf"
+    failed_new = PdfSetItem(path=new_path, page_texts=["text"], is_main=True, use_llm=True)
+    failed_new.error = "ИИ не разобрал OUR NEW"
+    neighbour = PdfSetItem(path=neighbour_path, page_texts=["text"], use_llm=True)
+    neighbour.outcome = object()
+    neighbour.parsed_key = neighbour.parse_key()
+    neighbour.on_scene = True
+    app.pdf_set = [failed_new, neighbour]
+    app._step0_auto_stage = "parse"
+    app._step0_auto_identity = ("10 TEST STREET", "Staten Island", "6323", "32")
+    app._step0_exact_auto_context = {
+        "identity": app._step0_auto_identity,
+        "folder": tmp_path,
+        "primary_path": new_path,
+        "primary_is_new": True,
+        "fallback_old_path": old_path,
+        "old_attempted": False,
+        "using_old": False,
+    }
+    app.source_mode_var.set("📄 PDF")
+
+    app._finish_or_fallback_step0_exact_auto()
+    assert app._step0_exact_auto_fallback_pending is True
+    assert app._step0_auto_stage == "parse"  # queue waits until the fallback worker finishes
+
+    old_item = PdfSetItem(path=old_path, page_texts=["text"], use_llm=False)
+    captured = {}
+    monkeypatch.setattr(app, "_make_pdf_set_items", lambda _paths: ([old_item], []))
+
+    def submit(items, **kwargs):
+        captured["items"] = list(items)
+        captured["kwargs"] = kwargs
+        app._busy = True
+
+    monkeypatch.setattr(app, "_submit_pdf_set", submit)
+    app._step0_exact_auto_fallback_pending = False
+    app._start_step0_exact_old_fallback()
+
+    assert captured["items"][0] is old_item
+    assert old_item.is_main and old_item.use_llm and not old_item.economy
+    assert captured["items"][1].path == neighbour_path
+    assert captured["items"][1].outcome is neighbour.outcome
+    assert captured["items"][1].has_fresh_result()
+    assert captured["kwargs"] == {"scene_mode": "update", "fresh": True}
+    assert app._step0_exact_auto_context["primary_path"] == old_path
+    assert app._step0_exact_auto_context["using_old"] is True
+
+
+def test_exact_manual_autoflow_draws_available_lots_and_autosaves_despite_failures(gui, tmp_path, monkeypatch):
+    from pdf_set import PdfSetItem
+
+    app = gui.SurveyApp()
+    identity = ("10 TEST STREET", "Staten Island", "6323", "32")
+    failed_main = PdfSetItem(path=tmp_path / "OUR LOT 32 NEW.pdf", page_texts=["text"], is_main=True)
+    failed_main.error = "OUR NEW parse failed"
+    built_neighbour = PdfSetItem(path=tmp_path / "LOT 30 NEW.pdf", page_texts=["text"])
+    built_neighbour.outcome = object()
+    built_neighbour.parsed_key = built_neighbour.parse_key()
+    built_neighbour.on_scene = True
+    app.pdf_set = [failed_main, built_neighbour]
+    app.source_mode_var.set("📄 PDF")
+    app._step0_auto_stage = "parse"
+    app._step0_auto_identity = identity
+    app._step0_exact_auto_context = {
+        "identity": identity, "folder": tmp_path, "primary_path": failed_main.path,
+        "primary_is_new": False, "fallback_old_path": None,
+        "old_attempted": True, "using_old": False,
+    }
+
+    app._finish_or_fallback_step0_exact_auto()
+    assert app._input_incomplete is False
+    assert app._ready_source_signature == app._source_signature(mode="📄 PDF")
+    assert app._auto_dwg_context[3] is None
+    app._pending_neighbor_files.add(failed_main.path)
+    plan = gui.AcadBuilder(app.config_data).plan(
+        gui.parse_with_regex(gui.EXAMPLE_TEXT)[0], scale=16, is_neighbor=True,
+    )
+    monkeypatch.setattr(app, "_scene_plans", lambda: [("СОСЕД #1", plan)])
+    monkeypatch.setattr(app, "_resolve_and_log_scene_origin", lambda *_a, **_kw: (5000.0, 5000.0))
+    captured = {}
+    monkeypatch.setattr(
+        app, "_start_background",
+        lambda worker, **kwargs: captured.update(worker=worker, **kwargs),
+    )
+
+    app._start_draw_scene()
+
+    args = captured["args"]
+    assert args[2] is True  # save-aware completion event
+    assert args[3] == (tmp_path, identity[3])
+    assert args[4] == ""
+    assert app._busy is True
+
+
 def test_job_queue_failed_autoflow_marks_error_writes_log_and_moves_on(gui, tmp_path):
     # Автопоток не запустился (заглушка): задание — ошибка, лог в data,
     # следующее задание всё равно стартует, очередь завершается.
@@ -6648,9 +6875,3 @@ def test_freeze_diagnostics_written_next_to_session_log_and_preload_imports(gui,
     assert "[зависание]" in session_text
     assert "freeze_stacks.txt" in session_text
     app._on_close()
-
-
-
-
-
-

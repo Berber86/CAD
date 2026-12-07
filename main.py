@@ -699,6 +699,8 @@ class SurveyApp(ctk.CTk):
         # enable paid experimental PDF analysis for future launches.
         self._multi_pdf_active = False  # explicit opt-in again after each restart
         self.multi_pdf_mode_var = ctk.BooleanVar(value=self._multi_pdf_active)
+        ui_cfg = self.config_data.get("ui") if isinstance(self.config_data.get("ui"), dict) else {}
+        self.data_manual_mode_var = ctk.BooleanVar(value=bool(ui_cfg.get("manual_mode_auto", False)))
         self.enhance_scan_var = ctk.BooleanVar(
             value=bool(self.config_data["api"].get("vision_enhance_scans", True))
         )
@@ -819,6 +821,12 @@ class SurveyApp(ctk.CTk):
         self._auto_stream_batch: Any = None
         self._auto_stream_jobs: tuple[Any, ...] = ()
         self._auto_dwg_context: tuple[Any, Path, Any, Any] | None = None
+        # Автопоток в классическом ручном режиме: OUR OLD — резерв для OUR NEW,
+        # а сбои отдельных PDF не мешают построить остальные готовые лоты.
+        self._step0_exact_manual_active = False
+        self._step0_exact_auto_context: dict[str, Any] | None = None
+        self._step0_exact_auto_fallback_pending = False
+        self._step0_exact_auto_partial_draw = False
         # Страница «Данные»: очередь папок-задач («номер…#адрес») через
         # автопоток; каждая задача — подпапка data и лог сессии в ней.
         self._job_tasks: list[dict[str, Any]] = []
@@ -3623,6 +3631,19 @@ class SurveyApp(ctk.CTk):
             text_color=THEME["text_main"],
         )
         self.data_long_captcha_check.grid(row=10, column=0, sticky="w", padx=16, pady=(0, 6))
+        self.data_manual_mode_check = ctk.CTkCheckBox(
+            panel,
+            text="ТОЧНО КАК В РУЧНОМ РЕЖИМЕ",
+            variable=self.data_manual_mode_var,
+            command=self._on_data_manual_mode_changed,
+            checkbox_width=18,
+            checkbox_height=18,
+            fg_color=THEME["btn_primary"],
+            hover_color=THEME["btn_primary_hover"],
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color=THEME["text_main"],
+        )
+        self.data_manual_mode_check.grid(row=11, column=0, sticky="w", padx=16, pady=(0, 6))
         self.data_catch_hang_check = ctk.CTkCheckBox(
             panel,
             text="Ловим зависание программы",
@@ -3635,14 +3656,14 @@ class SurveyApp(ctk.CTk):
             font=ctk.CTkFont(size=11, weight="bold"),
             text_color=THEME["text_main"],
         )
-        self.data_catch_hang_check.grid(row=11, column=0, sticky="w", padx=16, pady=(0, 10))
+        self.data_catch_hang_check.grid(row=12, column=0, sticky="w", padx=16, pady=(0, 10))
         ctk.CTkLabel(
             panel,
             text="Формат страниц для ИИ (PDF):",
             font=ctk.CTkFont(size=11),
             text_color=THEME["text_dim"],
             anchor="w",
-        ).grid(row=12, column=0, sticky="w", padx=16, pady=(0, 2))
+        ).grid(row=13, column=0, sticky="w", padx=16, pady=(0, 2))
         self.data_image_format_switch = ctk.CTkSegmentedButton(
             panel,
             values=["Авто", "PNG", "JPEG"],
@@ -3651,7 +3672,7 @@ class SurveyApp(ctk.CTk):
             font=ctk.CTkFont(size=11, weight="bold"),
             command=self._on_vision_format_changed,
         )
-        self.data_image_format_switch.grid(row=13, column=0, sticky="ew", padx=16, pady=(0, 12))
+        self.data_image_format_switch.grid(row=14, column=0, sticky="ew", padx=16, pady=(0, 12))
 
         right = ctk.CTkFrame(
             page, fg_color=THEME["bg_card"], corner_radius=10,
@@ -3832,7 +3853,8 @@ class SurveyApp(ctk.CTk):
     def _data_set_controls(self, *, running: bool) -> None:
         state = "disabled" if running else "normal"
         for widget in (self.data_scan_button, self.data_add_button,
-                       self.data_clear_button, self.data_run_button):
+                       self.data_clear_button, self.data_run_button,
+                       self.data_manual_mode_check):
             widget.configure(state=state)
         self.data_stop_button.configure(state="normal" if running else "disabled")
         self._refresh_data_task_list()
@@ -3869,6 +3891,34 @@ class SurveyApp(ctk.CTk):
         ):
             # При включении галочки сразу сбрасываем текущий журнал в session_log.txt.
             self._flush_session_log_now()
+
+    def _on_data_manual_mode_changed(self) -> None:
+        """Сохраняет предпочтение ручного конвейера для очереди и кнопки «Автопоток»."""
+        enabled = bool(self.data_manual_mode_var.get())
+        ui_cfg = self.config_data.get("ui") if isinstance(self.config_data.get("ui"), dict) else {}
+        previous = bool(ui_cfg.get("manual_mode_auto", False))
+        if (self._busy or self._job_runner_active or self._step0_auto_stage
+                or self._step0_running or self._step0_portal_running):
+            self.data_manual_mode_var.set(previous)
+            self._set_status("Режим можно менять только после завершения текущего автопотока.", warn=True)
+            return
+        try:
+            local_settings.save_value(
+                LOCAL_CONFIG_PATH, "ui", "manual_mode_auto", enabled,
+            )
+        except (OSError, ValueError) as exc:
+            self.data_manual_mode_var.set(previous)
+            self._set_status(f"Настройка «ТОЧНО КАК В РУЧНОМ РЕЖИМЕ» не сохранена: {exc}", warn=True)
+            return
+        self.config_data.setdefault("ui", {})["manual_mode_auto"] = enabled
+        if enabled:
+            self._set_status(
+                "Точный ручной режим включён для очереди и «Автопотока»: обрезки Шага 0, "
+                "классический разбор по одному лоту на PDF, всегда через ИИ; OUR OLD — резерв.",
+                key=True,
+            )
+        else:
+            self._set_status("Точный ручной режим выключен: автопоток использует прежнюю логику.")
 
     def _sync_session_log_snapshot(
         self, *, for_queue_task: bool = False, allow_tk_read: bool = True,
@@ -4877,6 +4927,11 @@ class SurveyApp(ctk.CTk):
             self._log_line(msg, level=log_mode.LEVEL_ERROR)
             self._set_status(f"Автопоток пропущен — сначала запустите AutoCAD ({brief})", error=True)
             return
+        self._step0_exact_manual_active = bool(self.data_manual_mode_var.get())
+        self._step0_exact_auto_context = None
+        self._step0_exact_auto_fallback_pending = False
+        self._step0_exact_auto_partial_draw = False
+        self._auto_dwg_context = None
         self._step0_auto_stage = "portal"
         self._step0_auto_address = address
         self._step0_auto_identity = None
@@ -4920,6 +4975,11 @@ class SurveyApp(ctk.CTk):
     def _stop_auto_transition(self, message: str) -> None:
         self._step0_auto_stage = None
         self._step0_auto_identity = None
+        self._step0_exact_manual_active = False
+        self._step0_exact_auto_context = None
+        self._step0_exact_auto_fallback_pending = False
+        self._step0_exact_auto_partial_draw = False
+        self._auto_dwg_context = None
         self._reset_step0_early()
         self.step0_auto_button.configure(state="normal")
         if not self._step0_running:
@@ -5438,7 +5498,19 @@ class SurveyApp(ctk.CTk):
         stream_session = self._auto_stream_session if continuing_early else None
         cached_runtime_cfg: tuple[dict[str, Any], str, str, str | None, str] | None = None
         if self._step0_auto_stage == "intake":
-            if continuing_early:
+            if self._step0_exact_manual_active:
+                # В точном ручном режиме нужен классический парсер Шага 1 и
+                # ИИ для каждого файла, а не параллельный поиск всех описаний.
+                self._stop_auto_stream()
+                stream_session = None
+                stream_msg = (
+                    "ТОЧНО КАК В РУЧНОМ РЕЖИМЕ: параллельный многоконтурный разбор отключён; "
+                    "после сбора использую обрезки Шага 0 и обычный разбор Шага 1 через ИИ."
+                )
+                self._step0_lines.append((log_mode.LEVEL_KEY, self._step0_timestamp(stream_msg)))
+                self._record_session_entry("шаг0", stream_msg, log_mode.LEVEL_KEY, to_job_sink=False)
+                self._render_step0_log()
+            elif continuing_early:
                 if (stream_session is not None and not stream_session.closed
                         and not stream_session.stop_event.is_set()):
                     cont_msg = "Автопоток: докачиваю соседей и добавляю в уже запущенный поиск и разбор."
@@ -5885,6 +5957,9 @@ class SurveyApp(ctk.CTk):
                 + ". Продолжаю автопоток с собранными документами.",
                 level=log_mode.LEVEL_WARN,
             )
+        if self._step0_exact_manual_active:
+            self._auto_submit_step0_exact_manual(outcome, current)
+            return
         folder = Path(outcome.folder)
         paths: list[Path] = []
         our_old_paths: list[Path] = []
@@ -5992,6 +6067,189 @@ class SurveyApp(ctk.CTk):
                 return
             self._consume_closed_auto_stream()
         self._finish_auto_submit_step0(items, paths, roles)
+
+    def _auto_submit_step0_exact_manual(self, outcome: Any, current: tuple[str, str, str, str]) -> None:
+        """Передаёт в классический парсер Шага 1 обрезки (если доступны) или полные PDF, всегда через ИИ."""
+        acad_error = self._preflight_autocad(require_drawing=False)
+        if acad_error:
+            brief = acad_error.splitlines()[0].strip()
+            self._step0_auto_last_error = f"AutoCAD не запущен — дальнейшие шаги пропущены ({brief})"
+            self._stop_auto_transition(
+                "Автопоток остановлен перед разбором PDF "
+                f"(AutoCAD не запущен — дальнейшие шаги пропущены): {acad_error}"
+            )
+            return
+        try:
+            folder = Path(outcome.folder).resolve()
+        except (OSError, TypeError, ValueError) as exc:
+            self._stop_auto_transition(f"Автопоток остановлен: папка PDF недоступна ({exc}).")
+            return
+
+        def safe_name(value: Any) -> str:
+            name = str(value or "").strip()
+            if (not name or name in {".", ".."} or "/" in name or "\\" in name
+                    or Path(name).name != name):
+                return ""
+            return name
+
+        main_new: list[Path] = []
+        main_old: list[Path] = []
+        neighbours: list[Path] = []
+        seen: set[Path] = set()
+        for record in getattr(outcome, "records", ()) or ():
+            filename = safe_name(getattr(record, "file", ""))
+            if not filename:
+                self._stop_auto_transition("Автопоток остановлен: недопустимое имя собранного PDF.")
+                return
+            full_path = folder / filename
+            is_our = (str(getattr(record, "role", "") or "").lower() == "our"
+                      or lot_identity.has_our_prefix(full_path))
+            is_old = (str(getattr(record, "tag", "") or "").upper() == "OLD"
+                      or lot_identity.is_old_tag(full_path))
+            candidates: list[Path] = []
+            trimmed_name = safe_name(getattr(record, "trimmed", ""))
+            if trimmed_name:
+                candidates.append(folder / trimmed_name)
+            candidates.append(full_path)
+            source = next((
+                candidate for candidate in candidates
+                if candidate.is_file() and candidate.resolve().parent == folder
+            ), None)
+            if source is None:
+                self._step0_log(
+                    f"Точный ручной режим: PDF не найден — {filename}; пропускаю его.",
+                    level=log_mode.LEVEL_ERROR,
+                )
+                continue
+            if source in seen:
+                continue
+            seen.add(source)
+            if is_our and is_old:
+                main_old.append(source)
+            elif is_our:
+                main_new.append(source)
+            else:
+                neighbours.append(source)
+
+        primary_is_new = bool(main_new)
+        primary_path = main_new[0] if main_new else (main_old[0] if main_old else None)
+        fallback_old_path = main_old[0] if primary_is_new and main_old else None
+        using_old = bool(primary_path is not None and not primary_is_new)
+        if primary_is_new and len(main_new) > 1:
+            self._step0_log(
+                f"Точный ручной режим: найдено OUR NEW файлов {len(main_new)}; "
+                f"основным беру первый — {main_new[0].name}.", level=log_mode.LEVEL_WARN,
+            )
+        if primary_is_new and fallback_old_path is not None:
+            self._step0_log(
+                f"OUR OLD ({fallback_old_path.name}) оставляю резервом: попробую его, "
+                "если OUR NEW не разберётся.", level=log_mode.LEVEL_INFO,
+            )
+        elif using_old:
+            lot_tag = lot_identity.lot_from_filename(primary_path) or current[3] or "?"
+            self._step0_our_old_tried = True
+            self._step0_log(
+                f"OUR NEW отсутствует — использую OUR OLD ({primary_path.name}); "
+                f"в DWG участок будет подписан OLD {lot_tag}.", level=log_mode.LEVEL_WARN,
+            )
+        elif primary_path is None:
+            self._step0_log(
+                "OUR NEW/OUR OLD нет среди собранных PDF — продолжу только с соседями, если они есть.",
+                level=log_mode.LEVEL_WARN,
+            )
+
+        paths = ([primary_path] if primary_path is not None else []) + neighbours
+        if not paths:
+            self._stop_auto_transition(
+                "Автопоток остановлен: не собралось ни одного доступного PDF для разбора."
+            )
+            return
+        # Эта галочка не включает экспериментальный поиск всех описаний даже
+        # при ранее включённом переключателе на Шаге 1.
+        if self._multi_pdf_enabled():
+            self.multi_pdf_mode_var.set(False)
+            self._on_multi_pdf_mode_changed(announce=False)
+        if self._multi_pdf_enabled():
+            self._stop_auto_transition("Автопоток остановлен: не удалось включить классический разбор PDF.")
+            return
+        self._stop_auto_stream()
+        items, errors = self._make_pdf_set_items(paths)
+        for error in errors:
+            self._step0_log(f"Точный ручной режим: PDF не открыт — {error}", level=log_mode.LEVEL_ERROR)
+        item_paths = {item.path for item in items}
+        main_opened = primary_path is not None and primary_path in item_paths
+        old_attempted = using_old
+        if primary_is_new and not main_opened and fallback_old_path is not None:
+            self._step0_log(
+                f"OUR NEW не открылся при подготовке PDF; сразу пробую OUR OLD ({fallback_old_path.name}).",
+                level=log_mode.LEVEL_WARN,
+            )
+            old_items, old_errors = self._make_pdf_set_items([fallback_old_path])
+            for error in old_errors:
+                self._step0_log(f"OUR OLD PDF не открыт: {error}", level=log_mode.LEVEL_ERROR)
+            old_attempted = True
+            self._step0_our_old_tried = True
+            if old_items:
+                primary_path = old_items[0].path
+                items = [*old_items, *items]
+                using_old = True
+            else:
+                fallback_old_path = None
+        if not items:
+            self._stop_auto_transition(
+                "Автопоток остановлен: ни один собранный PDF не открылся — начертить нечего."
+            )
+            return
+        for item in items:
+            item.is_main = primary_path is not None and item.path == primary_path
+            item.set_mode(True)  # каждый файл — принудительно через ИИ, включая PDF с текстовым слоем
+        if errors:
+            self._step0_log(
+                "Точный ручной режим: часть PDF не открылась — продолжаю с доступными файлами.",
+                level=log_mode.LEVEL_WARN,
+            )
+        if not any(item.is_main for item in items):
+            self._step0_log(
+                "Точный ручной режим: OUR участок недоступен; разберу и построю соседей, какие есть.",
+                level=log_mode.LEVEL_WARN,
+            )
+        if using_old and primary_path is not None:
+            self._step0_our_old_tried = True
+            self._step0_log(
+                f"Резерв OUR OLD выбран: {primary_path.name}; всегда использую классический парсер Шага 1.",
+                level=log_mode.LEVEL_KEY,
+            )
+        self._step0_exact_auto_context = {
+            "identity": self._step0_auto_identity,
+            "folder": folder,
+            "primary_path": primary_path if main_opened or using_old else None,
+            "primary_is_new": bool(primary_is_new and main_opened and not using_old),
+            "fallback_old_path": fallback_old_path if primary_is_new and main_opened and not using_old else None,
+            "old_attempted": bool(old_attempted),
+            "using_old": bool(using_old),
+        }
+        self._step0_exact_auto_fallback_pending = False
+        self._auto_dwg_context = None
+        self._step0_auto_stage = "parse"
+        self._step0_auto_last_error = ""
+        self._step0_log(
+            f"ТОЧНО КАК В РУЧНОМ РЕЖИМЕ: передаю {len(items)} PDF "
+            "(обрезки Шага 0, если доступны) в классический парсер Шага 1; у каждого выбран ИИ.",
+            level=log_mode.LEVEL_KEY,
+        )
+        try:
+            self._submit_pdf_set(items, scene_mode="update", fresh=True)
+        except Exception as exc:  # noqa: BLE001 - не оставлять очередь в бесконечном ожидании
+            if self._busy:
+                self._finish_busy()
+            self._stop_auto_transition(
+                f"Автопоток остановлен: не удалось запустить классический разбор ({type(exc).__name__})."
+            )
+            return
+        if not self._busy:
+            self._stop_auto_transition("Автопоток остановлен: классический разбор PDF не запустился.")
+            return
+        self.step0_stop_button.configure(state="normal")
 
     def _finish_auto_submit_step0(
         self, items: list[Any], paths: list[Path], roles: dict[Path, bool],
@@ -9563,6 +9821,7 @@ class SurveyApp(ctk.CTk):
 
     def _clear_preview_scene(self) -> None:
         self._auto_dwg_context = None
+        self._step0_exact_auto_partial_draw = False
         self._multi_scene_handoff = None
         self._preview_main_plan = None
         self._manual_main_source = None
@@ -10821,6 +11080,11 @@ class SurveyApp(ctk.CTk):
             self.step0_auto_button.configure(state="normal")
         self._step0_our_old_tried = False
         self._step0_our_new_backup = None
+        self._step0_exact_manual_active = False
+        self._step0_exact_auto_context = None
+        self._step0_exact_auto_fallback_pending = False
+        self._step0_exact_auto_partial_draw = False
+        self._auto_dwg_context = None
         self._step0_auto_last_error = ""
         self._step0_auto_skip_failed = {}
         self._step0_stop.set()
@@ -11167,6 +11431,11 @@ class SurveyApp(ctk.CTk):
                 return
             known = {item.path for item in self.pdf_set}
             items = list(self.pdf_set) + [item for item in items if item.path not in known]
+        if self._step0_auto_stage != "parse":
+            self._auto_dwg_context = None
+            self._step0_exact_auto_context = None
+            self._step0_exact_auto_fallback_pending = False
+            self._step0_exact_auto_partial_draw = False
         if self.pending_conflict is not None or self.pending_doubt is not None:
             self._set_status("Сначала разрешите конфликт или сомнение в результате разбора.", error=True)
             return
@@ -11248,6 +11517,16 @@ class SurveyApp(ctk.CTk):
             else:
                 self._pending_neighbor_files.add(item.path)
         jobs = [make_job(item, force=force) for item in self.pdf_set]
+        exact_context = getattr(self, "_step0_exact_auto_context", None)
+        if (self._step0_auto_stage == "parse" and exact_context
+                and exact_context.get("old_attempted") and exact_context.get("using_old")):
+            # При резервном OUR OLD не трать второй раз ИИ на соседей, которые
+            # уже провалились в первом проходе; успешные соседи пойдут из кеша.
+            jobs = [
+                dataclasses.replace(job, source=None, source_error=item.error)
+                if (not item.is_main and item.error and not item.on_scene) else job
+                for item, job in zip(self.pdf_set, jobs)
+            ]
         cfg, provider_id, model_name, api_key, key_secret = self._build_runtime_config()
         scale = self._current_scale()
         has_vision = any(job.source is not None and "pdf_path" in job.source for job in jobs)
@@ -12240,6 +12519,9 @@ class SurveyApp(ctk.CTk):
 
     def _handle_pdf_set_done(self, payload: Any) -> None:
         """Ставит участки набора на схему и сообщает итог по каждому и по сверке с соседями."""
+        exact_auto = bool(
+            self._step0_auto_stage == "parse" and self._step0_exact_auto_context is not None
+        )
         results: list[PdfSetResult]
         analysis: ConflictAnalysis | None
         if isinstance(payload, tuple):
@@ -12372,10 +12654,183 @@ class SurveyApp(ctk.CTk):
             if any(severity == "error" for severity, _ in self._pdf_set_issue_lines(item))
         ]
         needs_attention = bool(hard or failed or error_items or verify_bad or (analysis is not None and analysis.proposals))
-        if needs_attention:
+        if needs_attention and not exact_auto:
             self._open_pdf_set_report_window()
         else:
             self._close_pdf_set_report_window()
+        if exact_auto:
+            self._finish_or_fallback_step0_exact_auto()
+
+    def _finish_or_fallback_step0_exact_auto(self) -> None:
+        """После обычного разбора переключить NEW→OLD или разрешить частичную отрисовку."""
+        context = self._step0_exact_auto_context
+        if context is None or self._step0_auto_stage != "parse":
+            return
+        if context.get("primary_is_new"):
+            primary = context.get("primary_path")
+            main_item = next((
+                item for item in self.pdf_set if item.is_main and item.path == primary
+            ), None)
+            if main_item is None or main_item.error or not main_item.on_scene:
+                old_path = context.get("fallback_old_path")
+                if old_path is not None and not context.get("old_attempted"):
+                    self._step0_exact_auto_fallback_pending = True
+                    self._step0_log(
+                        f"OUR NEW не разобрался ({Path(primary).name if primary else 'файл не построен'}); "
+                        f"перезапускаю классический разбор с OUR OLD ({Path(old_path).name}).",
+                        level=log_mode.LEVEL_WARN,
+                    )
+                    return
+                if old_path is None:
+                    self._step0_log(
+                        "OUR NEW не разобрался, OUR OLD для резерва отсутствует; "
+                        "чертёж будет построен из остальных готовых лотов.",
+                        level=log_mode.LEVEL_WARN,
+                    )
+        self._finish_step0_exact_auto()
+
+    def _start_step0_exact_old_fallback(self) -> None:
+        """Повторно запустить только OUR OLD и повторно использовать готовых соседей."""
+        context = self._step0_exact_auto_context
+        if context is None or self._step0_auto_stage != "parse":
+            return
+        old_path = context.get("fallback_old_path")
+        if old_path is None or context.get("old_attempted"):
+            self._finish_step0_exact_auto()
+            return
+        old_items, errors = self._make_pdf_set_items([Path(old_path)])
+        for error in errors:
+            self._step0_log(f"OUR OLD PDF не открыт: {error}", level=log_mode.LEVEL_ERROR)
+        context["old_attempted"] = True
+        if not old_items:
+            self._step0_log(
+                f"OUR OLD недоступен ({Path(old_path).name}); оставляю все уже построенные соседние лоты.",
+                level=log_mode.LEVEL_WARN,
+            )
+            self._finish_step0_exact_auto()
+            return
+        old_item = old_items[0]
+        old_item.is_main = True
+        old_item.set_mode(True)
+        neighbours = [dataclasses.replace(item) for item in self.pdf_set if not item.is_main]
+        fallback_items = [old_item, *neighbours]
+        context["primary_path"] = old_item.path
+        context["primary_is_new"] = False
+        context["fallback_old_path"] = None
+        context["using_old"] = True
+        self._step0_our_old_tried = True
+        lot_tag = lot_identity.lot_from_filename(old_item.path) or str(
+            (context.get("identity") or ("", "", "", "?"))[3]
+        )
+        self._step0_log(
+            f"Повторный разбор OUR OLD ({old_item.path.name}); в DWG участок будет подписан OLD {lot_tag}. "
+            "Уже готовые соседи повторно не запрашиваются.",
+            level=log_mode.LEVEL_WARN,
+        )
+        try:
+            self._submit_pdf_set(fallback_items, scene_mode="update", fresh=True)
+        except Exception as exc:  # noqa: BLE001 - соседи остаются доступны для итоговой отрисовки
+            if self._busy:
+                self._finish_busy()
+            self._step0_log(
+                f"OUR OLD не удалось повторно разобрать ({type(exc).__name__}); "
+                "строю лоты, уже готовые по соседям.", level=log_mode.LEVEL_ERROR,
+            )
+            self._finish_step0_exact_auto()
+            return
+        if not self._busy:
+            self._step0_log(
+                "OUR OLD: классический разбор не запустился; строю уже готовые лоты соседей.",
+                level=log_mode.LEVEL_ERROR,
+            )
+            self._finish_step0_exact_auto()
+
+    def _finish_step0_exact_auto(self) -> None:
+        """Финальный readiness для автопотока: построить доступные планы, даже при ошибках PDF."""
+        context = self._step0_exact_auto_context
+        if context is None:
+            return
+        in_queue = bool(getattr(self, "_job_runner_active", False))
+        successful = [
+            item for item in self.pdf_set
+            if item.on_scene and not item.error and item.has_fresh_result()
+        ]
+        identity = context.get("identity") or self._step0_auto_identity
+        folder = Path(context.get("folder") or "").resolve()
+        self._step0_exact_auto_partial_draw = False
+        if not successful or not isinstance(identity, tuple) or len(identity) < 4:
+            self._auto_dwg_context = None
+            self._ready_source_signature = None
+            self._input_incomplete = True
+            self._step0_auto_last_error = (
+                "после классического разбора PDF нет пригодных контуров для отрисовки"
+            )
+            self._step0_log(
+                "ТОЧНО КАК В РУЧНОМ РЕЖИМЕ: ни одного пригодного лота для отрисовки не получено; "
+                "AutoCAD не запускается.", level=log_mode.LEVEL_ERROR,
+            )
+            self._set_status(self._step0_auto_last_error, error=True)
+        else:
+            signature = self._source_signature(mode="📄 PDF")
+            if signature is None:
+                self._auto_dwg_context = None
+                self._ready_source_signature = None
+                self._input_incomplete = True
+                self._step0_auto_last_error = "не удалось проверить состав PDF перед построением"
+                self._set_status(self._step0_auto_last_error, error=True)
+            else:
+                self._pending_neighbor_files.difference_update(item.path for item in self.pdf_set)
+                self._main_analysis_pending = False
+                self._pdf_set_main_pending = False
+                self._neighbor_text_pending = False
+                self._ready_source_signature = signature
+                self._input_incomplete = False
+                self._auto_dwg_context = (identity, folder, signature, None)
+                self._step0_auto_last_error = ""
+                failed = [item for item in self.pdf_set if not item.on_scene or item.error]
+                self._step0_exact_auto_partial_draw = bool(failed)
+                if failed:
+                    failed_names = ", ".join(item.path.name for item in failed[:4])
+                    more = "…" if len(failed) > 4 else ""
+                    self._step0_log(
+                        f"Не разобрано файлов: {len(failed)} ({failed_names}{more}); "
+                        "не блокирую очередь — рисую и сохраняю каждый готовый лот.",
+                        level=log_mode.LEVEL_WARN,
+                    )
+                if context.get("using_old"):
+                    self._step0_log(
+                        "OUR OLD принят как резервный основной участок; имя и подпись в DWG сохраняют метку OLD.",
+                        level=log_mode.LEVEL_WARN,
+                    )
+                if in_queue:
+                    self._step0_log(
+                        f"Классический разбор завершён: пригодных лотов {len(successful)}; "
+                        "перехожу к созданию DWG в AutoCAD.", level=log_mode.LEVEL_KEY,
+                    )
+                else:
+                    note = (
+                        "Классический разбор завершён. Проверьте схему и нажмите «В AutoCAD»; "
+                        "активный DWG один раз сохранится в папке описаний."
+                    )
+                    self._step0_log(note, level=log_mode.LEVEL_KEY)
+                    self._log_line(note, level=log_mode.LEVEL_KEY)
+                self._select_step_tab(STEP_TAB_BOUNDARY)
+                self._set_status(
+                    f"Подготовлено пригодных лотов: {len(successful)}. "
+                    + ("Перехожу к построению в AutoCAD." if in_queue
+                       else "Проверьте схему перед отрисовкой."),
+                    key=True, to_job_sink=not in_queue,
+                )
+        self._step0_exact_auto_context = None
+        self._step0_exact_auto_fallback_pending = False
+        self._step0_exact_manual_active = False
+        self._step0_auto_stage = None
+        self._step0_auto_identity = None
+        self.step0_auto_button.configure(state="normal")
+        self.step0_stop_button.configure(state="disabled")
+        self._refresh_pdf_selection_ui()
+        self._refresh_parse_actions()
+        self._refresh_stepper()
 
     def _pdf_set_summary_text(self) -> str:
         """Короткий список набора для левой панели: роль, файл, страницы, состояние."""
@@ -12492,11 +12947,22 @@ class SurveyApp(ctk.CTk):
             lines.append(analysis.format_report())
         if failed:
             lines.append("")
-            lines.append(
-                "В AutoCAD уйдёт только полный набор. Откройте «☰ Роли и страницы»: исправьте страницы "
-                "или способ разбора у неразобранных файлов либо уберите их из набора — "
-                "готовые участки заново не запрашиваются."
+            exact_auto_partial = bool(
+                self._step0_exact_auto_partial_draw
+                or (self._step0_auto_stage == "parse" and self._step0_exact_auto_context is not None)
             )
+            if exact_auto_partial:
+                lines.append(
+                    "В «ТОЧНО КАК В РУЧНОМ РЕЖИМЕ» автопоток не ждёт все файлы: в AutoCAD уйдут "
+                    "все уже построенные лоты, а неразобранные останутся отмечены как ошибки. "
+                    "Повторный разбор доступен через «☰ Роли и страницы»."
+                )
+            else:
+                lines.append(
+                    "В AutoCAD уйдёт только полный набор. Откройте «☰ Роли и страницы»: исправьте страницы "
+                    "или способ разбора у неразобранных файлов либо уберите их из набора — "
+                    "готовые участки заново не запрашиваются."
+                )
         return "\n".join(lines)
 
     def _pdf_set_item_by_key(self, key: str) -> PdfSetItem | None:
@@ -14002,6 +14468,10 @@ class SurveyApp(ctk.CTk):
             self._handle_offsets_result(offsets_result, offsets_error)
         elif kind == "done":
             self._finish_busy()
+            if self._step0_exact_auto_fallback_pending:
+                self._step0_exact_auto_fallback_pending = False
+                self._start_step0_exact_old_fallback()
+                return
             pending, self._pending_join_accept = self._pending_join_accept, []
             if pending:
                 self._accept_pdf_set_fixes(pending)
@@ -14015,6 +14485,13 @@ class SurveyApp(ctk.CTk):
         self.clear_neighbors_button.configure(state=state)
         self.load_pdf_button.configure(state=state)
         self.multi_pdf_mode_switch.configure(state=state)
+        manual_mode_busy = bool(
+            busy or getattr(self, "_job_runner_active", False)
+            or getattr(self, "_step0_auto_stage", None)
+        )
+        self.data_manual_mode_check.configure(
+            state="disabled" if manual_mode_busy else "normal"
+        )
         self.multi_cache_restore_button.configure(state=state)
         self.pdf_set_edit_button.configure(state=state)
         self.pdf_set_report_button.configure(
@@ -14611,8 +15088,19 @@ class SurveyApp(ctk.CTk):
             names = ", ".join(path.name for path in sorted(unopened))
             self._set_status(f"Не удалось открыть PDF: {names}. Исправьте выбор файлов перед отрисовкой.", error=True)
             return
+        signature = self._source_signature()
+        if signature is None and self._ready_source_signature is not None:
+            ready_mode = str(self._ready_source_signature[0])
+            if ready_mode != self._current_source_mode():
+                # Переход на пустую вкладку сам по себе не меняет предыдущий ввод.
+                signature = self._source_signature(mode=ready_mode)
+        auto_context = self._auto_dwg_context
+        exact_auto_context = bool(
+            auto_context is not None and len(auto_context) > 3 and auto_context[3] is None
+            and auto_context[2] == signature and not neighbors_only
+        )
         failed_in_set = [item for item in self.pdf_set if item.error or not item.on_scene]
-        if failed_in_set:
+        if failed_in_set and not exact_auto_context:
             names = ", ".join(item.path.name for item in failed_in_set)
             self._set_status(
                 f"Не все файлы набора разобраны: {names}. Откройте «☰ Роли и страницы»: исправьте страницы "
@@ -14620,7 +15108,7 @@ class SurveyApp(ctk.CTk):
                 error=True,
             )
             return
-        if self._pending_neighbor_files:
+        if self._pending_neighbor_files and not exact_auto_context:
             names = ", ".join(path.name for path in sorted(self._pending_neighbor_files))
             self._set_status(
                 f"Не все файлы соседей разобраны: {names}. Разберите их повторно или очистите соседей; "
@@ -14628,12 +15116,6 @@ class SurveyApp(ctk.CTk):
                 error=True,
             )
             return
-        signature = self._source_signature()
-        if signature is None and self._ready_source_signature is not None:
-            ready_mode = str(self._ready_source_signature[0])
-            if ready_mode != self._current_source_mode():
-                # Переход на пустую вкладку сам по себе не меняет предыдущий ввод.
-                signature = self._source_signature(mode=ready_mode)
         if (signature != self._ready_source_signature or self._input_incomplete
             or self._main_analysis_pending or self._neighbor_text_pending):
             self._set_status(
@@ -14689,15 +15171,29 @@ class SurveyApp(ctk.CTk):
         self.progress.start()
         # Черновик для печати — отдельным планом, первым: итоговым результатом остаётся основной участок.
         draw_plans = (self._print_draft_plans() + plans) if not neighbors_only else plans
+        auto_save: tuple[Path, str] | None = None
+        save_notice = ""
+        auto_save_event = False
+        context = self._auto_dwg_context
+        if context is not None and not neighbors_only and len(context) > 3 and context[3] is None:
+            if context[2] == signature:
+                identity, folder = context[0], Path(context[1])
+                auto_save = (folder, str(identity[3]))
+                auto_save_event = True
+            else:
+                self._auto_dwg_context = None
+                save_notice = "Автосохранение DWG пропущено: схема больше не относится к результату автопотока."
+                auto_save_event = True
         self._set_status(
             f"Рисую рассчитанную схему в AutoCAD: {len(plans)} уч."
             + (" Черновик для печати включён." if len(draw_plans) > len(plans) else "")
+            + (" После построения сохраню новый DWG в папке автопотока." if auto_save else "")
             + " Без повторного разбора и запроса к ИИ…"
         )
         origin_override = self._resolve_and_log_scene_origin(draw_plans, cfg, neighbors_only=neighbors_only)
         self._start_background(
             self._draw_scene_worker,
-            args=(draw_plans, cfg, False, None, "", "", None, origin_override),
+            args=(draw_plans, cfg, auto_save_event, auto_save, save_notice, "", None, origin_override),
         )
 
     def _start_draw_multi_scene(self, *, neighbors_only: bool = False) -> None:

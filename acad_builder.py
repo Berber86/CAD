@@ -3644,12 +3644,18 @@ class AcadBuilder:
     @staticmethod
     def _set_style_oblique(style: Any, oblique_deg: float, name: str,
                            warnings: list[str]) -> None:
-        """Задать углу наклона стиля заданное значение; не вышло — предупреждение."""
+        """Задать и прочитать обратно наклон стиля; не вышло — предупреждение."""
+        target = math.radians(float(oblique_deg))
         try:
-            _com_setattr(style, "ObliqueAngle", math.radians(float(oblique_deg)))
+            _com_setattr(style, "ObliqueAngle", target)
+            actual = float(_com_getattr(style, "ObliqueAngle"))
+            if not math.isclose(actual, target, rel_tol=0.0, abs_tol=math.radians(0.05)):
+                raise ValueError(
+                    f"AutoCAD сохранил {math.degrees(actual):.2f}° вместо {oblique_deg:g}°"
+                )
         except Exception as exc:  # noqa: BLE001
             warnings.append(
-                f"не удалось задать угол наклона {oblique_deg:g}° стиля {name}: {exc}")
+                f"не удалось подтвердить угол наклона {oblique_deg:g}° стиля {name}: {exc}")
 
     @staticmethod
     def _find_text_style(styles: Any, name: str) -> Any | None:
@@ -3719,9 +3725,6 @@ class AcadBuilder:
                 return str(resolved or name)
         except Exception as exc:  # noqa: BLE001
             raise AcadDrawError(f"Не удалось получить или создать стиль {name}: {exc}") from exc
-        if oblique_deg is not None:
-            self._set_style_oblique(style, oblique_deg, name, warnings)
-
         configured = False
         font_error = None
         used_font = ""
@@ -3748,6 +3751,9 @@ class AcadBuilder:
             _com_setattr(style, "Width", 1.0)
         except Exception:  # noqa: BLE001
             pass
+        if oblique_deg is not None:
+            # Set after SetFont as font/style assignment may reset style fields.
+            self._set_style_oblique(style, oblique_deg, name, warnings)
         if configured:
             warnings.append(
                 f"Стиль {name} отсутствовал и создан с шрифтом {used_font}; "
@@ -3830,6 +3836,8 @@ class AcadBuilder:
         style: str,
         *,
         strict_style: bool = False,
+        oblique_deg: float | None = None,
+        warnings: list[str] | None = None,
     ) -> Any:
         height = float(item.height if item.height is not None else default_height)
         text = _com_retry(
@@ -3855,6 +3863,29 @@ class AcadBuilder:
             _com_setattr(text, "Alignment", AC_ALIGNMENT_MIDDLE_CENTER)
             _com_setattr(text, "TextAlignmentPoint", _variant_point(item.point))
             _com_setattr(text, "Rotation", item.rotation)
+            if oblique_deg is not None:
+                # Rotation changes the direction of the whole label. ObliqueAngle
+                # independently shears the glyphs, which is the requested 15°.
+                target_oblique = math.radians(float(oblique_deg))
+                try:
+                    _com_setattr(text, "ObliqueAngle", target_oblique)
+                    actual_oblique = float(_com_getattr(text, "ObliqueAngle"))
+                    if not math.isclose(
+                        actual_oblique, target_oblique, rel_tol=0.0,
+                        abs_tol=math.radians(0.05),
+                    ):
+                        raise ValueError(
+                            f"AutoCAD сохранил {math.degrees(actual_oblique):.2f}° "
+                            f"вместо {oblique_deg:g}°"
+                        )
+                except Exception as exc:  # noqa: BLE001 - стиль всё ещё даёт резервный наклон
+                    message = (
+                        f"не удалось подтвердить угол наклона {oblique_deg:g}° "
+                        f"самого текста «{item.text}»: {exc}"
+                    )
+                    if warnings is None:
+                        raise AcadDrawError(message) from exc
+                    warnings.append(message)
         except Exception:  # noqa: BLE001
             if strict_style:
                 try:
@@ -4227,11 +4258,11 @@ class AcadBuilder:
             created = 0
             for item in geo.items:
                 try:
+                    is_street_name = item.kind in {"main-street", "cross-street"}
                     if geo.print_draft:
                         # Две группы надписей черновика: названия улиц (фасадная
                         # и пересекаемая) и всё остальное (румбы, длины, пояснения
                         # сторон, старые названия улиц).
-                        is_street_name = item.kind in {"main-street", "cross-street"}
                         item_layer = draft_street_layer if is_street_name else text_target_layer
                         item_style = draft_street_style if is_street_name else draft_text_style
                     else:
@@ -4243,12 +4274,18 @@ class AcadBuilder:
                                 model_space, item, geo.text_height, item_layer, item_style)
                         except Exception as exc:  # noqa: BLE001
                             warnings.append(f"не удалось выделить исправление улицы «{item.text}»: {exc}")
-                            entity = self._add_text(model_space, item, geo.text_height, item_layer,
-                                                    item_style, strict_style=True)
+                            entity = self._add_text(
+                                model_space, item, geo.text_height, item_layer, item_style,
+                                strict_style=True,
+                                oblique_deg=STREET_TEXT_OBLIQUE_DEG if is_street_name else None,
+                                warnings=warnings,
+                            )
                     else:
                         entity = self._add_text(
                             model_space, item, geo.text_height, item_layer, item_style,
                             strict_style=True,
+                            oblique_deg=STREET_TEXT_OBLIQUE_DEG if is_street_name else None,
+                            warnings=warnings,
                         )
                     if item.kind in {"main-street", "cross-street"}:
                         # Названия улиц — белые явным цветом объекта (заказчик,

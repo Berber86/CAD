@@ -136,7 +136,10 @@ class _ModelSpace:
         return item
 
     def AddText(self, text, point, height):
-        item = _Entity(TextString=text, InsertionPoint=point, Height=height)
+        item = _Entity(
+            TextString=text, InsertionPoint=point, Height=height,
+            Rotation=0.0, ObliqueAngle=0.0,
+        )
         self.texts.append(item)
         return item
 
@@ -744,8 +747,20 @@ def test_street_names_white_oblique15_and_row_lines_cyan(fake_autocad):
     street_texts = [t for t in doc.ModelSpace.texts
                     if getattr(t, "StyleName", "") in ("LETTER", "MtXpl_Times_New_Roma")
                     and any(name in t.TextString for name in ("E. 600TH", "CARLTON"))]
-    assert street_texts
+    expected_street_items = [
+        item
+        for candidate in (plan, draft)
+        for item in candidate.items
+        if item.kind in {"main-street", "cross-street"}
+        and any(name in item.text for name in ("E. 600TH", "CARLTON"))
+    ]
+    assert len(street_texts) == len(expected_street_items) and street_texts
     assert all(t.Color == 7 for t in street_texts)
+    # Проверяем именно свойства созданных TEXT-объектов, не только стиль:
+    # ObliqueAngle скашивает буквы, а Rotation по-прежнему задаёт направление строки.
+    for entity, item in zip(street_texts, expected_street_items):
+        assert math.degrees(entity.ObliqueAngle) == pytest.approx(15.0)
+        assert entity.Rotation == pytest.approx(item.rotation)
     for style_name in ("LETTER", "MtXpl_Times_New_Roma"):
         style = doc.TextStyles.Item(style_name)
         assert math.degrees(style.ObliqueAngle) == pytest.approx(15.0)

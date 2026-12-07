@@ -5724,8 +5724,10 @@ class SurveyApp(ctk.CTk):
             mode_norm = deed_intake.normalize_acris_open_mode(acris_open_mode)
             if mode_norm == "list_img":
                 progress("ACRIS: список — сразу в браузере (режим list_img: BBL → список → клик IMG → Save → OK)")
+            elif mode_norm == "direct":
+                progress("ACRIS: список — прямым запросом или через NYC Open Data; документ открою по прямой ссылке.")
             else:
-                progress("ACRIS: список — прямым запросом сразу по 99 строк; документ открою в читалке браузера (при сбое — запасной клик IMG в списке) и нажму Save → OK")
+                progress("ACRIS: список — прямым запросом; при сбое попробую NYC Open Data, затем поиск BBL в браузере. Документ: читалка или клик IMG → Save → OK.")
         auto_save = None
         if browser_save.available():
             auto_save = browser_save.auto_save_hook(

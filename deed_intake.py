@@ -705,7 +705,7 @@ def _acris_as_clerk_row(row: acris.AcrisRow, index: int) -> rcclerk.DeedRow:
     """
     doc_date = row.doc_date or (row.recorded.date() if row.recorded else None)
     return rcclerk.DeedRow(
-        endorsement_id=row.document_id or row.crfn,
+        endorsement_id=row.document_id or row.crfn or row.reel_pg_file,
         doc_type=row.doc_type,
         doc_date=doc_date,
         index=index,
@@ -810,41 +810,72 @@ def _collect_deeds_acris(
         first_page_html: list[str] = []
         rows: list[acris.AcrisRow] = []
         used_open_data = False
-        try:
-            rows = _fetch_acris_rows(code, block_no, lot_value, fetch_page,
-                                     on_first_page=first_page_html.append)
-        except acris.AcrisBlocked as exc:
-            if open_data_fetch is None:
-                outcome.missing.append(f"{who} (лот {lot_value}): список закрыт страницей отказа ACRIS — {exc}")
-                continue
-            say(f"{who} (лот {lot_value}): прямой список ACRIS закрыт ({exc}) — пробую резерв NYC Open Data…")
+        used_browser_list = False
+        direct_blocked = False
+        list_errors: list[str] = []
+        mode = normalize_acris_open_mode(acris_open_mode)
+
+        def browser_list() -> list[acris.AcrisRow]:
+            import acris_browser
+            check_stop()
+            say(f"{who} (лот {lot_value}): открываю поиск BBL в браузере и читаю список документов…")
+            found = acris_browser.collect_bbl_documents(
+                code, block_no, lot_value, progress=progress, should_stop=should_stop, fail_dir=target_dir)
+            check_stop()
+            return found
+
+        # In explicit list mode the browser really is the first list source.
+        if mode == "list_img":
+            try:
+                rows = browser_list()
+                used_browser_list = bool(rows)
+            except Exception as exc:  # noqa: BLE001
+                check_stop()
+                list_errors.append(f"список в браузере: {exc}")
+                say(f"{who} (лот {lot_value}): список в браузере недоступен — пробую прямой запрос…")
+
+        if not rows:
+            try:
+                rows = _fetch_acris_rows(code, block_no, lot_value, fetch_page,
+                                         on_first_page=first_page_html.append)
+                if not rows:
+                    list_errors.append("нет строк документов: прямой список пуст или не распознан")
+            except Exception as exc:  # noqa: BLE001
+                check_stop()
+                direct_blocked = isinstance(exc, acris.AcrisBlocked)
+                list_errors.append(f"прямой список ACRIS: {exc}")
+                say(f"{who} (лот {lot_value}): прямой список ACRIS закрыт ({exc}) — пробую резерв NYC Open Data…")
+
+        if not rows and open_data_fetch is not None:
             try:
                 rows = list(open_data_fetch(code, block_no, lot_value))
-            except Exception as od_exc:  # noqa: BLE001
-                outcome.missing.append(
-                    f"{who} (лот {lot_value}): список закрыт страницей отказа ACRIS — {exc}; "
-                    f"резерв NYC Open Data тоже не ответил — {od_exc}"
-                )
-                continue
-            if not rows:
-                outcome.missing.append(
-                    f"{who} (лот {lot_value}): список закрыт страницей отказа ACRIS — {exc}; "
-                    "в резерве NYC Open Data записей тоже нет"
-                )
-                continue
-            used_open_data = True
-            say(f"{who} (лот {lot_value}): резерв NYC Open Data вернул строк — {len(rows)} "
-                "(самые свежие записи последних недель там могут ещё отсутствовать)")
-        except Exception as exc:  # noqa: BLE001 - сеть бывает разной
-            outcome.missing.append(f"{who} (лот {lot_value}): список не открылся — {exc}")
-            continue
-        if not rows and not used_open_data:
+                used_open_data = bool(rows)
+                if rows:
+                    say(f"{who} (лот {lot_value}): резерв NYC Open Data вернул строк — {len(rows)} "
+                        "(самые свежие записи последних недель там могут ещё отсутствовать)")
+                else:
+                    list_errors.append("в резерве NYC Open Data записей нет")
+            except Exception as exc:  # noqa: BLE001
+                check_stop()
+                list_errors.append(f"резерв NYC Open Data тоже не ответил — {exc}")
+
+        # The old fallback only applied to an already selected document. When
+        # both list sources fail, perform discovery in the real browser too.
+        if not rows and mode == "auto":
+            try:
+                rows = browser_list()
+                used_browser_list = bool(rows)
+            except Exception as exc:  # noqa: BLE001
+                check_stop()
+                list_errors.append(f"список в браузере: {exc}")
+
+        if not rows:
             snippet = _page_text_snippet(first_page_html[0]) if first_page_html else ""
-            outcome.missing.append(
-                f"{who} (лот {lot_value}): в ACRIS нет строк документов — "
-                f"проверьте block/lot: {acris.search_page_url()}"
-                + (f"; образец страницы: {snippet}" if snippet else "")
-            )
+            detail = "; ".join(list_errors) or "список не открылся"
+            if snippet:
+                detail += f"; образец страницы: {snippet}"
+            heading = "список закрыт страницей отказа ACRIS" if direct_blocked else "список документов не получен"
+            outcome.missing.append(f"{who} (лот {lot_value}): {heading} — {detail}")
             continue
         listed = "; ".join(
             f"{row.doc_type or '?'} {row.doc_date.strftime('%d.%m.%Y') if row.doc_date else 'без даты'}"
@@ -876,7 +907,9 @@ def _collect_deeds_acris(
                 row_meta_by_key[r.document_id] = r
             if r.crfn:
                 row_meta_by_key[r.crfn] = r
-        lot_browser_state = {"opened": False}
+            if r.reel_pg_file:
+                row_meta_by_key[r.reel_pg_file] = r
+        lot_browser_state = {"opened": used_browser_list}
 
         def row_opener(
             clerk_row_arg: rcclerk.DeedRow,
@@ -888,7 +921,7 @@ def _collect_deeds_acris(
 
             endorsement_val = str(clerk_row_arg.endorsement_id or "").strip()
             crfn_val = (acris_row_arg.crfn if acris_row_arg is not None else "") or (
-                "" if _looks_like_acris_doc_id(endorsement_val) else endorsement_val
+                "" if _looks_like_acris_doc_id(endorsement_val) or (acris_row_arg and acris_row_arg.reel_pg_file) else endorsement_val
             )
             doc_type_val = (acris_row_arg.doc_type if acris_row_arg is not None else "") or clerk_row_arg.doc_type
             doc_date_val = (acris_row_arg.doc_date if acris_row_arg is not None else None) or clerk_row_arg.doc_date
@@ -926,7 +959,7 @@ def _collect_deeds_acris(
             downloads_dir=downloads_dir, progress=progress, should_stop=should_stop,
             warmup_url=acris.search_form_url(code, block_no, lot_value),
             row_opener=row_opener, row_meta=row_meta_by_key,
-            open_mode=acris_open_mode,
+            open_mode="list_img" if used_browser_list else acris_open_mode,
             download_wait_sec=pdf_wait_sec,
             fail_dir=target_dir, ui_doctor=ui_doctor,
         )
@@ -942,7 +975,7 @@ def _collect_deeds_acris(
                         time.sleep(0.25)
                 browser_docs_started += 1
             row = by_adapted[id(clerk_row)]
-            if not row.document_id:
+            if not row.document_id and row.crfn and not used_browser_list:
                 try:
                     row.document_id = resolve_id(row.crfn)
                 except Exception as exc:  # noqa: BLE001
@@ -955,6 +988,8 @@ def _collect_deeds_acris(
                 row_meta_by_key[row.document_id] = row
             if row.crfn:
                 row_meta_by_key[row.crfn] = row
+            if row.reel_pg_file:
+                row_meta_by_key[row.reel_pg_file] = row
             acris_clerk_row = _acris_as_clerk_row(row, 0)
             outcome_item = _collect_one(
                 block_no=block_no, lot_value=lot_value, role=role,
@@ -963,9 +998,9 @@ def _collect_deeds_acris(
                 target_dir=target_dir, base_url=acris.BASE_URL,
                 download=lot_download, find_pages=find_pages if search_pages else None,
                 ocr_dpi=ocr_dpi, say=say, missing=outcome.missing,
-                source_url=row.image_url,
+                source_url=row.image_url or acris.search_form_url(code, block_no, lot_value),
                 extra_notes=[
-                    f"ACRIS: CRFN {row.crfn}" if row.crfn else f"ACRIS: doc_id {row.document_id}"
+                    f"ACRIS: CRFN {row.crfn}" if row.crfn else (f"ACRIS: doc_id {row.document_id}" if row.document_id else f"ACRIS: Reel/Pg/File {row.reel_pg_file}")
                 ],
                 on_record_will_report=on_record is not None,
                 display_label=_acris_row_label(row),

@@ -487,6 +487,26 @@ def _search_button_point(rows: Rows) -> Optional[tuple[int, int]]:
     return None
 
 
+def _bbl_form_validation_prompt(rows: Rows) -> str:
+    """Recognize native JavaScript validation alerts on the ACRIS BBL form."""
+    joined = _norm(" ".join(str(row.text or "") for row in rows))
+    for marker, message in (
+        ("pleaseenterlot", "Please enter Lot."),
+        ("pleaseenterblock", "Please enter Block."),
+        ("pleaseselectborough", "Please select Borough."),
+        ("pleaseenterborough", "Please enter Borough."),
+        ("pleaseenterunit", "Please enter Unit."),
+    ):
+        if marker in joined:
+            return message
+    return ""
+
+
+def _has_explicit_search_criteria(rows: Rows) -> bool:
+    """Whether the OCR screen contains ACRIS's current-search-criteria heading."""
+    return _find(rows, "Current Search Criteria") is not None
+
+
 def results_match_bbl(rows: Rows, borough_code: int, block: int, lot: int) -> bool:
     """
     Проверяет, что на экране уже открыта страница результатов ACRIS именно
@@ -544,6 +564,11 @@ def _raise_if_browser_error(rows: Rows) -> None:
                 rate_limited=True,
             )
         raise AcrisBrowserError(f"ACRIS в браузере показал ошибку ({err}).")
+    validation_prompt = _bbl_form_validation_prompt(rows)
+    if validation_prompt:
+        raise AcrisBrowserError(
+            f"форма поиска ACRIS отклонила введённые поля: {validation_prompt}"
+        )
     if _is_acris_blocked_screen(rows):
         raise AcrisBrowserError(
             "ACRIS в браузере показал страницу отказа для автоматических запросов."
@@ -741,21 +766,29 @@ def open_bbl_results(
         sleep(0.4)
         rows = rows_now()
 
-    def fill(label_text: str, value: int, description: str, current, *, max_x_offset: int) -> None:
-        anchor = _find(current, label_text)
-        if anchor is None:
-            raise fail(f"На форме ACRIS не нашёл подпись «{label_text}» ({description}).")
-        bounds = browser_save.window_bounds(handle)
-        if bounds is None:
-            raise fail("Окно браузера изменилось, координаты поля недоступны.")
-        fx, fy = _input_below_label_point(anchor, max_x_offset=max_x_offset)
-        if not click(handle, bounds[0] + fx, bounds[1] + fy):
-            raise fail(f"Не удалось поставить курсор в поле {description} на форме ACRIS.")
-        if not press_ctrl_a() or not type_text(str(value)):
-            raise fail(f"Не удалось ввести {description} в форму ACRIS.")
-
-    fill("Enter Block", int(block), "Block", rows, max_x_offset=45)
-    fill("Enter Lot", int(lot), "Lot", rows, max_x_offset=55)
+    block_label = _find(rows, "Enter Block")
+    lot_label = _find(rows, "Enter Lot")
+    if block_label is None or lot_label is None:
+        missing = "Block" if block_label is None else "Lot"
+        raise fail(f"На форме ACRIS не нашёл подпись поля {missing}.")
+    bounds = browser_save.window_bounds(handle)
+    if bounds is None:
+        raise fail("Окно браузера изменилось, координаты поля Block недоступны.")
+    fx, fy = _input_below_label_point(block_label, max_x_offset=45)
+    if not click(handle, bounds[0] + fx, bounds[1] + fy):
+        raise fail("Не удалось поставить курсор в поле Block на форме ACRIS.")
+    if not press_ctrl_a() or not type_text(str(int(block))):
+        raise fail("Не удалось ввести Block в форму ACRIS.")
+    # В HTML ACRIS поля идут последовательно: Borough → Block → Lot → Unit.
+    # Tab из Block надёжнее второй координатной цели: OCR иногда склеивает
+    # длинную подпись Lot с пояснением, а пропущенный клик оставлял фокус в
+    # Block и затирал его номером Lot (живой сбой: блок стал «73», Lot пуст).
+    sleep(0.1)
+    if not press_key(browser_save.VK_TAB):
+        raise fail("Не удалось перейти из поля Block в поле Lot клавишей Tab.")
+    sleep(0.1)
+    if not press_ctrl_a() or not type_text(str(int(lot))):
+        raise fail("Не удалось ввести Lot в форму ACRIS.")
     search_pt = _search_button_point(rows)
     if search_pt is None:
         raise fail("На форме ACRIS не нашёл кнопку Search.")
@@ -870,9 +903,18 @@ def open_document_image(
             progress(message)
 
     class _StepFailed(Exception):
-        def __init__(self, message: str, *, rate_limited: bool = False):
+        def __init__(
+            self,
+            message: str,
+            *,
+            rate_limited: bool = False,
+            form_validation: str = "",
+            bbl_mismatch: bool = False,
+        ):
             super().__init__(message)
             self.rate_limited = bool(rate_limited)
+            self.form_validation = str(form_validation or "")
+            self.bbl_mismatch = bool(bbl_mismatch)
 
     def check_stop() -> None:
         if should_stop is not None and should_stop():
@@ -920,6 +962,12 @@ def open_document_image(
                     rate_limited=True,
                 )
             raise _StepFailed(f"ACRIS в браузере показал ошибку ({err}).")
+        validation_prompt = _bbl_form_validation_prompt(rows)
+        if validation_prompt:
+            raise _StepFailed(
+                f"форма поиска ACRIS отклонила введённые поля: {validation_prompt}",
+                form_validation=validation_prompt,
+            )
         if _is_acris_blocked_screen(rows):
             raise _StepFailed("ACRIS в браузере показал страницу отказа для автоматических запросов.")
 
@@ -1157,7 +1205,7 @@ def open_document_image(
                     return reused
         return None
 
-    def run_steps(*, open_new_tab: bool = True) -> None:
+    def run_steps(*, open_new_tab: bool = True, retry_form: bool = False) -> None:
         reused_rows = try_reuse_current_results() if open_new_tab else None
         if reused_rows is not None:
             check_rows_errors(reused_rows)
@@ -1236,21 +1284,30 @@ def open_document_image(
             sleep(0.4)
             rows = rows_now()
 
-        def fill(label_text: str, value: int, description: str, current, *, max_x_offset: int) -> None:
-            anchor = _find(current, label_text)
-            if anchor is None:
-                raise _StepFailed(f"На форме ACRIS не нашёл подпись «{label_text}» ({description}).")
-            bounds = browser_save.window_bounds(handle)
-            if bounds is None:
-                raise _StepFailed("Окно браузера изменилось, координаты поля недоступны.")
-            fx, fy = _input_below_label_point(anchor, max_x_offset=max_x_offset)
-            if not click(handle, bounds[0] + fx, bounds[1] + fy):
-                raise _StepFailed(f"Не удалось поставить курсор в поле {description} на форме ACRIS.")
-            if not press_ctrl_a() or not type_text(str(value)):
-                raise _StepFailed(f"Не удалось ввести {description} в форму ACRIS.")
-
-        fill("Enter Block", int(block), "Block", rows, max_x_offset=45)
-        fill("Enter Lot", int(lot), "Lot", rows, max_x_offset=55)
+        block_label = _find(rows, "Enter Block")
+        lot_label = _find(rows, "Enter Lot")
+        if block_label is None or lot_label is None:
+            missing = "Block" if block_label is None else "Lot"
+            raise _StepFailed(f"На форме ACRIS не нашёл подпись поля {missing}.")
+        bounds = browser_save.window_bounds(handle)
+        if bounds is None:
+            raise _StepFailed("Окно браузера изменилось, координаты поля Block недоступны.")
+        fx, fy = _input_below_label_point(block_label, max_x_offset=45)
+        if not click(handle, bounds[0] + fx, bounds[1] + fy):
+            raise _StepFailed("Не удалось поставить курсор в поле Block на форме ACRIS.")
+        if not press_ctrl_a() or not type_text(str(int(block))):
+            raise _StepFailed("Не удалось ввести Block в форму ACRIS.")
+        # ACRIS fields follow the DOM order Borough → Block → Lot → Unit.
+        # Tab is safer than a second OCR-derived click: if a long OCR label
+        # makes the Lot coordinate miss, the previous code kept focus in Block
+        # and replaced its number with Lot (live failure: Block became 73,
+        # while the form raised "Please enter Lot.").
+        sleep(0.1)
+        if not press_key(browser_save.VK_TAB):
+            raise _StepFailed("Не удалось перейти из поля Block в поле Lot клавишей Tab.")
+        sleep(0.1)
+        if not press_ctrl_a() or not type_text(str(int(lot))):
+            raise _StepFailed("Не удалось ввести Lot в форму ACRIS.")
         search_pt = _search_button_point(rows)
         if search_pt is None:
             raise _StepFailed("На форме ACRIS не нашёл кнопку Search.")
@@ -1258,12 +1315,49 @@ def open_document_image(
         if bounds is None or not click(handle, bounds[0] + search_pt[0], bounds[1] + search_pt[1]):
             raise _StepFailed("Не удалось нажать кнопку Search на форме ACRIS.")
         say(f"ищу в ACRIS блок {block}, лот {lot} и {doc_label}…")
-        rows = wait_rows(
-            lambda r: match_in(r) is not None or _results_screen_ready(r),
-            results_wait_sec,
-        )
+        try:
+            rows = wait_rows(
+                lambda r: match_in(r) is not None or _results_screen_ready(r),
+                results_wait_sec,
+            )
+        except _StepFailed as wait_exc:
+            if not wait_exc.form_validation or retry_form:
+                raise
+            say(
+                f"ACRIS отклонил BBL-форму ({wait_exc.form_validation}); "
+                "закрываю сообщение и один раз повторяю ввод Lot через Tab из Block…"
+            )
+            if not press_key(browser_save.VK_RETURN):
+                raise _StepFailed(
+                    f"Не удалось закрыть сообщение ACRIS после ошибки формы: {wait_exc.form_validation}",
+                    form_validation=wait_exc.form_validation,
+                ) from wait_exc
+            sleep(0.2)
+            form_rows = wait_rows(
+                lambda r: _find(r, "Enter Block") is not None and _find(r, "Enter Lot") is not None,
+                min(float(form_wait_sec), 8.0),
+            )
+            if form_rows is None:
+                raise _StepFailed(
+                    f"После сообщения «{wait_exc.form_validation}» форма ACRIS не вернулась для повтора.",
+                    form_validation=wait_exc.form_validation,
+                ) from wait_exc
+            return run_steps(open_new_tab=False, retry_form=True)
         if rows is None:
             raise _StepFailed(f"Строка документа {doc_label} не появилась в результатах ACRIS.")
+        if _has_explicit_search_criteria(rows) and not results_match_bbl(
+            rows, borough_code, block, lot,
+        ):
+            criteria_text = " ".join(str(item.text or "") for item in rows if "criteria" in str(item.text or "").lower())
+            message = (
+                f"ACRIS показал результаты не для запрошенного BBL "
+                f"(ожидалось borough={borough_code}, block={block}, lot={lot}; "
+                f"экран: {criteria_text or 'текущие параметры не распознаны'})."
+            )
+            if not retry_form:
+                say("параметры результатов ACRIS не совпали с заданием; повторяю BBL-поиск в новой вкладке один раз…")
+                return run_steps(open_new_tab=True, retry_form=True)
+            raise _StepFailed(message, bbl_mismatch=True)
         if _find(rows, "No Records") is not None and match_in(rows) is None:
             raise _StepFailed(f"ACRIS в браузере не нашёл документов по блоку {block}, лоту {lot}.")
         found_rows, target_row, band = find_target_across_results(rows)
@@ -1276,6 +1370,11 @@ def open_document_image(
     except _StepFailed as step_exc:
         if step_exc.rate_limited:
             raise fail(str(step_exc), rate_limited=True) from step_exc
+        # These are explicit form-integrity failures, not ambiguous UI misses.
+        # Do not let the AI doctor click through a wrong BBL or repeat a native
+        # JavaScript alert after the one guarded retry above.
+        if step_exc.form_validation or step_exc.bbl_mismatch:
+            raise fail(str(step_exc)) from step_exc
         if ui_doctor is not None:
             def verify_acris():
                 cur = rows_now()

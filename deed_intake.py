@@ -438,6 +438,22 @@ def _row_label(row: rcclerk.DeedRow) -> str:
     return f"{kind}{site_word} №{row.endorsement_id} от {when}"
 
 
+def _acris_row_label(row: acris.AcrisRow) -> str:
+    """ACRIS log label that distinguishes the public CRFN from image document_id."""
+    kind = row.kind if row.kind != rcclerk.KIND_OTHER else "документ"
+    site_word = f" ({row.doc_type})" if row.doc_type and row.doc_type.upper() != kind else ""
+    ids = []
+    if row.crfn:
+        ids.append(f"CRFN {row.crfn}")
+    if row.document_id and row.document_id != row.crfn:
+        ids.append(f"document_id {row.document_id}")
+    if not ids:
+        ids.append("ID неизвестен")
+    doc_date = row.doc_date or (row.recorded.date() if row.recorded else None)
+    when = doc_date.isoformat() if doc_date else "без даты"
+    return f"{kind}{site_word} {'; '.join(ids)} от {when}"
+
+
 def is_richmond_borough(value: object) -> bool:
     """Only explicit Staten Island/Richmond County identifies this clerk site."""
     import re
@@ -939,9 +955,10 @@ def _collect_deeds_acris(
                 row_meta_by_key[row.document_id] = row
             if row.crfn:
                 row_meta_by_key[row.crfn] = row
+            acris_clerk_row = _acris_as_clerk_row(row, 0)
             outcome_item = _collect_one(
                 block_no=block_no, lot_value=lot_value, role=role,
-                row=_acris_as_clerk_row(row, 0), tag=tag,
+                row=acris_clerk_row, tag=tag,
                 borough=borough, identity=(identity_by_lot or {}).get(str(lot_value)),
                 target_dir=target_dir, base_url=acris.BASE_URL,
                 download=lot_download, find_pages=find_pages if search_pages else None,
@@ -951,6 +968,7 @@ def _collect_deeds_acris(
                     f"ACRIS: CRFN {row.crfn}" if row.crfn else f"ACRIS: doc_id {row.document_id}"
                 ],
                 on_record_will_report=on_record is not None,
+                display_label=_acris_row_label(row),
             )
             if outcome_item is not None:
                 outcome.records.append(outcome_item)
@@ -1007,10 +1025,11 @@ def _collect_one(
     source_url: str = "",
     extra_notes: Iterable[str] = (),
     on_record_will_report: bool = False,
+    display_label: str | None = None,
 ) -> deed_store.StoredDeed | None:
     """Один документ: скачать → найти описание → обрезать → положить с паспортом."""
     name = Path(rcclerk.document_file_name(role, lot_value, tag)).stem
-    say(f"  {name}: качаю {_row_label(row)}")
+    say(f"  {name}: качаю {display_label or _row_label(row)}")
     with tempfile.TemporaryDirectory(prefix="deed_intake_") as tmp:
         raw = Path(tmp) / f"{name}.pdf"
         try:
@@ -1019,12 +1038,15 @@ def _collect_one(
             raise IntakeCancelled(str(exc) or "сбор описаний остановлен") from exc
         except (rcclerk.CloudflareBlocked, rcclerk.ManualStepNeeded) as exc:
             missing.append(f"{name}: нужен ручной шаг — {exc}")
+            say(f"  {name}: пропускаю только этот документ и продолжаю сбор остальных — {exc}")
             return None
         except rcclerk.RcclerkError as exc:
             missing.append(f"{name}: не скачался — {exc}")
+            say(f"  {name}: не скачался; продолжаю сбор остальных документов — {exc}")
             return None
         except Exception as exc:  # noqa: BLE001
             missing.append(f"{name}: не скачался — {exc}")
+            say(f"  {name}: не скачался; продолжаю сбор остальных документов — {exc}")
             return None
         saved, rung = (result if isinstance(result, tuple) else (result, "direct"))
         saved = Path(saved)

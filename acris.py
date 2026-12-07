@@ -256,7 +256,7 @@ def _fetch_open_data_json(
                 payload = response.read()
             break
         except urllib.error.HTTPError as exc:
-            if exc.code in (429, 502, 503, 504) and attempt < 2:
+            if exc.code in (429, 500, 502, 503, 504) and attempt < 2:
                 time.sleep(1.5 * (attempt + 1))
                 continue
             raise AcrisError(f"NYC Open Data ответил {exc.code} вместо данных {source_label}") from exc

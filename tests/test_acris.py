@@ -379,6 +379,32 @@ def test_open_data_retries_once_on_transient_503(monkeypatch):
     assert [r.document_id for r in rows] == ["2020022600961001"]
 
 
+def test_open_data_retries_transient_500_before_succeeding(monkeypatch):
+    import json
+    import urllib.error
+
+    monkeypatch.setattr("time.sleep", lambda _sec: None)
+    calls = {"n": 0}
+
+    def opener(request, timeout=0):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise urllib.error.HTTPError(request.full_url, 500, "Internal Server Error", {}, None)
+        if "8h5j-fqxa" in request.full_url:
+            return _FakeResponse(json.dumps([{"document_id": "2020022600961001"}]).encode("utf-8"))
+        return _FakeResponse(json.dumps([{
+            "document_id": "2020022600961001",
+            "crfn": "2020000099999",
+            "doc_type": "DEED",
+            "document_date": "2020-02-26T00:00:00.000",
+            "recorded_datetime": "2020-03-01T10:00:00.000",
+        }]).encode("utf-8"))
+
+    rows = acris.fetch_open_data_rows("Brooklyn", 8799, 130, opener=opener)
+    assert calls["n"] == 3
+    assert [r.document_id for r in rows] == ["2020022600961001"]
+
+
 def test_open_data_retries_twice_on_transient_503_before_succeeding(monkeypatch):
     import json
     import urllib.error
@@ -497,6 +523,3 @@ def test_fetch_results_httpx_retries_transient_405_with_sticky_cookie_and_fresh_
         )
     assert posts_429["n"] == 1
     assert delays_429 == []
-
-
-

@@ -6391,6 +6391,65 @@ def test_job_queue_failed_autoflow_marks_error_writes_log_and_moves_on(gui, tmp_
     assert app._job_runner_active is False
 
 
+def test_job_queue_records_zero_pdf_as_error_and_starts_next_task(gui, tmp_path):
+    import deed_intake
+
+    app = gui.SurveyApp()
+    folders = []
+    for name in ("1001#10 FIRST ST", "1002#20 SECOND ST"):
+        folder = tmp_path / name
+        folder.mkdir()
+        folders.append(folder)
+    app._data_add_folders(folders)
+    app._preflight_autocad = lambda **_kwargs: ""
+    scheduled = []
+    app.after = lambda delay, callback, *args: scheduled.append((delay, callback, args))
+    started = []
+    deliver_zero_pdf_outcome = []
+
+    def start_auto():
+        task = app._job_tasks[app._job_current]
+        started.append(task["path"].name)
+        if len(started) == 1:
+            identity = (app.step0_address_var.get(), "Brooklyn", "1", "1")
+            app.step0_borough_var.set(identity[1])
+            app.step0_block_var.set(identity[2])
+            app.step0_lot_var.set(identity[3])
+            app._step0_auto_identity = identity
+            app._step0_auto_stage = "intake"
+            outcome = deed_intake.IntakeOutcome(
+                folder=task["path"] / "data",
+                missing=["наш участок и соседи не собраны: ACRIS недоступен"],
+            )
+            deliver_zero_pdf_outcome.append(
+                lambda: app._auto_submit_step0_outcome(outcome)
+            )
+        else:
+            app._step0_auto_stage = "portal"
+
+    app._start_step0_auto = start_auto
+    app._start_job_queue()
+    assert app._job_tasks[0]["status"] == "выполняется"
+    deliver_zero_pdf_outcome[0]()
+    app._job_queue_tick()
+
+    assert app._job_tasks[0]["status"] == "ошибка"
+    assert app._job_runner_active is True
+    assert app._job_stop_requested is False
+    assert "Остальные задания очереди продолжатся" in "\n".join(
+        text for _level, text in app._step0_lines
+    )
+
+    app._job_advance()
+    assert started == ["1001#10 FIRST ST", "1002#20 SECOND ST"]
+    assert app._job_tasks[1]["status"] == "выполняется"
+    assert app._job_runner_active is True
+
+    app._job_succeed_task("тестовый DWG")
+    app._job_advance()
+    assert app._job_runner_active is False
+
+
 def test_job_queue_draw_phase_saves_dwg_and_closes_document(gui, tmp_path):
     # Полный проход задания: автопоток (заглушка) -> новый документ AutoCAD ->
     # отрисовка (заглушка пишет DWG в data) -> документ закрыт, задание готово.

@@ -1102,6 +1102,51 @@ class DrawPlan:
         return polygon_centroid(self.vertices)
 
 
+def with_extraction_labels(plans: Sequence[DrawPlan]) -> list[DrawPlan]:
+    """Copy plans and position one provenance line per lot under the whole scene."""
+    if not plans:
+        return []
+    drawable = [p for p in plans if not p.print_draft]
+    if not drawable:
+        return list(plans)
+    points = [point for p in drawable for line in (*p.lines, *p.boundary_lines)
+              for point in (line.start, line.end)]
+    points.extend(point for p in drawable for point in p.vertices)
+    for p in drawable:
+        for item in p.items:
+            height = float(item.height or p.text_height)
+            width = estimate_text_width(item.text, height, {})
+            radius = math.hypot(width, height) / 2
+            points.extend(((item.point[0] - radius, item.point[1] - radius),
+                           (item.point[0] + radius, item.point[1] + radius)))
+        for arc in p.arcs:
+            points.extend(((arc.center[0] - arc.radius, arc.center[1] - arc.radius),
+                           (arc.center[0] + arc.radius, arc.center[1] + arc.radius)))
+    if not points:
+        return list(plans)
+    x = (min(p[0] for p in points) + max(p[0] for p in points)) / 2
+    y = min(p[1] for p in points)
+    height = max(p.text_height for p in drawable)
+    result = []
+    index = 0
+    for plan in plans:
+        if plan.print_draft:
+            result.append(plan)
+            continue
+        desc = plan.description
+        sources = getattr(desc, "_extraction_sources", ())
+        origin = ", ".join(f"{provider} / {model}" for provider, model in sources if provider and model)
+        origin = origin or getattr(desc, "_extraction_method", "") or "источник неизвестен"
+        label = f"{lot_identity.lot_label(desc)}: {origin}"
+        item = TextItem(label, (x, y - (index + 2) * height * 1.5), 0.0,
+                        kind="extraction-source", height=height)
+        copied = dc_replace(plan, items=[*plan.items, item])
+        copied._extraction_labels_prepared = True
+        result.append(copied)
+        index += 1
+    return result
+
+
 def translate_plan(plan: DrawPlan, dx: float, dy: float) -> DrawPlan:
     """Жёсткий сдвиг всего плана на (dx, dy): контур, подписи, линии, дуги. Форма не меняется."""
     if abs(dx) < 1e-12 and abs(dy) < 1e-12:

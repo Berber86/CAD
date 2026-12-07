@@ -979,6 +979,20 @@ class SurveyApp(ctk.CTk):
         self.pass3_provider_label_var = ctk.StringVar(value=self._pid_to_label[p3_pid])
         self.pass3_model_var = ctk.StringVar(value=p3_model or self._provider_models[p3_pid][0])
 
+        # Два независимых резерва: обычный Шаг 1 и многоконтурный автопоток.
+        self.reserve_vars = {}
+        for mode in ("step1", "auto"):
+            saved = (self.config_data.get("api", {}).get("reserves") or {}).get(mode) or {}
+            pid = str(saved.get("provider") or self.provider_ids[0])
+            if pid not in self._pid_to_label:
+                pid = self.provider_ids[0]
+            model = str(saved.get("model") or self._selected_models[pid])
+            self.reserve_vars[mode] = {
+                "enabled": ctk.BooleanVar(value=bool(saved.get("enabled", False))),
+                "provider": ctk.StringVar(value=self._pid_to_label[pid]),
+                "model": ctk.StringVar(value=model),
+            }
+
         self.pending_conflict: dict[str, Any] | None = None
         self.conflict_window: Any | None = None
         self._last_consensus_label: str | None = None
@@ -2085,6 +2099,26 @@ class SurveyApp(ctk.CTk):
             command=lambda val: self._on_reasoning_changed(3, val),
         )
         self.pass3_reasoning_switch.grid(row=4, column=0, sticky="ew", padx=10, pady=(2, 9))
+
+        for row, mode, title in ((5, "step1", "Резерв Шага 1"), (6, "auto", "Резерв автопотока")):
+            card = _slot_card(row, title, "500 с", THEME["sky"])
+            values = self.reserve_vars[mode]
+            ctk.CTkCheckBox(card, text="Включить", variable=values["enabled"],
+                            command=self._persist_ai_preferences).grid(row=1, column=0, sticky="w", padx=10, pady=4)
+            pid = self._label_to_pid.get(values["provider"].get(), self.provider_ids[0])
+            combo = ctk.CTkComboBox(card, values=self._provider_models[pid], variable=values["model"],
+                                    command=lambda _v: self._persist_ai_preferences())
+            def change_reserve_provider(label, *, vals=values, box=combo):
+                provider_id = self._label_to_pid.get(label, self.provider_ids[0])
+                models = self._provider_models[provider_id]
+                box.configure(values=models)
+                vals["model"].set(self._selected_models[provider_id])
+                self._persist_ai_preferences()
+            ctk.CTkSegmentedButton(card, values=self.provider_labels, variable=values["provider"],
+                                   command=change_reserve_provider).grid(row=2, column=0, sticky="ew", padx=10, pady=4)
+            combo.grid(row=3, column=0, sticky="ew", padx=10, pady=(4, 9))
+            combo.bind("<FocusOut>", lambda _event: self._persist_ai_preferences(), add="+")
+            combo.bind("<Return>", lambda _event: self._persist_ai_preferences(), add="+")
 
         # 3. Левая колонка «1 Источник»: шапка панели + вкладки Текст / PDF / Фото
         workspace = self.left_panel
@@ -5629,7 +5663,7 @@ class SurveyApp(ctk.CTk):
                                                 key_secret=secret2)
                     except Exception:  # noqa: BLE001 - страховка необязательна
                         hedge = None
-                with open_runtime_callbacks(target, cfg2, hedge_target=hedge,
+                with open_runtime_callbacks(target, cfg2, hedge_target=hedge, key_secret=secret2,
                                             progress=stream_progress) as (send, choose):
                     batch = run_batch_streaming(
                         stream_jobs(), cfg2, target=target, search_api_key=router_key,
@@ -8675,6 +8709,8 @@ class SurveyApp(ctk.CTk):
                 "pass3_provider": pass3_pid,
                 "pass3_model": pass3_model,
             }
+            if getattr(self, "reserve_vars", None):
+                api["reserves"] = self._reserve_settings()
             save_config(cfg)
             self.config_data = cfg
             return True
@@ -8686,6 +8722,16 @@ class SurveyApp(ctk.CTk):
                     warn=True,
                 )
             return False
+
+    def _reserve_settings(self) -> dict[str, dict[str, Any]]:
+        result = {}
+        for mode, values in getattr(self, "reserve_vars", {}).items():
+            result[mode] = {
+                "enabled": bool(values["enabled"].get()),
+                "provider": self._label_to_pid.get(values["provider"].get(), self.provider_ids[0]),
+                "model": str(values["model"].get()).strip(),
+            }
+        return result
 
     def _on_pass_model_selected(self, slot: int, chosen_model: str) -> None:
         value = str(chosen_model or "").strip()
@@ -10970,6 +11016,7 @@ class SurveyApp(ctk.CTk):
         """Мгновенно обновляет правую схему при выборе встроенного примера."""
         try:
             desc, warns = parse_with_regex(sample_text)
+            desc._extraction_method = "локальный разбор"
             plan = AcadBuilder(self.config_data).plan(
                 desc,
                 scale=self._current_scale(),
@@ -11702,7 +11749,7 @@ class SurveyApp(ctk.CTk):
             batch_kw: dict[str, Any] = {}
             if skip_failed and "skip_failed" in inspect.signature(run_batch).parameters:
                 batch_kw["skip_failed"] = skip_failed
-            with open_runtime_callbacks(target, cfg, hedge_target=hedge,
+            with open_runtime_callbacks(target, cfg, hedge_target=hedge, key_secret=secret,
                                         progress=lambda text: post("multi_progress", text)) as (send, choose):
                 batch = run_batch(jobs, cfg, target=target, search_api_key=router_key,
                                   search_base_url=router.base_url, send=send, choose=choose,
@@ -13514,6 +13561,9 @@ class SurveyApp(ctk.CTk):
             "pass3_model": p3_model,
         }
 
+        if getattr(self, "reserve_vars", None):
+            cfg["api"]["reserves"] = self._reserve_settings()
+
         explicit_key = clean_provider_key(active_pid, self.provider_key_vars[active_pid].get())
         return cfg, active_pid, active_model, (explicit_key or None), key_secret
 
@@ -14011,7 +14061,19 @@ class SurveyApp(ctk.CTk):
         with self._draw_lock:
             if not self._worker_is_current():
                 return None
-            return builder.draw_plan(plan)
+            source_label = getattr(plan, "_extraction_label_item", None)
+            if source_label is None and not plan.print_draft:
+                from acad_builder import with_extraction_labels
+                annotated = with_extraction_labels([plan])[0]
+                if annotated is not plan:
+                    source_label = annotated.items[-1]
+            if source_label is not None:
+                plan.items.append(source_label)
+            try:
+                return builder.draw_plan(plan)
+            finally:
+                if source_label is not None:
+                    plan.items.remove(source_label)
 
     def _start_ui_freeze_watchdog(self) -> None:
         """Фоновый сторожок: при замирании главного потока Tkinter (> 5 с) пишет стек в ~/tsai_freeze.log."""
@@ -14646,6 +14708,7 @@ class SurveyApp(ctk.CTk):
             if len(raw_txt) >= 20:
                 try:
                     desc_quick, warns_quick = parse_with_regex(raw_txt)
+                    desc_quick._extraction_method = "локальный разбор"
                     plan_quick = AcadBuilder(self.config_data).plan(
                         desc_quick, scale=self._current_scale(), is_neighbor=False,
                     )
@@ -15391,6 +15454,11 @@ class SurveyApp(ctk.CTk):
                     "Отрисовка возможна только в Windows с запущенным AutoCAD "
                     f"(текущая ОС: {sys.platform})"
                 )
+            from acad_builder import with_extraction_labels
+            labelled = with_extraction_labels([plan for _, plan in plans])
+            for (_, original), annotated in zip(plans, labelled):
+                if annotated is not original:
+                    original._extraction_label_item = annotated.items[-1]
             builder = AcadBuilder(cfg)
             if origin_override is not None:
                 builder._sheet_origin_override = origin_override
@@ -15458,6 +15526,10 @@ class SurveyApp(ctk.CTk):
             error = "; ".join(x for x in (error, str(exc)) if x)
             if auto_save and save_result is None:
                 save_result = ("failed", "не удалось подключиться к документу AutoCAD")
+        finally:
+            for _, plan in plans:
+                if hasattr(plan, "_extraction_label_item"):
+                    delattr(plan, "_extraction_label_item")
         if multi:
             post("multi_scene_drawn", (completed, error, save_result))
         else:

@@ -176,6 +176,8 @@ class Attempt:
     failure_kind: str | None = None
     elapsed_seconds: float | None = None
     issue_detail: str | None = None
+    provider: str = ""
+    model: str = ""
 
 
 @dataclass(frozen=True)
@@ -656,6 +658,12 @@ def parse_pages(
             error = "size_rejected"
             continue
         except Exception as exc:  # never persist provider messages, keys or response bodies
+            from llm_reserve_schedule import ReserveScheduleError
+            if isinstance(exc, ReserveScheduleError):
+                attempts.append(Attempt(tuple(p.number for p in current), (), False, False,
+                                        "request_failed", "reserve_exhausted", round(time.monotonic() - started, 2)))
+                error = "request_failed"
+                break
             elapsed = round(time.monotonic() - started, 2)
             kind = classify_exception(exc)
             emit(progress, f"Разбор: запрос не выполнен ({describe_failure(kind)}), {elapsed:.1f} с.")
@@ -668,7 +676,13 @@ def parse_pages(
             continue
         check(current_job)
         attempt = read_response(response, [p.number for p in current])
-        attempt = replace(attempt, elapsed_seconds=round(time.monotonic() - started, 2))
+        provider = str(getattr(response, "provider", "") or "")
+        model = str(getattr(response, "model", "") or "")
+        if provider and model:
+            for item in attempt.items:
+                item.data._extraction_sources = ((provider, model),)
+        attempt = replace(attempt, elapsed_seconds=round(time.monotonic() - started, 2),
+                          provider=provider, model=model)
         attempts.append(attempt)
         issues = {"invalid_json": "некорректный JSON", "invalid_envelope": "неверная структура ответа",
                   "invalid_item": "повреждено описание", "no_usable_result": "нет пригодных сторон",

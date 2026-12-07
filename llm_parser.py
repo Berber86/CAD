@@ -1659,6 +1659,8 @@ class LegalDescription(BaseModel):
     _source_lot_filename: str | None = PrivateAttr(default=None)
     _source_identity: dict[str, list[dict[str, str]]] = PrivateAttr(default_factory=dict)
     _source_file_sha256: str = PrivateAttr(default="")
+    _extraction_sources: tuple[tuple[str, str], ...] = PrivateAttr(default_factory=tuple)
+    _extraction_method: str = PrivateAttr(default="")
 
     main_street: str = Field(
         description="Улица, на которую выходит фасад участка (fronting ...)"
@@ -3213,6 +3215,40 @@ def _extract_with_llm(
     raise LLMParseError(
         f"не удалось получить корректный JSON от {provider_label} ({model_name}){vision_hint}: {detail}"
     )
+
+
+def _extract_with_step1_reserve(text: str, cfg: dict[str, Any], *, api_key: str | None = None,
+                                provider: str | None = None, model: str | None = None,
+                                progress: Callable[[str], None] | None = None, **kwargs: Any
+                                ) -> tuple[LegalDescription, str, TokenUsage]:
+    """Run a separately validated primary/reserve race for one logical pass."""
+    reserve = (cfg.get("api", {}).get("reserves") or {}).get("step1") or {}
+    if not reserve.get("enabled"):
+        return _extract_with_llm(text, cfg, api_key=api_key, provider=provider,
+                                 model=model, progress=progress, **kwargs)
+    r_provider, r_model = str(reserve.get("provider") or ""), str(reserve.get("model") or "")
+    from llm_reserve_schedule import run_reserve_schedule
+    from description_check import check_description, STATUS_FAILED
+
+    def attempt(pid: str | None, name: str | None, key: str | None):
+        value = _extract_with_llm(text, cfg, api_key=key, provider=pid, model=name,
+                                  progress=progress, **kwargs)
+        # The same geometric repair/check as a pass; a failed check cannot win.
+        checked, _ = _repair_llm_geometry(value[0], from_vision=bool(kwargs.get("image_data_urls")),
+                                           source_text=text, auto_apply_typos=False)
+        if check_description(checked, text).status == STATUS_FAILED:
+            raise LLMParseError("Ответ не прошёл проверку описания")
+        return value
+
+    if progress:
+        progress("Резерв включён: ожидание каждого этапа до 500 с; отправленные запросы могут быть платными.")
+    def reserve_attempt():
+        if r_provider not in PROVIDERS_CATALOG or not r_model:
+            raise LLMParseError("Не настроены провайдер и модель резерва Шага 1")
+        primary_provider = provider or cfg.get("api", {}).get("provider")
+        return attempt(r_provider, r_model, api_key if r_provider == primary_provider else None)
+
+    return run_reserve_schedule(lambda: attempt(provider, model, api_key), reserve_attempt)
 
 
 def _json_object_from_reply(raw: str) -> dict[str, Any]:
@@ -6606,6 +6642,7 @@ def parse_legal_description_full(
         local_attempt = _try_local_parse(combined, not eff_ask_on_doubt)
         if local_attempt is not None and accepted_without_ai(local_attempt.check):
             # Текст сошёлся сам с собой (замыкание, все румбы, числа на месте) — ИИ не нужен.
+            local_attempt.model._extraction_method = "локальный разбор"
             return ParseOutcome(
                 data=local_attempt.model,
                 source="regex",
@@ -6618,7 +6655,7 @@ def parse_legal_description_full(
             )
     if use_llm:
         try:
-            parsed_model, mode, usage = _extract_with_llm(
+            parsed_model, mode, usage = _extract_with_step1_reserve(
                 combined,
                 cfg,
                 api_key=api_key,
@@ -6708,6 +6745,8 @@ def parse_legal_description_full(
                 chosen_source = "regex"
                 warnings.append("ответ ИИ не сходится, взят локальный разбор текста — проверьте")
                 suspicions = []
+            chosen_model._extraction_sources = ((usage.provider, usage.model),) if chosen_source.startswith("llm") else ()
+            chosen_model._extraction_method = "локальный разбор" if chosen_source == "regex" else ""
             warnings = list(chosen_check.warning_lines()) + warnings
             return ParseOutcome(
                 data=chosen_model,
@@ -6751,6 +6790,7 @@ def parse_legal_description_full(
     from description_check import check_description  # noqa: PLC0415
 
     local_check = check_description(parsed_model, combined)
+    parsed_model._extraction_method = "локальный разбор"
     return ParseOutcome(
         data=parsed_model,
         source="llm" if not llm_error and use_llm else "regex",
@@ -7282,6 +7322,8 @@ def run_multipass_consensus(
     # Предварительно проверяем наличие ключей для всех выбранных провайдеров,
     # чтобы выдать понятную ошибку с номером прохода до старта рендера и потоков.
     for pt in pass_targets:
+        if ((cfg_copy.get("api", {}).get("reserves") or {}).get("step1") or {}).get("enabled"):
+            continue  # Let failed primary authorization enter its reserve schedule.
         resolved = resolve_api_target(
             cfg_copy,
             provider=pt.provider,
@@ -7289,7 +7331,7 @@ def run_multipass_consensus(
             api_key=pt.api_key,
             key_secret=key_secret,
         )
-        if not resolved["api_key"]:
+        if not resolved["api_key"] and not ((cfg_copy.get("api", {}).get("reserves") or {}).get("step1") or {}).get("enabled"):
             p_lbl = resolved["provider_label"]
             env_hint = f" (или {resolved['env_key']})" if resolved.get("env_key") else ""
             raise LLMParseError(
@@ -7335,7 +7377,7 @@ def run_multipass_consensus(
             if progress:
                 progress(f"[Проход #{pt.pass_index}] {msg}")
 
-        parsed_model, mode, usage = _extract_with_llm(
+        parsed_model, mode, usage = _extract_with_step1_reserve(
             combined,
             cfg_copy,
             api_key=pt.api_key,
@@ -7359,6 +7401,7 @@ def run_multipass_consensus(
             p_warnings.append(
                 f"Проход #{pt.pass_index}: провайдер не поддержал Structured Outputs ({mode})"
             )
+        parsed_model._extraction_sources = ((usage.provider, usage.model),)
         return ParseOutcome(
             data=parsed_model,
             source="llm-vision" if image_data_urls else "llm",
@@ -7430,8 +7473,10 @@ def run_multipass_consensus(
             warn_line = f"⚠ {susp.reason_ru}"
             if warn_line not in merged_warns:
                 merged_warns.append(warn_line)
+        consensus_data = first.data.model_copy()
+        consensus_data._extraction_sources = tuple((o.provider, o.model) for o in ordered_outcomes)
         selected = ParseOutcome(
-            data=first.data,
+            data=consensus_data,
             source=first.source,
             warnings=merged_warns,
             usage=total_usage,

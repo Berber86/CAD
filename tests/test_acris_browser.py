@@ -116,7 +116,8 @@ def test_browser_fallback_opens_viewer_by_img_click(monkeypatch):
     assert fake.typed == ["6643", "62"]
     # Район выбран клавишами: HOME + 2×Down (Brooklyn — код 3) + Enter.
     assert fake.keys.count(browser_save.VK_DOWN) == 2
-    assert fake.keys[-1] == browser_save.VK_RETURN
+    assert browser_save.VK_RETURN in fake.keys
+    assert fake.keys[-1] == browser_save.VK_TAB
 
 
 def test_browser_fallback_retries_img_click_wider_after_det(monkeypatch):
@@ -503,16 +504,168 @@ def test_form_clicks_below_labels_and_combined_ocr_labels(monkeypatch):
     assert fake.state == "viewer"
     # Borough попал прямо в <select> ниже подписи
     assert fake.clicks[0] == (150, 136)
-    # Block попал под "Enter Block:" (y > 118, x внутри столбца Block 340..440)
+    # Block попал под "Enter Block:" (y > 118, x внутри столбца Block 340..440).
     assert 340 <= fake.clicks[1][0] <= 440 and fake.clicks[1][1] > 118
-    # Lot попал под левый край "Enter Lot:" (а не к концу строки "(Entry of ...)")
-    assert 520 <= fake.clicks[2][0] <= 600 and fake.clicks[2][1] > 118
-    # Search попал в левую половину склейки "Search Clear"
-    assert 80 <= fake.clicks[3][0] <= 145 and 290 <= fake.clicks[3][1] <= 316
+    # Lot больше не адресуется OCR-координатами: из Block переходим Tab.
+    assert browser_save.VK_TAB in fake.keys
+    assert fake.typed[-2:] == ["6643", "62"]
+    # Следующий клик — Search в левой половине склейки "Search Clear".
+    assert 80 <= fake.clicks[2][0] <= 145 and 290 <= fake.clicks[2][1] <= 316
 
     max_rows = _row("Max Rows 10", (880, 90, 1020, 110))
     pt = acris_browser._max_rows_dropdown_point([max_rows], max_rows)
     assert 980 <= pt[0] <= 1020 and pt[1] == 100
+
+
+def test_missing_lot_alert_is_dismissed_then_form_retries_with_tab_focus(monkeypatch):
+    """A missed Lot click must not silently overwrite Block or wait 45 seconds."""
+    fake = FakeBrowser()
+    form_rows = [
+        _row("Select Borough/County:", (80, 100, 260, 118)),
+        _row("Select Borough", (80, 126, 220, 146)),
+        _row("Enter Block:", (340, 100, 440, 118)),
+        _row("Enter Lot: (Entry of 0000 and no unit number indicates all lots)", (520, 100, 960, 118)),
+        _row("Search Clear", (80, 290, 210, 316)),
+    ]
+    form_state = {"focus": "", "block": "", "lot": "", "tab_count": 0, "searches": 0}
+
+    def capture(_handle):
+        if fake.state == "validation":
+            return [
+                *form_rows,
+                _row("Please enter Lot.", (610, 70, 820, 92)),
+                _row("OK", (890, 140, 930, 162)),
+            ]
+        if fake.state == "form":
+            return list(form_rows)
+        if fake.state == "results":
+            return list(RESULTS)
+        if fake.state == "viewer":
+            return list(VIEWER)
+        return []
+
+    def click(_handle, x, y):
+        fake.clicks.append((x, y))
+        if fake.state == "form" and 340 <= x <= 440 and 118 < y < 160:
+            form_state["focus"] = "block"
+        elif fake.state == "form" and 80 <= x <= 145 and 290 <= y <= 316:
+            form_state["searches"] += 1
+            fake.state = "results" if form_state["lot"] else "validation"
+        elif fake.state == "results" and y == RESULTS[1].center[1]:
+            fake.state = "viewer"
+        return True
+
+    def key(vk):
+        fake.keys.append(vk)
+        if fake.state == "validation" and vk == browser_save.VK_RETURN:
+            fake.state = "form"
+        elif fake.state == "form" and vk == browser_save.VK_TAB and form_state["focus"] == "block":
+            form_state["tab_count"] += 1
+            # Simulate the first Tab being lost by a flaky remote desktop session.
+            if form_state["tab_count"] >= 2:
+                form_state["focus"] = "lot"
+        return True
+
+    def type_text(text):
+        fake.typed.append(text)
+        if fake.state == "form" and form_state["focus"] in {"block", "lot"}:
+            form_state[form_state["focus"]] = text
+        return True
+
+    fake.capture = capture
+    fake.click = click
+    fake.key = key
+    fake.type_text = type_text
+    logs: list[str] = []
+    _run(fake, monkeypatch, progress=logs.append)
+
+    assert fake.state == "viewer"
+    assert form_state["searches"] == 2
+    assert form_state["block"] == "6643"
+    assert form_state["lot"] == "62"
+    assert browser_save.VK_RETURN in fake.keys  # closed native "Please enter Lot" alert
+    assert any("один раз повторяю ввод Lot через Tab" in line for line in logs)
+
+
+def test_repeated_bbl_validation_fails_closed_without_ai_doctor(monkeypatch):
+    fake = FakeBrowser()
+    form_rows = [
+        _row("Select Borough/County:", (80, 100, 260, 118)),
+        _row("Select Borough", (80, 126, 220, 146)),
+        _row("Enter Block:", (340, 100, 440, 118)),
+        _row("Enter Lot: (Entry of 0000 and no unit number indicates all lots)", (520, 100, 960, 118)),
+        _row("Search Clear", (80, 290, 210, 316)),
+    ]
+    state = {"focus": "", "searches": 0}
+
+    def capture(_handle):
+        if fake.state == "validation":
+            return [
+                *form_rows,
+                _row("Please enter Lot.", (610, 70, 820, 92)),
+                _row("OK", (890, 140, 930, 162)),
+            ]
+        if fake.state == "form":
+            return list(form_rows)
+        if fake.state == "results":
+            return list(RESULTS)
+        if fake.state == "viewer":
+            return list(VIEWER)
+        return []
+
+    def click(_handle, x, y):
+        fake.clicks.append((x, y))
+        if fake.state == "form" and 340 <= x <= 440 and 118 < y < 160:
+            state["focus"] = "block"
+        elif fake.state == "form" and 80 <= x <= 145 and 290 <= y <= 316:
+            state["searches"] += 1
+            fake.state = "validation"
+        return True
+
+    def key(vk):
+        fake.keys.append(vk)
+        if fake.state == "validation" and vk == browser_save.VK_RETURN:
+            fake.state = "form"
+        # Simulate a broken focus transition: Lot keeps landing in Block, so
+        # the second form submission also triggers the native validation alert.
+        return True
+
+    fake.capture = capture
+    fake.click = click
+    fake.key = key
+    doctor_calls: list[object] = []
+    with pytest.raises(acris_browser.AcrisBrowserError, match="Please enter Lot"):
+        _run(
+            fake,
+            monkeypatch,
+            ui_doctor=lambda **kwargs: doctor_calls.append(kwargs),
+        )
+
+    assert state["searches"] == 2  # bounded retry: no indefinite alert loop
+    assert fake.state == "validation"
+    assert fake._img_clicks == 0
+    assert doctor_calls == []
+
+
+def test_explicit_wrong_bbl_criteria_is_retried_then_fails_closed(monkeypatch):
+    fake = FakeBrowser()
+    wrong_results = [
+        _row("Search Results By Parcel Identifier", (30, 50, 520, 76)),
+        _row("Current Search Criteria: Borough: BROOKLYN Block: 73 Lot: 0", (30, 82, 740, 102)),
+        _row(CRFN, (150, 200, 320, 222)),
+        _row("MORTGAGE", (700, 200, 800, 222)),
+    ]
+    fake.capture = lambda _h: (
+        list(FORM) if fake.state == "form"
+        else list(wrong_results) if fake.state == "results"
+        else list(VIEWER) if fake.state == "viewer"
+        else []
+    )
+    doctor_calls: list[object] = []
+    with pytest.raises(acris_browser.AcrisBrowserError, match="не для запрошенного BBL"):
+        _run(fake, monkeypatch, ui_doctor=lambda **kwargs: doctor_calls.append(kwargs))
+    assert doctor_calls == []  # Never ask the agent to click a row from the wrong parcel.
+    assert fake._img_clicks == 0
 
 
 def test_cached_img_column_survives_page_down_scroll_without_header(monkeypatch):

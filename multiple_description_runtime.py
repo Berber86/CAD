@@ -454,8 +454,10 @@ def _process_batch_file(job: FileJob, index: int, total: int | None, cfg: Mappin
         if not current():
             raise _BatchCancelled
         try:
-            outcome = lp.ParseOutcome(data=item.data, source='llm:multi', provider=target.provider,
-                                      model=target.model)
+            actual = item.data._extraction_sources
+            outcome = lp.ParseOutcome(data=item.data, source='llm:multi',
+                                      provider=actual[0][0] if actual else '',
+                                      model=actual[0][1] if actual else '')
             item.data._source_identity = file_metadata.record_outcome(
                 job.path, outcome, expected_digest=result.search['pdf_sha256'])
         except (OSError, ValueError):
@@ -631,6 +633,49 @@ def _make_callbacks(target: ResolvedTarget, cfg: Mapping[str, Any], client: Any,
     return send, choose
 
 
+class _TaggedResponse(str):
+    def __new__(cls, text: str, provider: str, model: str):
+        value = super().__new__(cls, text)
+        value.provider, value.model = provider, model
+        return value
+
+
+def _reserve_callbacks(target: ResolvedTarget, cfg: Mapping[str, Any], primary: Callable[..., str],
+                       reserve_target: ResolvedTarget | None, reserve_client: Any,
+                       reserve_error: Exception | None = None):
+    """Validate each complete response before it can win the race."""
+    from llm_reserve_schedule import run_reserve_schedule
+    from multiple_description_parse import read_response
+    api = cfg.get('api') or {}
+    temp = api.get('temperature', 0.0)
+    fallback = None
+    if reserve_target is not None:
+        effort = lp.resolve_reasoning_effort(cfg, provider=reserve_target.provider, model=reserve_target.model)
+        fallback = transport.make_sender(reserve_client, reserve_target.model, effort,
+                                         temperature=float(temp) if temp is not None else 0.0,
+                                         use_json_schema=True)
+
+    if reserve_error is not None:
+        def fallback(_pages, _context):
+            raise reserve_error
+
+    def send(pages, context):
+        def attempt(fn, selected):
+            response = fn(pages, context)
+            tagged = _TaggedResponse(response, selected.provider, selected.model)
+            if fallback is not None and not read_response(tagged, [p.number for p in pages]).valid_response:
+                raise ValueError('invalid extraction response')
+            return tagged
+        if fallback is None:
+            return attempt(primary, target)
+        def reserve_attempt():
+            if reserve_error is not None:
+                raise reserve_error
+            return attempt(fallback, reserve_target)
+        return run_reserve_schedule(lambda: attempt(primary, target), reserve_attempt)
+    return send
+
+
 def make_runtime_callbacks(target: ResolvedTarget, cfg: Mapping[str, Any], *,
                            hedge_target: ResolvedTarget | None = None,
                            progress: Callable[[str], None] | None = None,
@@ -650,7 +695,7 @@ def make_runtime_callbacks(target: ResolvedTarget, cfg: Mapping[str, Any], *,
 
 @contextmanager
 def open_runtime_callbacks(target: ResolvedTarget, cfg: Mapping[str, Any], *,
-                           hedge_target: ResolvedTarget | None = None,
+                           hedge_target: ResolvedTarget | None = None, key_secret: str = "",
                            progress: Callable[[str], None] | None = None,
                            hedge_delay_sec: float = HEDGE_DELAY_SEC):
     """Own the transport client for one job and close it even on cancellation."""
@@ -665,9 +710,27 @@ def open_runtime_callbacks(target: ResolvedTarget, cfg: Mapping[str, Any], *,
             clients.append(hedge_client)
         except Exception:  # noqa: BLE001 - страховка необязательна
             hedge_client = None
+    reserve_cfg = (api.get('reserves') or {}).get('auto') or {}
     try:
-        yield _make_callbacks(target, cfg, clients[0], hedge_target, hedge_client,
-                              progress, hedge_delay_sec)
+        reserve_target = None
+        reserve_client = None
+        reserve_error = None
+        if reserve_cfg.get('enabled'):
+            try:
+                reserve_target = provider_target(cfg, str(reserve_cfg.get('provider') or ''),
+                                                 str(reserve_cfg.get('model') or ''), key_secret=key_secret,
+                                                 explicit_key=target.api_key if reserve_cfg.get('provider') == target.provider else None)
+                reserve_client = transport.create_client({'api_key': reserve_target.api_key,
+                                                          'base_url': reserve_target.base_url}, timeout=timeout)
+                clients.append(reserve_client)
+            except Exception as exc:
+                reserve_error = exc
+                emit(progress, "Резерв недоступен: проверьте выбранного провайдера и ключ.")
+            emit(progress, "Резерв автопотока включён: до 500 с на этап; отправленные запросы могут быть платными.")
+        send, choose = _make_callbacks(target, cfg, clients[0], hedge_target, hedge_client,
+                                       progress, hedge_delay_sec)
+        yield (_reserve_callbacks(target, cfg, send, reserve_target, reserve_client, reserve_error)
+               if callable(send) else send), choose
     finally:
         for client in reversed(clients):
             try:

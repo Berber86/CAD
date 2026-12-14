@@ -39,6 +39,21 @@ def test_source_name_by_borough():
     assert deed_intake.step0_source_name("") == ""
 
 
+def test_acris_log_label_distinguishes_crfn_from_document_id():
+    import acris
+
+    row = acris.AcrisRow(
+        crfn="2025000198123",
+        document_id="2025072100945001",
+        doc_type="MTGE",
+        doc_date=datetime(2025, 7, 8).date(),
+    )
+    label = deed_intake._acris_row_label(row)
+    assert "CRFN 2025000198123" in label
+    assert "document_id 2025072100945001" in label
+    assert "2025-07-08" in label
+
+
 def test_unknown_borough_is_rejected_before_any_site(tmp_path):
     with pytest.raises(ValueError, match="ACRIS"):
         deed_intake.collect_deeds(block=1, lot=1, borough="Westchester", folder=tmp_path)
@@ -74,6 +89,63 @@ def test_acris_collect_on_real_page(tmp_path):
     # Район — кодом 1 (Manhattan), список читается один раз на лот (страниц нет дальше).
     assert calls == [(1, 731, 1), (1, 731, 1)]
     assert (tmp_path / "_manifest.json").is_file()
+
+
+def test_failed_document_is_skipped_and_intake_continues_to_documents_and_neighbour_lot(tmp_path):
+    import acris
+
+    rows_by_lot = {
+        8: [
+            acris.AcrisRow(
+                crfn="2023000000001", document_id="2023010100000001",
+                doc_type="DEED", doc_date=datetime(2023, 1, 1).date(),
+            ),
+            acris.AcrisRow(
+                crfn="1998000000001", document_id="1998061400000001",
+                doc_type="DEED", doc_date=datetime(1998, 6, 14).date(),
+            ),
+        ],
+        9: [
+            acris.AcrisRow(
+                crfn="2021000000001", document_id="2021010100000001",
+                doc_type="DEED", doc_date=datetime(2021, 1, 1).date(),
+            ),
+        ],
+    }
+    attempted: list[str] = []
+    progress: list[str] = []
+
+    def download(row, destination):
+        attempted.append(row.endorsement_id)
+        if len(attempted) == 1:
+            raise rcclerk.ManualStepNeeded("ACRIS browser validation failed")
+        Path(destination).write_bytes(b"%PDF-1.4 fallback deed")
+        return Path(destination), "browser"
+
+    outcome = deed_intake.collect_deeds(
+        block=1330,
+        lot=8,
+        borough="Brooklyn",
+        neighbours=[9],
+        folder=tmp_path,
+        acris_fetch_page=lambda *_args: (_ for _ in ()).throw(
+            acris.AcrisBlocked("ACRIS ответил 403")
+        ),
+        acris_open_data_fetcher=lambda _code, _block, lot: rows_by_lot[lot],
+        acris_downloader=download,
+        page_finder=_empty_pages,
+        progress=progress.append,
+    )
+
+    assert attempted == [
+        "2023010100000001", "1998061400000001", "2021010100000001",
+    ]
+    assert outcome.ok
+    assert {record.file for record in outcome.records} == {
+        "OUR LOT 8 OLD.pdf", "LOT 9 NEW.pdf",
+    }
+    assert any("OUR LOT 8 NEW: нужен ручной шаг" in item for item in outcome.missing)
+    assert any("пропускаю только этот документ и продолжаю сбор остальных" in line for line in progress)
 
 
 def test_acris_blocked_list_is_reported_not_faked(tmp_path):

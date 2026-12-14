@@ -157,12 +157,15 @@ def save_result(pdf: str | Path, context: Mapping[str, Any], result: ParseResult
         raise CacheError("PDF changed during parsing; result not saved.")
     attempts = [{"pages": list(a.pages), "item_count": len(a.items), "complete": a.complete,
                  "valid_response": a.valid_response, "issue": a.issue,
-                 "failure_kind": a.failure_kind, "elapsed_seconds": a.elapsed_seconds} for a in result.attempts]
+                 "failure_kind": a.failure_kind, "elapsed_seconds": a.elapsed_seconds,
+                 "provider": a.provider, "model": a.model} for a in result.attempts]
     # Failure is recorded for diagnostics but never used as a cache hit.
     cacheable = result.selected_attempt is not None and (bool(result.items) or result.complete)
     run = {"created_at": datetime.now(timezone.utc).isoformat(), "fingerprint": identity,
            "context": dict(context), "portal_lot": portal_lot, "cacheable": cacheable,
-           "items": _serialized_items(result.items), "pages": list(result.pages),
+           "items": _serialized_items(result.items),
+           "item_sources": [[list(pair) for pair in item.data._extraction_sources] for item in result.items],
+           "pages": list(result.pages),
            "unparsed_pages": list(result.unparsed_pages), "complete": result.complete,
            "attempts": attempts, "selected_attempt": result.selected_attempt,
            "selection": result.selection, "error": result.error,
@@ -213,6 +216,17 @@ def load_result(pdf: str | Path, context: Mapping[str, Any]) -> tuple[ParseResul
         portal = run.get('portal_lot')
         if portal is not None and not isinstance(portal, str):
             continue
+        raw_sources = run.get('item_sources')
+        if isinstance(raw_sources, list) and len(raw_sources) == len(items):
+            for item, sources in zip(items, raw_sources):
+                if isinstance(sources, list):
+                    item.data._extraction_sources = tuple(
+                        (v[0], v[1]) for v in sources
+                        if isinstance(v, list) and len(v) == 2 and all(isinstance(x, str) and x for x in v))
+        else:
+            # Older sidecars had only the request target and predate this reserve.
+            for item in items:
+                item.data._extraction_sources = ((context['provider'], context['model']),)
         # Cache hits do not fabricate prior attempts. Their full history remains
         # in the sidecar; selection is marked as cache to the caller.
         return (ParseResult(items, tuple(page_list), tuple(unparsed), complete, (), None,

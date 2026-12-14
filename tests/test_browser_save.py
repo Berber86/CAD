@@ -1546,3 +1546,83 @@ def test_dismiss_stale_save_dialogs_sends_second_escape_when_dialog_lingers():
     assert state["open"] is False
 
 
+def test_list_windows_skips_own_pid_before_reading_title_and_uses_timeout(monkeypatch):
+    """list_windows() не шлёт WM_GETTEXT собственному процессу Tkinter и читает заголовки с таймаутом."""
+    import os
+    import threading
+
+    own_pid = os.getpid()
+    text_calls: list[tuple[str, int]] = []
+
+    class FakeEnumWindows:
+        argtypes = None
+        restype = None
+
+        def __call__(self, callback, param):
+            for hwnd in (10, 20, 30):
+                callback(hwnd, param)
+            return True
+
+    class FakeUser32:
+        EnumWindows = FakeEnumWindows()
+
+        def IsWindowVisible(self, _handle):
+            return True
+
+        def GetWindowThreadProcessId(self, handle, pid_ptr):
+            mapping = {10: own_pid, 20: 2222, 30: 3333}
+            pid_ptr._obj.value = mapping[int(handle)]
+            return 1
+
+        def IsHungAppWindow(self, _handle):
+            return False
+
+        def SendMessageTimeoutW(self, handle, _msg, _wparam, buf, _flags, _timeout_ms, copied_ptr):
+            text_calls.append(("timeout", int(handle)))
+            if int(handle) == 20:
+                return 0  # имитация подвисшего чужого окна (<5 с до IsHungAppWindow)
+            title = "NYC Tax Map - Google Chrome"
+            buf.value = title
+            copied_ptr._obj.value = len(title)
+            return 1
+
+        def GetWindowTextLengthW(self, handle):
+            text_calls.append(("blocking_len", int(handle)))
+            raise AssertionError("GetWindowTextLengthW must not be called when SendMessageTimeoutW exists")
+
+        def GetWindowTextW(self, handle, _buf, _cap):
+            text_calls.append(("blocking_text", int(handle)))
+            raise AssertionError("GetWindowTextW must not be called when SendMessageTimeoutW exists")
+
+    monkeypatch.setattr(browser_save, "_user32", lambda: FakeUser32())
+    monkeypatch.setattr(
+        browser_save,
+        "_process_image_path",
+        lambda pid: r"C:\Chrome\chrome.exe" if pid == 3333 else r"C:\Other\app.exe",
+    )
+
+    wins = browser_save.list_windows()
+    # Наше собственное окно (hwnd=10, own_pid) пропущено ДО чтения текста!
+    assert ("timeout", 10) not in text_calls
+    assert text_calls == [("timeout", 20), ("timeout", 30)]
+    assert len(wins) == 1
+    assert wins[0].handle == 30
+    assert wins[0].title == "NYC Tax Map - Google Chrome"
+
+    # Из фонового потока active_window_title() тоже не шлёт WM_GETTEXT нашему окну Tkinter.
+    text_calls.clear()
+
+    class FgOwnUser32(FakeUser32):
+        def GetForegroundWindow(self):
+            return 10  # фокус на нашем окне Title Survey AI
+
+    monkeypatch.setattr(browser_save, "_user32", lambda: FgOwnUser32())
+    worker_result: list[str] = []
+    t = threading.Thread(target=lambda: worker_result.append(browser_save.active_window_title()))
+    t.start()
+    t.join(timeout=2.0)
+    assert worker_result == [""]
+    assert text_calls == []
+
+
+

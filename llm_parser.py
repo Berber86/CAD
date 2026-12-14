@@ -39,6 +39,7 @@ import os
 import platform
 import re
 import sys
+import threading
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -47,6 +48,14 @@ from typing import Any, Callable, Iterable, Literal, Sequence
 import concurrent.futures
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 import drawing_warnings
+
+try:
+    import openai as _openai_mod
+except Exception:  # noqa: BLE001 - пакет может отсутствовать в минимальном окружении
+    _openai_mod = None  # type: ignore[assignment]
+
+CLIENT_INIT_LOCK = threading.RLock()
+_MACHINE_FINGERPRINT_CACHE: bytes | None = None
 
 import ocr_numbers
 import street_names
@@ -515,157 +524,168 @@ def _machine_fingerprint() -> bytes:
     Никогда не сохраняется в .json/.env и не попадает в git: украденные файлы
     на компьютере злоумышленника имеют другой MachineGuid/machine-id и не
     проходят проверку целостности HMAC / Windows DPAPI.
+    Кэшируется один раз на процесс, чтобы параллельные потоки не дёргали
+    одновременно реестр Windows и iphlpapi (uuid.getnode).
     """
-    parts: list[str] = []
-    if sys.platform == "win32":  # pragma: no cover - Windows registry
-        try:
-            import winreg
+    global _MACHINE_FINGERPRINT_CACHE
+    if _MACHINE_FINGERPRINT_CACHE is not None:
+        return _MACHINE_FINGERPRINT_CACHE
+    with CLIENT_INIT_LOCK:
+        if _MACHINE_FINGERPRINT_CACHE is not None:
+            return _MACHINE_FINGERPRINT_CACHE
+        parts: list[str] = []
+        if sys.platform == "win32":  # pragma: no cover - Windows registry
+            try:
+                import winreg
 
-            access = winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0)
-            with winreg.OpenKey(
-                winreg.HKEY_LOCAL_MACHINE,
-                r"SOFTWARE\Microsoft\Cryptography",
-                0,
-                access,
-            ) as reg_key:
-                guid, _ = winreg.QueryValueEx(reg_key, "MachineGuid")
-                if guid:
-                    parts.append(str(guid).strip())
-        except Exception:  # noqa: BLE001
-            parts.append(os.environ.get("COMPUTERNAME", ""))
-        parts.append(os.environ.get("USERNAME", ""))
-    else:
-        for mid_path in (Path("/etc/machine-id"), Path("/var/lib/dbus/machine-id")):
-            if mid_path.exists():
-                try:
-                    mid = mid_path.read_text(encoding="utf-8").strip()
-                except OSError:
-                    mid = ""
-                if mid:
-                    parts.append(mid)
-                    break
-        if not parts:
-            parts.append(platform.node())
-        try:
-            parts.append(getpass.getuser())
-        except Exception:  # noqa: BLE001
-            parts.append(str(os.getuid()) if hasattr(os, "getuid") else "user")
+                access = winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0)
+                with winreg.OpenKey(
+                    winreg.HKEY_LOCAL_MACHINE,
+                    r"SOFTWARE\Microsoft\Cryptography",
+                    0,
+                    access,
+                ) as reg_key:
+                    guid, _ = winreg.QueryValueEx(reg_key, "MachineGuid")
+                    if guid:
+                        parts.append(str(guid).strip())
+            except Exception:  # noqa: BLE001
+                parts.append(os.environ.get("COMPUTERNAME", ""))
+            parts.append(os.environ.get("USERNAME", ""))
+        else:
+            for mid_path in (Path("/etc/machine-id"), Path("/var/lib/dbus/machine-id")):
+                if mid_path.exists():
+                    try:
+                        mid = mid_path.read_text(encoding="utf-8").strip()
+                    except OSError:
+                        mid = ""
+                    if mid:
+                        parts.append(mid)
+                        break
+            if not parts:
+                parts.append(platform.node())
+            try:
+                parts.append(getpass.getuser())
+            except Exception:  # noqa: BLE001
+                parts.append(str(os.getuid()) if hasattr(os, "getuid") else "user")
 
-    parts.append(str(uuid.getnode()))
-    raw = "tsai-hw-v1|" + "|".join(parts)
-    return hashlib.sha256(raw.encode("utf-8")).digest()
+        parts.append(str(uuid.getnode()))
+        raw = "tsai-hw-v1|" + "|".join(parts)
+        _MACHINE_FINGERPRINT_CACHE = hashlib.sha256(raw.encode("utf-8")).digest()
+        return _MACHINE_FINGERPRINT_CACHE
 
 
 def _dpapi_protect(data: bytes, entropy: bytes) -> bytes | None:
     """Дополнительная обёртка Windows DPAPI (привязка к учётной записи Windows)."""
     if sys.platform != "win32":
         return None
-    try:  # pragma: no cover - Windows Crypt32
-        import ctypes
-        import ctypes.wintypes
+    with CLIENT_INIT_LOCK:
+        try:  # pragma: no cover - Windows Crypt32
+            import ctypes
+            import ctypes.wintypes
 
-        class _DataBlob(ctypes.Structure):
-            _fields_ = [
-                ("cbData", ctypes.wintypes.DWORD),
-                ("pbData", ctypes.POINTER(ctypes.c_char)),
+            class _DataBlob(ctypes.Structure):
+                _fields_ = [
+                    ("cbData", ctypes.wintypes.DWORD),
+                    ("pbData", ctypes.POINTER(ctypes.c_char)),
+                ]
+
+            crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            crypt32.CryptProtectData.argtypes = [
+                ctypes.POINTER(_DataBlob),
+                ctypes.c_wchar_p,
+                ctypes.POINTER(_DataBlob),
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.wintypes.DWORD,
+                ctypes.POINTER(_DataBlob),
             ]
+            crypt32.CryptProtectData.restype = ctypes.wintypes.BOOL
+            kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+            kernel32.LocalFree.restype = ctypes.c_void_p
 
-        crypt32 = ctypes.windll.crypt32
-        kernel32 = ctypes.windll.kernel32
-        crypt32.CryptProtectData.argtypes = [
-            ctypes.POINTER(_DataBlob),
-            ctypes.c_wchar_p,
-            ctypes.POINTER(_DataBlob),
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.wintypes.DWORD,
-            ctypes.POINTER(_DataBlob),
-        ]
-        crypt32.CryptProtectData.restype = ctypes.wintypes.BOOL
-        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
-        kernel32.LocalFree.restype = ctypes.c_void_p
+            in_buf = ctypes.create_string_buffer(data, len(data))
+            ent_buf = ctypes.create_string_buffer(entropy, len(entropy))
+            in_blob = _DataBlob(len(data), in_buf)
+            ent_blob = _DataBlob(len(entropy), ent_buf)
+            out_blob = _DataBlob()
 
-        in_buf = ctypes.create_string_buffer(data, len(data))
-        ent_buf = ctypes.create_string_buffer(entropy, len(entropy))
-        in_blob = _DataBlob(len(data), in_buf)
-        ent_blob = _DataBlob(len(entropy), ent_buf)
-        out_blob = _DataBlob()
-
-        ok = crypt32.CryptProtectData(
-            ctypes.byref(in_blob),
-            "TitleSurveyAI",
-            ctypes.byref(ent_blob),
-            None,
-            None,
-            0x01,  # CRYPTPROTECT_UI_FORBIDDEN
-            ctypes.byref(out_blob),
-        )
-        if not ok:
+            ok = crypt32.CryptProtectData(
+                ctypes.byref(in_blob),
+                "TitleSurveyAI",
+                ctypes.byref(ent_blob),
+                None,
+                None,
+                0x01,  # CRYPTPROTECT_UI_FORBIDDEN
+                ctypes.byref(out_blob),
+            )
+            if not ok:
+                return None
+            try:
+                return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+            finally:
+                kernel32.LocalFree(out_blob.pbData)
+        except Exception:  # noqa: BLE001
             return None
-        try:
-            return ctypes.string_at(out_blob.pbData, out_blob.cbData)
-        finally:
-            kernel32.LocalFree(out_blob.pbData)
-    except Exception:  # noqa: BLE001
-        return None
 
 
 def _dpapi_unprotect(data: bytes, entropy: bytes) -> bytes:
-    """Распаковка Windows DPAPI."""
+    """Распаковка Windows DPAPI (сериализована, без гонки ctypes.windll.crypt32)."""
     if sys.platform != "win32":
         raise KeyProtectionError(
             "ключ защищён через Windows DPAPI и может быть пересчитан только на том же ПК Windows"
         )
-    try:  # pragma: no cover - Windows Crypt32
-        import ctypes
-        import ctypes.wintypes
+    with CLIENT_INIT_LOCK:
+        try:  # pragma: no cover - Windows Crypt32
+            import ctypes
+            import ctypes.wintypes
 
-        class _DataBlob(ctypes.Structure):
-            _fields_ = [
-                ("cbData", ctypes.wintypes.DWORD),
-                ("pbData", ctypes.POINTER(ctypes.c_char)),
+            class _DataBlob(ctypes.Structure):
+                _fields_ = [
+                    ("cbData", ctypes.wintypes.DWORD),
+                    ("pbData", ctypes.POINTER(ctypes.c_char)),
+                ]
+
+            crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            crypt32.CryptUnprotectData.argtypes = [
+                ctypes.POINTER(_DataBlob),
+                ctypes.c_void_p,
+                ctypes.POINTER(_DataBlob),
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.wintypes.DWORD,
+                ctypes.POINTER(_DataBlob),
             ]
+            crypt32.CryptUnprotectData.restype = ctypes.wintypes.BOOL
+            kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+            kernel32.LocalFree.restype = ctypes.c_void_p
 
-        crypt32 = ctypes.windll.crypt32
-        kernel32 = ctypes.windll.kernel32
-        crypt32.CryptUnprotectData.argtypes = [
-            ctypes.POINTER(_DataBlob),
-            ctypes.c_void_p,
-            ctypes.POINTER(_DataBlob),
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.wintypes.DWORD,
-            ctypes.POINTER(_DataBlob),
-        ]
-        crypt32.CryptUnprotectData.restype = ctypes.wintypes.BOOL
-        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
-        kernel32.LocalFree.restype = ctypes.c_void_p
+            in_buf = ctypes.create_string_buffer(data, len(data))
+            ent_buf = ctypes.create_string_buffer(entropy, len(entropy))
+            in_blob = _DataBlob(len(data), in_buf)
+            ent_blob = _DataBlob(len(entropy), ent_buf)
+            out_blob = _DataBlob()
 
-        in_buf = ctypes.create_string_buffer(data, len(data))
-        ent_buf = ctypes.create_string_buffer(entropy, len(entropy))
-        in_blob = _DataBlob(len(data), in_buf)
-        ent_blob = _DataBlob(len(entropy), ent_buf)
-        out_blob = _DataBlob()
-
-        ok = crypt32.CryptUnprotectData(
-            ctypes.byref(in_blob),
-            None,
-            ctypes.byref(ent_blob),
-            None,
-            None,
-            0x01,  # CRYPTPROTECT_UI_FORBIDDEN
-            ctypes.byref(out_blob),
-        )
-        if not ok:
-            raise KeyProtectionError("Windows DPAPI отклонил расшифровку (чужой ПК/профиль или неверный PIN)")
-        try:
-            return ctypes.string_at(out_blob.pbData, out_blob.cbData)
-        finally:
-            kernel32.LocalFree(out_blob.pbData)
-    except KeyProtectionError:
-        raise
-    except Exception as exc:  # noqa: BLE001
-        raise KeyProtectionError(f"ошибка Windows DPAPI при пересчёте ключа: {exc}") from exc
+            ok = crypt32.CryptUnprotectData(
+                ctypes.byref(in_blob),
+                None,
+                ctypes.byref(ent_blob),
+                None,
+                None,
+                0x01,  # CRYPTPROTECT_UI_FORBIDDEN
+                ctypes.byref(out_blob),
+            )
+            if not ok:
+                raise KeyProtectionError("Windows DPAPI отклонил расшифровку (чужой ПК/профиль или неверный PIN)")
+            try:
+                return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+            finally:
+                kernel32.LocalFree(out_blob.pbData)
+        except KeyProtectionError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise KeyProtectionError(f"ошибка Windows DPAPI при пересчёте ключа: {exc}") from exc
 
 
 def _derive_protection_keys(provider: str, salt: bytes, secret: str) -> tuple[bytes, bytes]:
@@ -1639,6 +1659,8 @@ class LegalDescription(BaseModel):
     _source_lot_filename: str | None = PrivateAttr(default=None)
     _source_identity: dict[str, list[dict[str, str]]] = PrivateAttr(default_factory=dict)
     _source_file_sha256: str = PrivateAttr(default="")
+    _extraction_sources: tuple[tuple[str, str], ...] = PrivateAttr(default_factory=tuple)
+    _extraction_method: str = PrivateAttr(default="")
 
     main_street: str = Field(
         description="Улица, на которую выходит фасад участка (fronting ...)"
@@ -2830,12 +2852,14 @@ def _make_client(
     *,
     target: dict[str, str],
 ) -> Any:
-    try:
-        from openai import OpenAI
-    except ImportError as exc:  # pragma: no cover
-        raise LLMParseError(
-            "пакет openai не установлен. Выполните: pip install openai"
-        ) from exc
+    with CLIENT_INIT_LOCK:
+        try:
+            import openai as openai_mod
+        except ImportError as exc:  # pragma: no cover
+            raise LLMParseError(
+                "пакет openai не установлен. Выполните: pip install openai"
+            ) from exc
+        openai_cls = openai_mod.OpenAI
 
     key = target["api_key"]
     provider_label = target["provider_label"]
@@ -2847,16 +2871,17 @@ def _make_client(
             f"в config.json{env_hint}"
         )
     base_url = target["base_url"] or None
-    return OpenAI(
-        api_key=key,
-        base_url=base_url,
-        timeout=float(api_cfg.get("timeout_sec") or 500),
-        max_retries=int(api_cfg.get("max_retries") or 0),
-        default_headers={
-            "HTTP-Referer": "https://github.com/Berber86/CAD",
-            "X-Title": "Title Survey AI",
-        },
-    )
+    with CLIENT_INIT_LOCK:
+        return openai_cls(
+            api_key=key,
+            base_url=base_url,
+            timeout=float(api_cfg.get("timeout_sec") or 500),
+            max_retries=int(api_cfg.get("max_retries") or 0),
+            default_headers={
+                "HTTP-Referer": "https://github.com/Berber86/CAD",
+                "X-Title": "Title Survey AI",
+            },
+        )
 
 
 def _is_auth_error(exc: BaseException) -> bool:
@@ -3190,6 +3215,40 @@ def _extract_with_llm(
     raise LLMParseError(
         f"не удалось получить корректный JSON от {provider_label} ({model_name}){vision_hint}: {detail}"
     )
+
+
+def _extract_with_step1_reserve(text: str, cfg: dict[str, Any], *, api_key: str | None = None,
+                                provider: str | None = None, model: str | None = None,
+                                progress: Callable[[str], None] | None = None, **kwargs: Any
+                                ) -> tuple[LegalDescription, str, TokenUsage]:
+    """Run a separately validated primary/reserve race for one logical pass."""
+    reserve = (cfg.get("api", {}).get("reserves") or {}).get("step1") or {}
+    if not reserve.get("enabled"):
+        return _extract_with_llm(text, cfg, api_key=api_key, provider=provider,
+                                 model=model, progress=progress, **kwargs)
+    r_provider, r_model = str(reserve.get("provider") or ""), str(reserve.get("model") or "")
+    from llm_reserve_schedule import run_reserve_schedule
+    from description_check import check_description, STATUS_FAILED
+
+    def attempt(pid: str | None, name: str | None, key: str | None):
+        value = _extract_with_llm(text, cfg, api_key=key, provider=pid, model=name,
+                                  progress=progress, **kwargs)
+        # The same geometric repair/check as a pass; a failed check cannot win.
+        checked, _ = _repair_llm_geometry(value[0], from_vision=bool(kwargs.get("image_data_urls")),
+                                           source_text=text, auto_apply_typos=False)
+        if check_description(checked, text).status == STATUS_FAILED:
+            raise LLMParseError("Ответ не прошёл проверку описания")
+        return value
+
+    if progress:
+        progress("Резерв включён: ожидание каждого этапа до 500 с; отправленные запросы могут быть платными.")
+    def reserve_attempt():
+        if r_provider not in PROVIDERS_CATALOG or not r_model:
+            raise LLMParseError("Не настроены провайдер и модель резерва Шага 1")
+        primary_provider = provider or cfg.get("api", {}).get("provider")
+        return attempt(r_provider, r_model, api_key if r_provider == primary_provider else None)
+
+    return run_reserve_schedule(lambda: attempt(provider, model, api_key), reserve_attempt)
 
 
 def _json_object_from_reply(raw: str) -> dict[str, Any]:
@@ -6583,6 +6642,7 @@ def parse_legal_description_full(
         local_attempt = _try_local_parse(combined, not eff_ask_on_doubt)
         if local_attempt is not None and accepted_without_ai(local_attempt.check):
             # Текст сошёлся сам с собой (замыкание, все румбы, числа на месте) — ИИ не нужен.
+            local_attempt.model._extraction_method = "локальный разбор"
             return ParseOutcome(
                 data=local_attempt.model,
                 source="regex",
@@ -6595,7 +6655,7 @@ def parse_legal_description_full(
             )
     if use_llm:
         try:
-            parsed_model, mode, usage = _extract_with_llm(
+            parsed_model, mode, usage = _extract_with_step1_reserve(
                 combined,
                 cfg,
                 api_key=api_key,
@@ -6685,6 +6745,8 @@ def parse_legal_description_full(
                 chosen_source = "regex"
                 warnings.append("ответ ИИ не сходится, взят локальный разбор текста — проверьте")
                 suspicions = []
+            chosen_model._extraction_sources = ((usage.provider, usage.model),) if chosen_source.startswith("llm") else ()
+            chosen_model._extraction_method = "локальный разбор" if chosen_source == "regex" else ""
             warnings = list(chosen_check.warning_lines()) + warnings
             return ParseOutcome(
                 data=chosen_model,
@@ -6728,6 +6790,7 @@ def parse_legal_description_full(
     from description_check import check_description  # noqa: PLC0415
 
     local_check = check_description(parsed_model, combined)
+    parsed_model._extraction_method = "локальный разбор"
     return ParseOutcome(
         data=parsed_model,
         source="llm" if not llm_error and use_llm else "regex",
@@ -7259,6 +7322,8 @@ def run_multipass_consensus(
     # Предварительно проверяем наличие ключей для всех выбранных провайдеров,
     # чтобы выдать понятную ошибку с номером прохода до старта рендера и потоков.
     for pt in pass_targets:
+        if ((cfg_copy.get("api", {}).get("reserves") or {}).get("step1") or {}).get("enabled"):
+            continue  # Let failed primary authorization enter its reserve schedule.
         resolved = resolve_api_target(
             cfg_copy,
             provider=pt.provider,
@@ -7266,7 +7331,7 @@ def run_multipass_consensus(
             api_key=pt.api_key,
             key_secret=key_secret,
         )
-        if not resolved["api_key"]:
+        if not resolved["api_key"] and not ((cfg_copy.get("api", {}).get("reserves") or {}).get("step1") or {}).get("enabled"):
             p_lbl = resolved["provider_label"]
             env_hint = f" (или {resolved['env_key']})" if resolved.get("env_key") else ""
             raise LLMParseError(
@@ -7312,7 +7377,7 @@ def run_multipass_consensus(
             if progress:
                 progress(f"[Проход #{pt.pass_index}] {msg}")
 
-        parsed_model, mode, usage = _extract_with_llm(
+        parsed_model, mode, usage = _extract_with_step1_reserve(
             combined,
             cfg_copy,
             api_key=pt.api_key,
@@ -7336,6 +7401,7 @@ def run_multipass_consensus(
             p_warnings.append(
                 f"Проход #{pt.pass_index}: провайдер не поддержал Structured Outputs ({mode})"
             )
+        parsed_model._extraction_sources = ((usage.provider, usage.model),)
         return ParseOutcome(
             data=parsed_model,
             source="llm-vision" if image_data_urls else "llm",
@@ -7407,8 +7473,10 @@ def run_multipass_consensus(
             warn_line = f"⚠ {susp.reason_ru}"
             if warn_line not in merged_warns:
                 merged_warns.append(warn_line)
+        consensus_data = first.data.model_copy()
+        consensus_data._extraction_sources = tuple((o.provider, o.model) for o in ordered_outcomes)
         selected = ParseOutcome(
-            data=first.data,
+            data=consensus_data,
             source=first.source,
             warnings=merged_warns,
             usage=total_usage,

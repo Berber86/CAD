@@ -803,6 +803,19 @@ def _user32():  # noqa: ANN202 - ctypes object
         user32.GetWindowTextLengthW.restype = ctypes.c_int
         user32.GetWindowTextW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
         user32.GetWindowTextW.restype = ctypes.c_int
+        try:
+            user32.SendMessageTimeoutW.argtypes = (
+                wintypes.HWND,
+                wintypes.UINT,
+                ctypes.c_size_t,
+                wintypes.LPWSTR,
+                wintypes.UINT,
+                wintypes.UINT,
+                ctypes.POINTER(ctypes.c_size_t),
+            )
+            user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+        except AttributeError:
+            pass
         user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
         user32.GetWindowThreadProcessId.restype = wintypes.DWORD
         try:
@@ -821,6 +834,11 @@ def _user32():  # noqa: ANN202 - ctypes object
         return None
 
 
+_WM_GETTEXT = 0x000D
+_SMTO_BLOCK = 0x0001
+_SMTO_ABORTIFHUNG = 0x0002
+
+
 def _is_hung_window(user32, handle: int) -> bool:
     """True when Windows marks ``handle`` as non-responsive; avoids GUI deadlocks."""
     fn = getattr(user32, "IsHungAppWindow", None)
@@ -830,6 +848,83 @@ def _is_hung_window(user32, handle: int) -> bool:
         return bool(fn(int(handle)))
     except Exception:  # noqa: BLE001
         return False
+
+
+def _window_pid(user32, handle: int) -> int:
+    """PID владельца ``handle`` (0, если недоступен)."""
+    if not handle:
+        return 0
+    fn = getattr(user32, "GetWindowThreadProcessId", None)
+    if fn is None:
+        return 0
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        pid = wintypes.DWORD()
+        fn(int(handle), ctypes.byref(pid))
+        return int(pid.value)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _safe_window_text(
+    user32,
+    handle: int,
+    *,
+    max_chars: int = 512,
+    timeout_ms: int = 120,
+    allow_own_process: bool = False,
+) -> str:
+    """Read a window title without risking an unbounded ``WM_GETTEXT`` deadlock.
+
+    ``GetWindowTextLengthW`` / ``GetWindowTextW`` send a synchronous cross-thread
+    ``SendMessageW(WM_GETTEXT)`` for same-process windows (our own Tkinter GUI!)
+    and have no timeout on external windows that stalled for <5 s before
+    ``IsHungAppWindow`` trips. Using ``SendMessageTimeoutW`` with
+    ``SMTO_ABORTIFHUNG`` bounds every read to ``timeout_ms``.
+    """
+    if not handle or user32 is None:
+        return ""
+    if not allow_own_process and threading.current_thread() is not threading.main_thread():
+        win_pid = _window_pid(user32, int(handle))
+        if win_pid and win_pid == os.getpid():
+            return ""
+    if _is_hung_window(user32, int(handle)):
+        return ""
+    import ctypes
+
+    send_timeout = getattr(user32, "SendMessageTimeoutW", None)
+    if send_timeout is not None:
+        try:
+            buf_cap = max(16, int(max_chars) + 1)
+            buf = ctypes.create_unicode_buffer(buf_cap)
+            copied = ctypes.c_size_t(0)
+            ok = send_timeout(
+                int(handle),
+                _WM_GETTEXT,
+                buf_cap,
+                buf,
+                _SMTO_BLOCK | _SMTO_ABORTIFHUNG,
+                max(20, int(timeout_ms)),
+                ctypes.byref(copied),
+            )
+            if not ok:
+                return ""
+            return buf.value
+        except Exception:  # noqa: BLE001
+            return ""
+
+    # Fallback only for unit-test stubs without SendMessageTimeoutW.
+    try:
+        length = int(user32.GetWindowTextLengthW(handle))
+        if length <= 0:
+            return ""
+        buf = ctypes.create_unicode_buffer(min(length, int(max_chars)) + 1)
+        user32.GetWindowTextW(handle, buf, min(length, int(max_chars)) + 1)
+        return buf.value
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def _process_image_path(pid: int) -> str:
@@ -864,39 +959,44 @@ def _process_image_path(pid: int) -> str:
 
 
 def list_windows() -> list[BrowserWindow]:
-    """Видимые top-level окна с заголовком и владельцем-процессом."""
+    """Видимые top-level окна с заголовком и владельцем-процессом (кроме нашего GUI)."""
     user32 = _user32()
     if user32 is None:
         return []
     import ctypes
     from ctypes import wintypes
 
+    own_pid = os.getpid()
     result: list[BrowserWindow] = []
     pid_paths: dict[int, str] = {}
-    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    functype = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)
+    callback_type = functype(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     user32.EnumWindows.argtypes = (callback_type, wintypes.LPARAM)
     user32.EnumWindows.restype = wintypes.BOOL
 
     def collect(handle, _param):  # noqa: ANN001 - EnumWindows callback
         if not user32.IsWindowVisible(handle):
             return True
-        if _is_hung_window(user32, int(handle)):
-            return True
-        length = user32.GetWindowTextLengthW(handle)
-        if length <= 0:
-            return True
-        title_buffer = ctypes.create_unicode_buffer(length + 1)
-        user32.GetWindowTextW(handle, title_buffer, length + 1)
+        # КРИТИЧНО: проверяем PID ДО чтения текста окна! Вызов GetWindowTextW на
+        # окне нашего же процесса (Tkinter) из фонового потока шлёт синхронный
+        # SendMessageW(WM_GETTEXT) в главный поток GUI и вызывает взаимную блокировку.
         pid = wintypes.DWORD()
         user32.GetWindowThreadProcessId(handle, ctypes.byref(pid))
         pid_val = int(pid.value)
+        if pid_val <= 0 or pid_val == own_pid:
+            return True
+        if _is_hung_window(user32, int(handle)):
+            return True
         path = pid_paths.get(pid_val)
         if path is None:
             path = _process_image_path(pid_val)
             pid_paths[pid_val] = path
-        if title_buffer.value.strip() and path:
+        if not path:
+            return True
+        title = _safe_window_text(user32, int(handle), max_chars=512, timeout_ms=120)
+        if title.strip():
             result.append(BrowserWindow(
-                handle=int(handle), title=title_buffer.value,
+                handle=int(handle), title=title,
                 executable=Path(path).name, image_path=path,
             ))
         return True
@@ -1466,14 +1566,10 @@ def active_window_title() -> str:
     if user32 is None:
         return ""
     try:
-        import ctypes
         handle = user32.GetForegroundWindow()
-        length = user32.GetWindowTextLengthW(handle)
-        if length <= 0:
+        if not handle:
             return ""
-        buffer = ctypes.create_unicode_buffer(length + 1)
-        user32.GetWindowTextW(handle, buffer, length + 1)
-        return buffer.value
+        return _safe_window_text(user32, int(handle), max_chars=512, timeout_ms=120)
     except Exception:  # noqa: BLE001
         return ""
 
@@ -1879,11 +1975,9 @@ def _find_save_dialog_controls(dlg_handle: int) -> tuple[tuple[int, int] | None,
             if cls == "Edit" and width >= 120 and int(rect.top) >= int(dlg_rect.top + dlg_h * 0.55):
                 found_edit.append((int(rect.top), cx, cy))
             elif cls == "Button":
-                txt_len = user32.GetWindowTextLengthW(child)
-                if 0 < txt_len < 64:
-                    txt_buf = ctypes.create_unicode_buffer(txt_len + 1)
-                    user32.GetWindowTextW(child, txt_buf, txt_len + 1)
-                    label = txt_buf.value.replace("&", "").strip().lower()
+                raw_label = _safe_window_text(user32, int(child), max_chars=64, timeout_ms=80)
+                if raw_label:
+                    label = raw_label.replace("&", "").strip().lower()
                     if label in {"сохранить", "save"}:
                         found_button.append((cx, cy))
             return True

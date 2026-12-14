@@ -1102,6 +1102,51 @@ class DrawPlan:
         return polygon_centroid(self.vertices)
 
 
+def with_extraction_labels(plans: Sequence[DrawPlan]) -> list[DrawPlan]:
+    """Copy plans and position one provenance line per lot under the whole scene."""
+    if not plans:
+        return []
+    drawable = [p for p in plans if not p.print_draft]
+    if not drawable:
+        return list(plans)
+    points = [point for p in drawable for line in (*p.lines, *p.boundary_lines)
+              for point in (line.start, line.end)]
+    points.extend(point for p in drawable for point in p.vertices)
+    for p in drawable:
+        for item in p.items:
+            height = float(item.height or p.text_height)
+            width = estimate_text_width(item.text, height, {})
+            radius = math.hypot(width, height) / 2
+            points.extend(((item.point[0] - radius, item.point[1] - radius),
+                           (item.point[0] + radius, item.point[1] + radius)))
+        for arc in p.arcs:
+            points.extend(((arc.center[0] - arc.radius, arc.center[1] - arc.radius),
+                           (arc.center[0] + arc.radius, arc.center[1] + arc.radius)))
+    if not points:
+        return list(plans)
+    x = (min(p[0] for p in points) + max(p[0] for p in points)) / 2
+    y = min(p[1] for p in points)
+    height = max(p.text_height for p in drawable)
+    result = []
+    index = 0
+    for plan in plans:
+        if plan.print_draft:
+            result.append(plan)
+            continue
+        desc = plan.description
+        sources = getattr(desc, "_extraction_sources", ())
+        origin = ", ".join(f"{provider} / {model}" for provider, model in sources if provider and model)
+        origin = origin or getattr(desc, "_extraction_method", "") or "источник неизвестен"
+        label = f"{lot_identity.lot_label(desc)}: {origin}"
+        item = TextItem(label, (x, y - (index + 2) * height * 1.5), 0.0,
+                        kind="extraction-source", height=height)
+        copied = dc_replace(plan, items=[*plan.items, item])
+        copied._extraction_labels_prepared = True
+        result.append(copied)
+        index += 1
+    return result
+
+
 def translate_plan(plan: DrawPlan, dx: float, dy: float) -> DrawPlan:
     """Жёсткий сдвиг всего плана на (dx, dy): контур, подписи, линии, дуги. Форма не меняется."""
     if abs(dx) < 1e-12 and abs(dy) < 1e-12:
@@ -1978,31 +2023,15 @@ def add_new_document(
     raise last_error  # type: ignore[misc]
 
 
-def check_autocad_available(
+def _check_autocad_available_inner(
     *,
     require_drawing: bool = False,
     active_document_wait: float = 1.5,
     sleep: Callable[[float], None] = time.sleep,
 ) -> None:
-    """
-    Первоочередная проверка запущенного AutoCAD перед шагами, которым он
-    понадобится дальше (чтобы не тратить время, портал, скачивания и токены ИИ
-    вхолостую при закрытом AutoCAD).
-
-    * ``require_drawing=False`` (автопоток Шага 0, очередь «Данные»):
-      проверяет, включён ли процесс AutoCAD по COM — даже если открыт только
-      стартовый экран без DWG. Временная занятость COM
-      (``RPC_E_CALL_REJECTED`` / ``RPC_E_SERVERCALL_RETRYLATER``) означает, что
-      AutoCAD запущен, и не блокирует старт.
-    * ``require_drawing=True`` (пакетная отрисовка соседей, Шаг 2, Шаг 4,
-      прямой разбор с отрисовкой): требует запущенный AutoCAD и открытый DWG.
-    """
-    if sys.platform != "win32":
-        raise AcadConnectionError(
-            "Отрисовка возможна только в Windows с запущенным AutoCAD "
-            f"(текущая ОС: {sys.platform})"
-        )
     co_inited = _co_initialize()
+    app = None
+    doc = None
     try:
         try:
             import win32com.client
@@ -2049,8 +2078,79 @@ def check_autocad_available(
             "AutoCAD запущен, но активный документ недоступен — откройте DWG."
         ) from last_error
     finally:
+        # Освобождаем COM-прокси ДО CoUninitialize(), чтобы PyIDispatch::Release()
+        # не вызывался при выходе из кадра уже после закрытия COM-апартамента.
+        doc = None
+        app = None
         if co_inited:
             _co_uninitialize()
+
+
+_AUTOCAD_PROBE_LOCK = threading.Lock()
+_AUTOCAD_PROBE_THREAD: threading.Thread | None = None
+
+
+def check_autocad_available(
+    *,
+    require_drawing: bool = False,
+    active_document_wait: float = 1.5,
+    sleep: Callable[[float], None] = time.sleep,
+    probe_timeout: float = 3.0,
+) -> None:
+    """
+    Первоочередная проверка запущенного AutoCAD перед шагами, которым он
+    понадобится дальше (чтобы не тратить время, портал, скачивания и токены ИИ
+    вхолостую при закрытом AutoCAD).
+
+    * ``require_drawing=False`` (автопоток Шага 0, очередь «Данные»):
+      проверяет, включён ли процесс AutoCAD по COM — даже если открыт только
+      стартовый экран без DWG. Временная занятость COM
+      (``RPC_E_CALL_REJECTED`` / ``RPC_E_SERVERCALL_RETRYLATER``) означает, что
+      AutoCAD запущен, и не блокирует старт.
+    * ``require_drawing=True`` (пакетная отрисовка соседей, Шаг 2, Шаг 4,
+      прямой разбор с отрисовкой): требует запущенный AutoCAD и открытый DWG.
+
+    Проверка ожидает результат до таймаута; GUI должен вызывать её в фоне.
+    Одновременно допускается только одна COM-проба, даже после таймаута.
+    """
+    if sys.platform != "win32":
+        raise AcadConnectionError(
+            "Отрисовка возможна только в Windows с запущенным AutoCAD "
+            f"(текущая ОС: {sys.platform})"
+        )
+    outcome: list[BaseException | None] = []
+
+    def _probe() -> None:
+        try:
+            _check_autocad_available_inner(
+                require_drawing=require_drawing,
+                active_document_wait=active_document_wait,
+                sleep=sleep,
+            )
+            outcome.append(None)
+        except BaseException as exc:  # noqa: BLE001
+            outcome.append(exc)
+
+    wait_budget = max(0.05, float(probe_timeout)) + (
+        max(0.0, float(active_document_wait)) if require_drawing else 0.0
+    )
+    global _AUTOCAD_PROBE_THREAD
+    with _AUTOCAD_PROBE_LOCK:
+        if _AUTOCAD_PROBE_THREAD is not None and _AUTOCAD_PROBE_THREAD.is_alive():
+            raise AcadConnectionError(
+                "Предыдущая проверка AutoCAD ещё не завершилась; состояние неизвестно. Повторите позже."
+            )
+        worker = threading.Thread(target=_probe, name="autocad-com-probe", daemon=True)
+        _AUTOCAD_PROBE_THREAD = worker
+        worker.start()
+    worker.join(timeout=wait_budget)
+    if worker.is_alive():
+        raise AcadConnectionError(
+            "Не удалось подтвердить состояние AutoCAD: проверка не отвечает на COM-запрос. "
+            "Дождитесь отклика и повторите запуск."
+        )
+    if outcome and outcome[0] is not None:
+        raise outcome[0]
 
 
 # ---------------------------------------------------------------------------
@@ -3588,12 +3688,18 @@ class AcadBuilder:
     @staticmethod
     def _set_style_oblique(style: Any, oblique_deg: float, name: str,
                            warnings: list[str]) -> None:
-        """Задать углу наклона стиля заданное значение; не вышло — предупреждение."""
+        """Задать и прочитать обратно наклон стиля; не вышло — предупреждение."""
+        target = math.radians(float(oblique_deg))
         try:
-            _com_setattr(style, "ObliqueAngle", math.radians(float(oblique_deg)))
+            _com_setattr(style, "ObliqueAngle", target)
+            actual = float(_com_getattr(style, "ObliqueAngle"))
+            if not math.isclose(actual, target, rel_tol=0.0, abs_tol=math.radians(0.05)):
+                raise ValueError(
+                    f"AutoCAD сохранил {math.degrees(actual):.2f}° вместо {oblique_deg:g}°"
+                )
         except Exception as exc:  # noqa: BLE001
             warnings.append(
-                f"не удалось задать угол наклона {oblique_deg:g}° стиля {name}: {exc}")
+                f"не удалось подтвердить угол наклона {oblique_deg:g}° стиля {name}: {exc}")
 
     @staticmethod
     def _find_text_style(styles: Any, name: str) -> Any | None:
@@ -3663,9 +3769,6 @@ class AcadBuilder:
                 return str(resolved or name)
         except Exception as exc:  # noqa: BLE001
             raise AcadDrawError(f"Не удалось получить или создать стиль {name}: {exc}") from exc
-        if oblique_deg is not None:
-            self._set_style_oblique(style, oblique_deg, name, warnings)
-
         configured = False
         font_error = None
         used_font = ""
@@ -3692,6 +3795,9 @@ class AcadBuilder:
             _com_setattr(style, "Width", 1.0)
         except Exception:  # noqa: BLE001
             pass
+        if oblique_deg is not None:
+            # Set after SetFont as font/style assignment may reset style fields.
+            self._set_style_oblique(style, oblique_deg, name, warnings)
         if configured:
             warnings.append(
                 f"Стиль {name} отсутствовал и создан с шрифтом {used_font}; "
@@ -3774,6 +3880,8 @@ class AcadBuilder:
         style: str,
         *,
         strict_style: bool = False,
+        oblique_deg: float | None = None,
+        warnings: list[str] | None = None,
     ) -> Any:
         height = float(item.height if item.height is not None else default_height)
         text = _com_retry(
@@ -3799,6 +3907,29 @@ class AcadBuilder:
             _com_setattr(text, "Alignment", AC_ALIGNMENT_MIDDLE_CENTER)
             _com_setattr(text, "TextAlignmentPoint", _variant_point(item.point))
             _com_setattr(text, "Rotation", item.rotation)
+            if oblique_deg is not None:
+                # Rotation changes the direction of the whole label. ObliqueAngle
+                # independently shears the glyphs, which is the requested 15°.
+                target_oblique = math.radians(float(oblique_deg))
+                try:
+                    _com_setattr(text, "ObliqueAngle", target_oblique)
+                    actual_oblique = float(_com_getattr(text, "ObliqueAngle"))
+                    if not math.isclose(
+                        actual_oblique, target_oblique, rel_tol=0.0,
+                        abs_tol=math.radians(0.05),
+                    ):
+                        raise ValueError(
+                            f"AutoCAD сохранил {math.degrees(actual_oblique):.2f}° "
+                            f"вместо {oblique_deg:g}°"
+                        )
+                except Exception as exc:  # noqa: BLE001 - стиль всё ещё даёт резервный наклон
+                    message = (
+                        f"не удалось подтвердить угол наклона {oblique_deg:g}° "
+                        f"самого текста «{item.text}»: {exc}"
+                    )
+                    if warnings is None:
+                        raise AcadDrawError(message) from exc
+                    warnings.append(message)
         except Exception:  # noqa: BLE001
             if strict_style:
                 try:
@@ -4171,11 +4302,11 @@ class AcadBuilder:
             created = 0
             for item in geo.items:
                 try:
+                    is_street_name = item.kind in {"main-street", "cross-street"}
                     if geo.print_draft:
                         # Две группы надписей черновика: названия улиц (фасадная
                         # и пересекаемая) и всё остальное (румбы, длины, пояснения
                         # сторон, старые названия улиц).
-                        is_street_name = item.kind in {"main-street", "cross-street"}
                         item_layer = draft_street_layer if is_street_name else text_target_layer
                         item_style = draft_street_style if is_street_name else draft_text_style
                     else:
@@ -4187,12 +4318,18 @@ class AcadBuilder:
                                 model_space, item, geo.text_height, item_layer, item_style)
                         except Exception as exc:  # noqa: BLE001
                             warnings.append(f"не удалось выделить исправление улицы «{item.text}»: {exc}")
-                            entity = self._add_text(model_space, item, geo.text_height, item_layer,
-                                                    item_style, strict_style=True)
+                            entity = self._add_text(
+                                model_space, item, geo.text_height, item_layer, item_style,
+                                strict_style=True,
+                                oblique_deg=STREET_TEXT_OBLIQUE_DEG if is_street_name else None,
+                                warnings=warnings,
+                            )
                     else:
                         entity = self._add_text(
                             model_space, item, geo.text_height, item_layer, item_style,
                             strict_style=True,
+                            oblique_deg=STREET_TEXT_OBLIQUE_DEG if is_street_name else None,
+                            warnings=warnings,
                         )
                     if item.kind in {"main-street", "cross-street"}:
                         # Названия улиц — белые явным цветом объекта (заказчик,

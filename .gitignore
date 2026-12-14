@@ -8,6 +8,8 @@ venv/
 
 # локальные артефакты
 logs/
+session_log.txt
+freeze_stacks.txt
 # резервные копии перед обновлением (app_updater.py)
 /backups/
 *.log

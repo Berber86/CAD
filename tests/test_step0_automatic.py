@@ -696,6 +696,33 @@ def test_ui_freeze_watchdog_dumps_stack_to_home_log(gui, tmp_path, monkeypatch):
     assert "Thread" in text or "Current thread" in text
 
 
+def test_zero_downloads_does_not_claim_neighbors_will_be_drawn(gui, tmp_path, monkeypatch):
+    import deed_intake
+
+    app, _calls = setup_app(gui, monkeypatch, tmp_path)
+    identity = ("2115 78 STREET", "Brooklyn", "6252", "72")
+    app.step0_address_var.set(identity[0])
+    app.step0_borough_var.set(identity[1])
+    app.step0_block_var.set(identity[2])
+    app.step0_lot_var.set(identity[3])
+    app._step0_auto_identity = identity
+    app._step0_auto_stage = "intake"
+    app._job_runner_active = True
+    stop_messages = []
+    monkeypatch.setattr(app, "_stop_auto_transition", stop_messages.append)
+
+    app._auto_submit_step0_outcome(deed_intake.IntakeOutcome(
+        folder=tmp_path,
+        missing=["наш участок и соседи не скачались"],
+    ))
+
+    log_text = "\n".join(text for _level, text in app._step0_lines)
+    assert "PDF нет — это задание сейчас нельзя построить" in log_text
+    assert "Остальные задания очереди продолжатся" in log_text
+    assert "начерчу хотя бы соседей" not in log_text
+    assert stop_messages == ["Автопоток остановлен: не собралось ни одного PDF для разбора — начертить нечего."]
+
+
 def test_continue_after_neighbours_does_not_claim_our_collected_when_empty(gui, tmp_path, monkeypatch):
     import deed_intake
 

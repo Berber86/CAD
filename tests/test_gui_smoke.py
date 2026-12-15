@@ -528,6 +528,16 @@ def gui(monkeypatch, tmp_path):
         callback(self._preflight_autocad(require_drawing=require_drawing))
     monkeypatch.setattr(gui_module.SurveyApp, "_preflight_autocad_async", _inline_preflight)
 
+    # Отрисовка в smoke-тестах идёт без AutoCAD: сеанс COM-документа — пустышка
+    # (сам вызов draw_plan тесты подменяют сами или берут fake_autocad).
+    # Тесты самого сеанса подменяют gui.AcadBuilder целиком (test_auto_dwg_save).
+    from contextlib import contextmanager as _contextmanager
+    class _NoSessionBuilder(gui_module.AcadBuilder):
+        @_contextmanager
+        def drawing_session(self, *, active_document_wait=None):
+            yield self._app, self._doc
+    monkeypatch.setattr(gui_module, "AcadBuilder", _NoSessionBuilder)
+
     # В старых тестах выбор роли эмулируется текстовым переключателем; тесты
     # самого диалога и независимости ролей задают явный ответ отдельно.
     # Локальный OCR зависит от машины (установлен пакет или нет), а поведение окна
@@ -3027,6 +3037,27 @@ def test_scene_draw_reports_com_warnings_and_partial_failure(gui, monkeypatch):
     assert "Уже начерчено участков: 1" in app.status_var.get()
     assert "могли остаться отдельные объекты" in app.status_var.get()
     assert "дубликаты" in app.status_var.get()
+    app._on_close()
+
+
+def test_scene_draw_reports_lost_texts_as_partial_failure(gui, monkeypatch):
+    # План «завершён», но подписи не долетели (дело 180 27th Street, 14.12.2026):
+    # пользователь должен видеть «подписано X из Y», а не тихий успех.
+    from acad_builder import DrawResult
+
+    app = gui.SurveyApp()
+    app._on_sample_selected("Aspenwall St — 420' (Основной участок)")
+    monkeypatch.setattr(gui.sys, "platform", "win32")
+
+    def lossy_draw(_builder, plan):
+        return DrawResult(plan=plan, text_count=0, layers={}, text_expected=11)
+
+    monkeypatch.setattr(gui.AcadBuilder, "draw_plan", lossy_draw)
+    app._start(parse_only=False)
+    _wait_for_gui_worker(app)
+    status = app.status_var.get()
+    assert "подписано 0 из 11" in status
+    assert "часть данных не перенесена" in status
     app._on_close()
 
 
@@ -6502,6 +6533,57 @@ def test_job_queue_draw_phase_saves_dwg_and_closes_document(gui, tmp_path):
     assert "lot_53_fake.dwg" in task["detail"]
     assert closed.get("yes") is True
     assert "Итог: готово" in (data_dir / "session_log.txt").read_text(encoding="utf-8")
+    assert app._job_runner_active is False
+
+
+def test_job_queue_partial_draw_marks_task_chastichno_not_gotovo(gui, tmp_path):
+    # DWG сохранён, но подписи не долетели (дело 180 27th Street, 14.12.2026):
+    # задание должно быть «частично», а не «Задание готово».
+    app = gui.SurveyApp()
+    folder = tmp_path / "1234#417 WEST 33RD STREET"
+    folder.mkdir()
+    app._data_add_folders([folder])
+
+    def fake_auto():
+        app._step0_auto_stage = "portal"  # автопоток как будто стартовал
+
+    app._start_step0_auto = fake_auto
+
+    class _Doc:
+        def Close(self):
+            pass
+
+    app._job_new_acad_document = lambda: _Doc()
+
+    def fake_start(parse_only=False, **_kwargs):
+        app._busy = True
+        from pathlib import Path as _P
+        (_P(app.step0_folder_var.get()) / "lot_53_fake.dwg").write_bytes(b"dwg")
+        # Как multi_scene_drawn после draw_plan с потерянными подписями.
+        app._last_draw_error = (
+            "план «Основной участок»: подписано 0 из 11 — часть данных не перенесена в DWG")
+
+    app._start = fake_start
+
+    app._start_job_queue()
+    data_dir = folder / "data"
+    app._auto_dwg_context = (("417 WEST 33RD STREET", "Manhattan", "731", "53"),
+                             data_dir, None, object())
+    app._step0_auto_stage = None
+    app._job_queue_tick()
+    assert app._job_phase == "draw"
+    app._busy = False
+    app._job_queue_tick()
+    app._job_advance()
+
+    task = app._job_tasks[0]
+    assert task["status"] == "частично"
+    assert "lot_53_fake.dwg" in task["detail"]
+    assert "отрисовка неполная" in task["detail"] and "0 из 11" in task["detail"]
+    log = (data_dir / "session_log.txt").read_text(encoding="utf-8")
+    assert "Задание частично" in log
+    assert "Итог: частично" in log
+    assert "Задание готово" not in log
     assert app._job_runner_active is False
 
 

@@ -4512,13 +4512,13 @@ class SurveyApp(ctk.CTk):
         готовности документа (ModelSpace/Layers/TextStyles): между заданиями и
         в первые секунды после Documents.Add() AutoCAD отклоняет вызовы (-2147418111).
         """
-        from acad_builder import _com_retry, _com_setattr, wait_document_ready
+        from acad_builder import _com_method, _com_setattr, wait_document_ready
         builder = AcadBuilder(self.config_data)
         app = builder.connect_app()
         doc = add_new_document(app)
         wait_document_ready(doc)
         try:
-            _com_retry(doc.SetVariable, "INSUNITS", 2)  # футы, как ждут координаты схемы
+            _com_method(doc, "SetVariable", "INSUNITS", 2)  # футы, как ждут координаты схемы
         except Exception:  # noqa: BLE001
             pass
         try:
@@ -4543,7 +4543,15 @@ class SurveyApp(ctk.CTk):
         warnings_file = auto_dwg_save.warnings_path_for(data_dir / new_dwgs[0])
         if warnings_file.is_file():
             self._sink_job("очередь", f"Предупреждения построения: {warnings_file.name} (рядом с DWG).")
-        self._job_succeed_task(f"DWG: {', '.join(new_dwgs)}")
+        draw_error = str(getattr(self, "_last_draw_error", "") or "").strip()
+        if draw_error:
+            # Не «Задание готово»: DWG сохранён, но перенесены не все данные из
+            # превью (живой случай 14.12.2026, дело 180 27th Street: подписи
+            # главного участка не долетели, задание всё равно было «готово»).
+            self._job_partial_task(
+                f"DWG: {', '.join(new_dwgs)}; отрисовка неполная: {draw_error}")
+        else:
+            self._job_succeed_task(f"DWG: {', '.join(new_dwgs)}")
 
     def _job_abort_current(self) -> None:
         self._step0_stop.set()
@@ -4575,6 +4583,15 @@ class SurveyApp(ctk.CTk):
         task["status"] = "готово"
         task["detail"] = detail
         self._sink_job("очередь", f"Задание готово: {detail}", level=log_mode.LEVEL_KEY)
+        self._job_close_task()
+
+    def _job_partial_task(self, detail: str) -> None:
+        """DWG сохранён, но перенесены не все данные: задание «частично», не «готово»."""
+        task = self._job_tasks[self._job_current]
+        task["status"] = "частично"
+        task["detail"] = detail
+        self._sink_job("очередь", f"Задание частично — отрисовка неполная: {detail}",
+                       level=log_mode.LEVEL_WARN)
         self._job_close_task()
 
     def _job_close_task(self) -> None:
@@ -4612,8 +4629,10 @@ class SurveyApp(ctk.CTk):
         self._job_current = -1
         self._data_set_controls(running=False)
         done = sum(1 for t in self._job_tasks if t["status"] == "готово")
+        partial = sum(1 for t in self._job_tasks if t["status"] == "частично")
         failed = sum(1 for t in self._job_tasks if t["status"] == "ошибка")
-        self.data_status_var.set(f"Очередь завершена: готово — {done}, ошибок — {failed}.")
+        self.data_status_var.set(
+            f"Очередь завершена: готово — {done}, частично — {partial}, ошибок — {failed}.")
         self._refresh_data_task_list()
 
     # ----------------------------------------------- Шаг 0: документы участка ---
@@ -14433,6 +14452,7 @@ class SurveyApp(ctk.CTk):
         elif kind == "multi_scene_drawn":
             completed, error = payload[:2]
             save_result = payload[2] if len(payload) > 2 else None
+            self._last_draw_error = error or ""
             if save_result is not None:
                 # Автосохранение — одноразовое, только для отрисовки самого
                 # автопотока. Контекст израсходован: дальнейшие ручные
@@ -14477,6 +14497,7 @@ class SurveyApp(ctk.CTk):
             self._refresh_stepper()
         elif kind == "scene_drawn":
             completed, error = payload
+            self._last_draw_error = error or ""
             self._finish_busy()
             draw_warnings = []
             if completed:
@@ -15567,7 +15588,6 @@ class SurveyApp(ctk.CTk):
                            save_notice: str = "", draft_error: str = "",
                            extra_checks: Sequence[Sequence[str]] | None = None,
                            origin_override: tuple[float, float] | None = None) -> None:
-        from contextlib import nullcontext
         post = self._worker_poster()
         completed: list[tuple[str, DrawResult]] = []
         completed_by_idx: dict[int, DrawResult] = {}
@@ -15589,8 +15609,16 @@ class SurveyApp(ctk.CTk):
                 builder._sheet_origin_override = origin_override
             elif hasattr(builder, "prepare_sheet_origin"):
                 builder.prepare_sheet_origin([p for _, p in plans])
-            # Pin the document receiving the geometry even if the active tab changes.
-            session = builder.drawing_session() if auto_save else nullcontext(None)
+            # Сеанс фиксирует документ, куда пойдёт геометрия, даже если активная
+            # вкладка сменится. Нужен ВСЕГДА, а не только при автосохранении:
+            # без него каждый план подключался заново (connect ждёт активный
+            # документ 0 секунд), и секундная недоступность ActiveDocument
+            # выбрасывала планы по одному (живой случай 14.12.2026: 11:43:51 —
+            # 0 из 3 планов, 11:44:19 — 2 из 3). Ручной режим ждёт меньше (5 с):
+            # без открытого DWG ошибка «откройте DWG» приходит быстро.
+            if not auto_save:
+                builder.drawing_session_wait = 5.0
+            session = builder.drawing_session()
             with session as connected:
                 # Каждый план — отдельно: сбой одного (живой случай 25.11.2026:
                 # основной план умер на первой линии, и нарисованным остался
@@ -15610,6 +15638,14 @@ class SurveyApp(ctk.CTk):
                         return
                     completed.append((name, result))
                     completed_by_idx[index - 1] = result
+                    if result.text_expected > result.text_count:
+                        # Потерянные подписи — тоже ошибка переноса: план «завершён»
+                        # без части данных, и пользователь должен увидеть это сразу,
+                        # а не из warnings-файла (дело 180 27th Street, 14.12.2026 —
+                        # 11 подписей главного участка не долетели до DWG).
+                        error = "; ".join(x for x in (error,
+                            f"план «{name}»: подписано {result.text_count} из "
+                            f"{result.text_expected} — часть данных не перенесена в DWG") if x)
                 if auto_save:
                     with self._draw_lock:
                         if not self._worker_is_current():

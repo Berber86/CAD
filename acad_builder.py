@@ -1558,6 +1558,9 @@ class DrawResult:
     warnings: list[str] = field(default_factory=list)
     boundary_line_count: int = 0
     sheet_origin: tuple[float, float] | None = None
+    #: Сколько текстов план пытался создать (len(items)); text_count < text_expected
+    #: означает потерю подписей при переносе — часть данных не долетела в DWG.
+    text_expected: int = 0
 
     @property
     def closure(self) -> ClosureError:
@@ -1828,6 +1831,13 @@ def _is_transient_com_error(exc: BaseException) -> bool:
         msg = str(exc).lower()
         if "can not be set" in msg or "cannot be set" in msg:
             return True
+        if msg.startswith("<unknown>."):
+            # Ленивый маппинг типов pywin32 (dynamic.py `_LazyAddAttr_`) глотает
+            # реальную занятость AutoCAD голым `except: pass` и выдаёт
+            # AttributeError "<unknown>.ИмяМетода" — маскированную транзиентную
+            # занятость (живой случай 14.12.2026, дело 180 27th Street: AddText
+            # не разрешился 11 раз подряд в первые секунды нового документа).
+            return True
     return _is_com_busy_error(exc)
 
 
@@ -1867,6 +1877,38 @@ def _com_setattr(
     obj: Any, attr: str, value: Any, *, attempts: int = 10, delay: float = 0.7
 ) -> None:
     _com_retry(setattr, obj, attr, value, attempts=attempts, delay=delay)
+
+
+def _com_method(
+    obj: Any, name: str, *args: Any, attempts: int = 10, delay: float = 0.7, **kwargs: Any
+) -> Any:
+    """Вызвать метод COM-объекта: и доступ к методу, и вызов повторяются.
+
+    Доступ к атрибуту (``model_space.AddText``) — тоже COM-операция: у объектов
+    без makepy-класса ленивый маппинг типов pywin32 при занятом AutoCAD
+    проглатывает ошибку и бросает ``AttributeError "<unknown>.AddText"``.
+    Прямой синтаксис ``_com_retry(model_space.AddText, ...)`` вычисляет атрибут
+    ДО входа в повтор — так терялись все подписи плана целиком (живой случай
+    14.12.2026, дело 180 27th Street: 11 из 11 текстов).
+    """
+    def invoke(*a: Any, **kw: Any) -> Any:
+        return getattr(obj, name)(*a, **kw)
+
+    return _com_retry(invoke, *args, attempts=attempts, delay=delay, **kwargs)
+
+
+def _com_has_method(obj: Any, name: str) -> bool:
+    """True, если метод объекта доступен; занятость AutoCAD повторяется.
+
+    Замена ``hasattr(model_space, "AddLine")``: ``hasattr`` делает одну попытку
+    и при ленивом маппинге pywin32 молча возвращает False — геометрия или
+    надписи исчезали без единого предупреждения.
+    """
+    try:
+        _com_retry(getattr, obj, name, attempts=4, delay=0.4)
+    except Exception:  # noqa: BLE001 - метода действительно нет
+        return False
+    return True
 
 
 def _com_collection_item(
@@ -1957,6 +1999,12 @@ def wait_document_ready(
 ) -> None:
     """Дождаться, пока только что созданный COM-документ AutoCAD начнёт отвечать.
 
+    Помимо коллекций прогревается ленивый маппинг типов pywin32 для методов
+    чертежа: разрешение ``AddText``/``AddLine``/… — тяжёлая операция
+    ``GetRefTypeInfo``, и именно она в первые секунды нового документа падала
+    с ``AttributeError "<unknown>.AddText"``, теряя подписи плана целиком
+    (живой случай 14.12.2026, дело 180 27th Street).
+
     Для простых тестовых заглушек без COM-коллекций выходит сразу.
     """
     if doc is None or isinstance(doc, (str, bytes, int, float, bool)):
@@ -1977,6 +2025,14 @@ def wait_document_ready(
                         raise
                 else:
                     int(count)
+            for method_name in (
+                "AddLine", "AddText", "AddMText", "AddLightWeightPolyline", "AddArc", "AddLeader",
+            ):
+                try:
+                    getattr(ms, method_name)
+                except Exception as exc:  # noqa: BLE001 - метод разберём при отрисовке
+                    if _is_transient_com_error(exc):
+                        raise
             return
         except AttributeError as exc:
             if not _is_transient_com_error(exc):
@@ -2320,6 +2376,11 @@ class AcadBuilder:
         self._unit_code: int | None = None
         self._front_warning: str | None = None
         self._sheet_origin_override: tuple[float, float] | None = None
+        #: Сколько секунд drawing_session ждёт активный документ по умолчанию.
+        #: Атрибут, а не параметр вызова: заглушки тестов реализуют
+        #: drawing_session() без аргументов. Ручной режим выставляет 5 с
+        #: (см. main._draw_scene_worker); очередь — 20 с.
+        self.drawing_session_wait: float = 20.0
 
     # -- конфигурация -------------------------------------------------------
     @property
@@ -3498,17 +3559,19 @@ class AcadBuilder:
         return app
 
     @contextmanager
-    def drawing_session(self, *, active_document_wait: float = 20.0):
+    def drawing_session(self, *, active_document_wait: float | None = None):
         """Keep the same COM document for a multi-plan draw and its SaveAs.
 
-        Сеанс ждёт активный документ до ``active_document_wait`` секунд:
-        очередь создаёт документ и сразу рисует, а AutoCAD в первые секунды
-        ещё инициализирует его и отклоняет вызовы (ночной сбой 3876).
+        Сеанс ждёт активный документ до ``active_document_wait`` секунд
+        (по умолчанию — ``drawing_session_wait``): очередь создаёт документ
+        и сразу рисует, а AutoCAD в первые секунды ещё инициализирует его
+        и отклоняет вызовы (ночной сбой 3876).
         """
         if self._hold_connection:
             raise AcadConnectionError("сеанс AutoCAD уже открыт")
-        app, doc = self.connect(active_document_wait=active_document_wait)
-        if active_document_wait > 0:
+        wait = self.drawing_session_wait if active_document_wait is None else float(active_document_wait)
+        app, doc = self.connect(active_document_wait=wait)
+        if wait > 0:
             wait_document_ready(doc)
         self._hold_connection = True
         try:
@@ -3526,7 +3589,7 @@ class AcadBuilder:
         self._unit_warning = None
         self._unit_code = None
         try:
-            insunits = int(_com_retry(doc.GetVariable, "INSUNITS"))
+            insunits = int(_com_method(doc, "GetVariable", "INSUNITS"))
         except Exception:  # noqa: BLE001
             return
         self._unit_code = insunits
@@ -3592,7 +3655,7 @@ class AcadBuilder:
                     if linetype.lower() != "continuous":
                         linetypes, existing_lt = _com_collection_item(doc, "Linetypes", linetype)
                         if existing_lt is None:
-                            _com_retry(linetypes.Load, linetype, "acadiso.lin")
+                            _com_method(linetypes, "Load", linetype, "acadiso.lin")
                     _com_setattr(layer, "Linetype", linetype)
                 except Exception as exc:  # noqa: BLE001
                     warnings.append(
@@ -3644,7 +3707,7 @@ class AcadBuilder:
                     pass
             except Exception:  # noqa: BLE001
                 try:
-                    _com_retry(style_obj.SetFont, "romans.shx", False, False, 0, 0)
+                    _com_method(style_obj, "SetFont", "romans.shx", False, False, 0, 0)
                 except Exception:  # noqa: BLE001
                     pass
             try:
@@ -3720,7 +3783,7 @@ class AcadBuilder:
         target = name.casefold()
         for index in range(count):
             try:
-                style = _com_retry(styles.Item, index, attempts=4, delay=0.4)
+                style = _com_method(styles, "Item", index, attempts=4, delay=0.4)
             except Exception:  # noqa: BLE001
                 continue
             try:
@@ -3774,7 +3837,7 @@ class AcadBuilder:
         used_font = ""
         try:
             if typeface:
-                _com_retry(style.SetFont, typeface, False, False, 0, 0)
+                _com_method(style, "SetFont", typeface, False, False, 0, 0)
                 configured = True
                 used_font = typeface
             elif font_file:
@@ -3821,7 +3884,7 @@ class AcadBuilder:
         *,
         closed: bool = True,
     ) -> Any:
-        polyline = _com_retry(model_space.AddLightWeightPolyline, _variant_points(points))
+        polyline = _com_method(model_space, "AddLightWeightPolyline", _variant_points(points))
         try:
             _com_setattr(polyline, "Layer", layer)
             _com_setattr(polyline, "Closed", bool(closed))
@@ -3836,8 +3899,8 @@ class AcadBuilder:
     def _add_line(
         self, model_space: Any, item: LineItem, layer: str
     ) -> Any:
-        line_obj = _com_retry(
-            model_space.AddLine,
+        line_obj = _com_method(
+            model_space, "AddLine",
             _variant_point(item.start),
             _variant_point(item.end),
         )
@@ -3854,8 +3917,8 @@ class AcadBuilder:
     def _add_arc(
         self, model_space: Any, item: ArcItem, layer: str
     ) -> Any:
-        arc_obj = _com_retry(
-            model_space.AddArc,
+        arc_obj = _com_method(
+            model_space, "AddArc",
             _variant_point(item.center),
             float(item.radius),
             float(item.start_angle),
@@ -3884,8 +3947,8 @@ class AcadBuilder:
         warnings: list[str] | None = None,
     ) -> Any:
         height = float(item.height if item.height is not None else default_height)
-        text = _com_retry(
-            model_space.AddText, item.text, _variant_point(item.point), height
+        text = _com_method(
+            model_space, "AddText", item.text, _variant_point(item.point), height
         )
         try:
             try:
@@ -3958,7 +4021,7 @@ class AcadBuilder:
             runs.append("}")
         if item.correction_deleted:
             runs.append(" {\\C1;[-" + escape(item.correction_deleted) + "]}")
-        entity = _com_retry(model_space.AddMText, _variant_point(item.point), 0.0, ''.join(runs))
+        entity = _com_method(model_space, "AddMText", _variant_point(item.point), 0.0, ''.join(runs))
         try:
             _com_setattr(entity, "StyleName", style)
             _com_setattr(entity, "Height", float(item.height if item.height is not None else default_height))
@@ -4009,7 +4072,7 @@ class AcadBuilder:
                 if str(_com_retry(getattr, entity, "TextString")) != candidate:
                     raise ValueError("text update not applied")
                 if hasattr(entity, "Update"):
-                    _com_retry(entity.Update)
+                    _com_method(entity, "Update")
                 bbox = self._entity_bbox(entity)
                 width = bbox[2] - bbox[0] if bbox is not None else 0.0
                 if not math.isfinite(width) or width <= 0:
@@ -4207,7 +4270,7 @@ class AcadBuilder:
                 poly_target_layer = line_layer
                 text_target_layer = text_layer
 
-            if geo.lines and hasattr(model_space, "AddLine"):
+            if geo.lines and _com_has_method(model_space, "AddLine"):
                 for row_line in geo.lines:
                     try:
                         if not is_neighbor:
@@ -4224,7 +4287,7 @@ class AcadBuilder:
             if geo.open_traverse:
                 # Незавершённый обход рисуется только по известным сторонам.
                 # Нельзя замыкать его полилинией или угадывать фасад.
-                if not geo.boundary_lines or not hasattr(model_space, "AddLine"):
+                if not geo.boundary_lines or not _com_has_method(model_space, "AddLine"):
                     raise AcadDrawError("Не удалось построить известные стороны открытого обхода.")
                 street_indices = set(geo.street_boundary_indices) if not is_neighbor else set()
                 for index, b_line in enumerate(geo.boundary_lines):
@@ -4244,7 +4307,7 @@ class AcadBuilder:
             elif not is_neighbor:
                 # Разные слои в одном контуре требуют отдельных LINE, даже если
                 # в старом config.json была выбрана полилиния.
-                if not geo.boundary_lines or not hasattr(model_space, "AddLine"):
+                if not geo.boundary_lines or not _com_has_method(model_space, "AddLine"):
                     raise AcadDrawError("Не удалось построить границу отдельными линиями PL / M-ROW-LINE.")
                 street_indices = set(geo.street_boundary_indices)
                 if (getattr(geo.description, "front_segment_index", None) is None
@@ -4270,7 +4333,7 @@ class AcadBuilder:
                     created_boundary_lines += 1
                     if primary_entity is None:
                         primary_entity = line_ent
-            elif draw_as_lines and geo.boundary_lines and hasattr(model_space, "AddLine"):
+            elif draw_as_lines and geo.boundary_lines and _com_has_method(model_space, "AddLine"):
                 for b_line in geo.boundary_lines:
                     line_ent = self._add_line(model_space, b_line, poly_target_layer)
                     created_boundary_lines += 1
@@ -4292,7 +4355,7 @@ class AcadBuilder:
                         model_space, geo.vertices, poly_target_layer, closed=True
                     )
 
-            if geo.arcs and hasattr(model_space, "AddArc"):
+            if geo.arcs and _com_has_method(model_space, "AddArc"):
                 for arc_item in geo.arcs:
                     try:
                         self._add_arc(model_space, arc_item, text_target_layer)
@@ -4358,6 +4421,10 @@ class AcadBuilder:
                 except Exception as exc:  # noqa: BLE001
                     warnings.append(f"не удалось создать текст «{item.text}»: {exc}")
 
+            if created < len(geo.items):
+                warnings.append(
+                    f"подписей создано {created} из {len(geo.items)} — часть данных не перенесена в DWG")
+
             callout_count = 0
             # Временные пометки действий программы: только основной участок,
             # независимо от того, через какой сценарий GUI был рассчитан план.
@@ -4371,7 +4438,7 @@ class AcadBuilder:
                         mtext = None
                         leader = None
                         try:
-                            mtext = _com_retry(model_space.AddMText, _variant_point(note.text_point), 0.0, note.text)
+                            mtext = _com_method(model_space, "AddMText", _variant_point(note.text_point), 0.0, note.text)
                             _com_setattr(mtext, "Layer", warning_layer)
                             _com_setattr(mtext, "Color", 7)
                             _com_setattr(mtext, "Height", note.height)
@@ -4405,11 +4472,11 @@ class AcadBuilder:
             if drawing.get("zoom_extents", True):
                 zoomed = False
                 try:
-                    _com_retry(app.ZoomExtents)
+                    _com_method(app, "ZoomExtents")
                     zoomed = True
                 except Exception:  # noqa: BLE001 - зум не критичен
                     try:
-                        _com_retry(doc.SendCommand, "_.ZOOM\n_E\n")
+                        _com_method(doc, "SendCommand", "_.ZOOM\n_E\n")
                         zoomed = True
                     except Exception:  # noqa: BLE001
                         warnings.append("не удалось выполнить Zoom Extents")
@@ -4417,9 +4484,9 @@ class AcadBuilder:
                 # Отступ вокруг чертежа (acZoomScaledRelative = 1), чтобы нижняя
                 # плавающая командная строка и ViewCube в AutoCAD не перекрывали подписи.
                 margin_scale = float(drawing.get("zoom_margin_scale", 0.84) or 1.0)
-                if zoomed and 0.1 < margin_scale < 0.999 and hasattr(app, "ZoomScaled"):
+                if zoomed and 0.1 < margin_scale < 0.999 and _com_has_method(app, "ZoomScaled"):
                     try:
-                        _com_retry(app.ZoomScaled, margin_scale, 1)
+                        _com_method(app, "ZoomScaled", margin_scale, 1)
                     except Exception:  # noqa: BLE001
                         pass
 
@@ -4466,6 +4533,7 @@ class AcadBuilder:
                 warnings=warnings,
                 boundary_line_count=created_boundary_lines,
                 sheet_origin=(origin_x, origin_y),
+                text_expected=len(geo.items),
             )
         finally:
             if self._com_owned and not self._hold_connection:
@@ -4505,7 +4573,7 @@ class AcadBuilder:
             return
         for index in range(count):
             try:
-                yield _com_retry(collection.Item, index)
+                yield _com_method(collection, "Item", index)
             except Exception:  # noqa: BLE001 - объект удалён или недоступен
                 continue
 
@@ -4850,7 +4918,7 @@ class AcadBuilder:
         except Exception:  # noqa: BLE001 - набора с таким именем ещё нет
             pass
         try:
-            selection = _com_retry(selection_sets.Add, set_name)
+            selection = _com_method(selection_sets, "Add", set_name)
         except Exception as exc:  # noqa: BLE001
             raise AcadDrawError(f"не удалось создать набор выбора: {exc}") from exc
         try:
@@ -4903,7 +4971,7 @@ class AcadBuilder:
         except Exception:  # noqa: BLE001
             existed = False
             try:
-                layer = _com_retry(doc.Layers.Add, name)
+                layer = _com_method(_com_getattr(doc, "Layers"), "Add", name)
             except Exception:  # noqa: BLE001
                 try:
                     layer = doc.Layers.Item(name)
@@ -4982,7 +5050,7 @@ class AcadBuilder:
         if not isinstance(definition, dict) or not str(definition.get("font") or "").strip():
             return False
         try:
-            style_obj = _com_retry(doc.TextStyles.Add, name)
+            style_obj = _com_method(_com_getattr(doc, "TextStyles"), "Add", name)
         except Exception:  # noqa: BLE001
             return False
         font = str(definition.get("font")).strip()
@@ -5026,8 +5094,8 @@ class AcadBuilder:
         entity = None
         try:
             style, _native = self._label_text_style(doc)
-            entity = _com_retry(
-                doc.ModelSpace.AddText, TEXT_WIDTH_PROBE, _variant_point((0.0, 0.0)), float(height)
+            entity = _com_method(
+                _com_getattr(doc, "ModelSpace"), "AddText", TEXT_WIDTH_PROBE, _variant_point((0.0, 0.0)), float(height)
             )
             try:
                 entity.StyleName = style
@@ -5061,7 +5129,7 @@ class AcadBuilder:
     ) -> Any:
         """MText без переноса по ширине с заданной точкой привязки и поворотом."""
         point = _variant_point(item.point)
-        mtext = _com_retry(model_space.AddMText, point, 0.0, item.mtext_string)
+        mtext = _com_method(model_space, "AddMText", point, 0.0, item.mtext_string)
         try:
             _com_setattr(mtext, "StyleName", style)
         except Exception:  # noqa: BLE001
@@ -5183,15 +5251,15 @@ class AcadBuilder:
             and item.attach_annotation
             and annotation is not None
         )
-        if use_leader and hasattr(model_space, "AddLeader"):
+        if use_leader and _com_has_method(model_space, "AddLeader"):
             attempts: list[tuple[str, Any, bool]] = []
             if attach:
                 attempts.append(("AddLeader с текстом", annotation, True))
             attempts.append(("AddLeader без текста", _null_dispatch(), False))
             for name, candidate, with_text in attempts:
                 try:
-                    leader = _com_retry(
-                        model_space.AddLeader, coordinates, candidate, leader_type,
+                    leader = _com_method(
+                        model_space, "AddLeader", coordinates, candidate, leader_type,
                         attempts=2,
                     )
                     attached = with_text
@@ -5270,7 +5338,7 @@ class AcadBuilder:
                     tip[1] + (second[1] - tip[1]) * arrow / length,
                 )
             path.insert(1, neck)
-        polyline = _com_retry(model_space.AddLightWeightPolyline, _variant_points(path))
+        polyline = _com_method(model_space, "AddLightWeightPolyline", _variant_points(path))
         try:
             polyline.SetWidth(0, 0.0, arrow / 3.0)
             for index, value in enumerate(bulges):

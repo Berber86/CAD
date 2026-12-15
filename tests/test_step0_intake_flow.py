@@ -556,3 +556,80 @@ def test_two_phase_collection_merges_and_manifest_covers_both(tmp_path):
     manifest = deed_store.read_manifest(merged.folder)
     files = {item["file"] for item in manifest["items"]}
     assert {"OUR LOT 32 NEW.pdf", "OUR LOT 32 OLD.pdf", "LOT 30 NEW.pdf"} <= files
+
+# ------------------------------------------- резерв списка через браузер
+
+
+def test_ssl_error_on_the_list_falls_back_to_the_browser_list(tmp_path):
+    """Прямой список мёртв (SSL) — резервный метод обязан открыться и дать список."""
+    def dead_fetch(block, lot):
+        raise rcclerk.RcclerkError(
+            f"не удалось открыть список документов {block}/{lot}: "
+            "<urlopen error [SSL: CERTIFICATE_VERIFY_FAILED] certificate has expired>"
+        )
+
+    outcome = _collect(tmp_path, fetch_list=dead_fetch, list_browser=lambda block, lot: MAP[lot])
+    assert [record.file for record in outcome.records] == ["OUR LOT 32 NEW.pdf", "OUR LOT 32 OLD.pdf"]
+    assert any("прямой список не открылся" in note for note in outcome.notes)
+    assert any("список прочитан через браузер" in note for note in outcome.notes)
+
+
+def test_cloudflare_on_the_list_also_falls_back_to_the_browser_list(tmp_path):
+    outcome = _collect(
+        tmp_path, neighbours="30",
+        fetch_list=_fetch(fail_lots={NEIGHBOUR}),
+        list_browser=lambda block, lot: MAP[lot],
+    )
+    assert [item.file for item in outcome.records if item.role == "neighbour"] == ["LOT 30 NEW.pdf"]
+    assert any("список прочитан через браузер" in note for note in outcome.notes)
+    assert not any("список закрыт" in item for item in outcome.missing)
+
+
+def test_when_the_browser_list_fails_too_both_errors_are_reported(tmp_path):
+    def dead_fetch(block, lot):
+        raise rcclerk.RcclerkError("не удалось открыть список документов: SSL: certificate has expired")
+
+    def dead_browser(block, lot):
+        raise rcclerk.ManualStepNeeded(
+            "за 90 с список не сохранён из браузера", rcclerk.results_url(block, lot),
+        )
+
+    outcome = _collect(tmp_path, neighbours="30", fetch_list=dead_fetch, list_browser=dead_browser)
+    assert not outcome.records
+    assert any("SSL" in item and "резерв через браузер" in item for item in outcome.missing)
+    assert any("лот 30" in item and "резерв через браузер" in item for item in outcome.missing)
+
+
+def test_injected_fetch_list_stays_the_only_list_source(tmp_path):
+    """Подменённый fetch_list заменяет стадию списка целиком: браузер самовольно не открывается."""
+
+    def dead_fetch(block, lot):
+        raise rcclerk.RcclerkError("не удалось открыть список документов: SSL")
+
+    outcome = _collect(tmp_path, fetch_list=dead_fetch)
+    assert not outcome.records
+    assert any("список не открылся" in item for item in outcome.missing)
+    assert not any("резерв через браузер" in item for item in outcome.missing)
+
+
+def test_builtin_list_chain_uses_the_browser_when_the_direct_fetch_dies(tmp_path, monkeypatch):
+    """Встроенный маршрут (без подмен) обязан дойти до браузерного резерва списка."""
+    def dead_fetch(block, lot, **kwargs):
+        raise rcclerk.RcclerkError("не удалось открыть список документов: SSL")
+
+    monkeypatch.setattr(rcclerk, "fetch_list_html", dead_fetch)
+    monkeypatch.setattr(rcclerk, "fetch_list_via_browser", lambda block, lot, **kwargs: MAP[lot])
+    outcome = _collect(tmp_path, fetch_list=None)
+    assert [record.file for record in outcome.records] == ["OUR LOT 32 NEW.pdf", "OUR LOT 32 OLD.pdf"]
+    assert any("список прочитан через браузер" in note for note in outcome.notes)
+
+
+def test_stop_from_the_browser_list_is_a_clean_cancel(tmp_path):
+    def dead_fetch(block, lot):
+        raise rcclerk.RcclerkError("не удалось открыть список документов: SSL")
+
+    def stopped_browser(block, lot):
+        raise rcclerk.DownloadStopped("остановлено пользователем")
+
+    with pytest.raises(deed_intake.IntakeCancelled):
+        _collect(tmp_path, fetch_list=dead_fetch, list_browser=stopped_browser)

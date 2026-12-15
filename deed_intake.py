@@ -490,6 +490,7 @@ def collect_deeds(
     base_url: str = rcclerk.BASE_URL,
     with_old_for_neighbour: bool = False,
     fetch_list: ListFetcher | None = None,
+    list_browser: ListFetcher | None = None,
     downloader: Downloader | None = None,
     acris_fetch_page: AcrisPageFetcher | None = None,
     acris_downloader: Downloader | None = None,
@@ -531,6 +532,11 @@ def collect_deeds(
     округа Richmond (``rcclerk``), Manhattan/Bronx/Brooklyn/Queens — ACRIS
     (``acris`` + ``acris_viewer``). Другой район — ``ValueError``: данные не
     должны попадать на чужой сайт.
+
+    Когда прямой метод списка мёртв (сеть, истёкший сертификат, Cloudflare),
+    Richmond-маршрут открывает список в настоящем браузере и разбирает
+    сохранённую страницу; ``list_browser`` подменяет этот резерв, а подменённый
+    ``fetch_list`` заменяет стадию списка целиком.
     """
     if not isinstance(search_pages, bool):
         raise ValueError("search_pages must be boolean")
@@ -543,7 +549,7 @@ def collect_deeds(
             block_no=block_no, lot_no=lot_no, borough=borough,
             identity_by_lot=identity_by_lot, neighbours=neighbours, folder=folder,
             base_url=base_url, with_old_for_neighbour=with_old_for_neighbour,
-            fetch_list=fetch_list, downloader=downloader, auto_save=auto_save,
+            fetch_list=fetch_list, list_browser=list_browser, downloader=downloader, auto_save=auto_save,
             ocr_dpi=ocr_dpi, downloads_dir=downloads_dir, page_finder=page_finder,
             search_pages=search_pages, progress=progress, should_stop=should_stop,
             on_record=on_record, pdf_wait_sec=pdf_wait_sec, include_our=include_our,
@@ -582,6 +588,7 @@ def _collect_deeds_richmond(
     base_url: str = rcclerk.BASE_URL,
     with_old_for_neighbour: bool = False,
     fetch_list: ListFetcher | None = None,
+    list_browser: ListFetcher | None = None,
     downloader: Downloader | None = None,
     auto_save=None,
     ocr_dpi: int = ocr_pages.DEFAULT_DPI,
@@ -595,12 +602,32 @@ def _collect_deeds_richmond(
     include_our: bool = True,
     ui_doctor=None,
 ) -> IntakeOutcome:
-    """Проход по Richmond County Clerk (Staten Island) — первый настроенный вариант."""
+    """Проход по Richmond County Clerk (Staten Island) — первый настроенный вариант.
+
+    Если прямой запрос списка не проходит (Cloudflare, сеть, истёкший
+    сертификат), список открывается в настоящем браузере и разбирается по
+    сохранённой странице — ``list_browser`` подменяет этот резерв.
+    """
     neighbour_lots = parse_lot_list(neighbours)
     target_dir = Path(folder) if folder is not None else Path.cwd() / DESCR_DIR_NAME
     target_dir.mkdir(parents=True, exist_ok=True)
 
     fetch = fetch_list or _default_fetch_list
+
+    def fetch_list_in_browser(block: int, lot: int) -> str:
+        return rcclerk.fetch_list_via_browser(
+            block, lot,
+            base=base_url, save_dir=target_dir,
+            on_step=progress, should_stop=should_stop,
+        )
+
+    # Резерв списка через настоящий браузер живёт во встроенной цепочке: если
+    # вызывающий подменил fetch_list, он владеет всей стадией списка целиком
+    # (так сценарии тестируются без настоящего браузера).
+    browser_fetch = list_browser
+    if browser_fetch is None and fetch_list is None:
+        browser_fetch = fetch_list_in_browser
+
     download = downloader or make_downloader(
         auto_save=auto_save, downloads_dir=downloads_dir, base_url=base_url,
         progress=progress, should_stop=should_stop, watch_timeout=pdf_wait_sec,
@@ -631,12 +658,35 @@ def _collect_deeds_richmond(
         say(f"{who}: блок {block_no}, лот {lot_value} — читаю список документов…")
         try:
             html = fetch(block_no, lot_value)
-        except rcclerk.CloudflareBlocked as exc:
-            outcome.missing.append(f"{who} (лот {lot_value}): список закрыт проверкой Cloudflare — {exc}")
-            continue
         except Exception as exc:  # noqa: BLE001 - сеть бывает разной
-            outcome.missing.append(f"{who} (лот {lot_value}): список не открылся — {exc}")
-            continue
+            check_stop()
+            if browser_fetch is not None:
+                say(f"{who} (лот {lot_value}): прямой список не открылся ({exc}) — пробую резерв: открыть список в браузере…")
+                try:
+                    html = browser_fetch(block_no, lot_value)
+                except rcclerk.DownloadStopped as stopped:
+                    raise IntakeCancelled(str(stopped) or "сбор описаний остановлен") from stopped
+                except Exception as browser_exc:  # noqa: BLE001 - браузер тоже может не ответить
+                    check_stop()
+                    heading = (
+                        "список закрыт проверкой Cloudflare"
+                        if isinstance(exc, rcclerk.CloudflareBlocked)
+                        else "список не открылся"
+                    )
+                    outcome.missing.append(
+                        f"{who} (лот {lot_value}): {heading} — {exc}; "
+                        f"резерв через браузер тоже не удался — {browser_exc}"
+                    )
+                    continue
+                say(f"{who} (лот {lot_value}): список прочитан через браузер")
+            else:
+                heading = (
+                    "список закрыт проверкой Cloudflare"
+                    if isinstance(exc, rcclerk.CloudflareBlocked)
+                    else "список не открылся"
+                )
+                outcome.missing.append(f"{who} (лот {lot_value}): {heading} — {exc}")
+                continue
         rows = rcclerk.parse_document_rows(html)
         if not rows:
             outcome.missing.append(

@@ -1066,3 +1066,165 @@ def test_download_with_fallback_calls_cleanup_on_browser_success(tmp_path):
     assert timeline == ["before:287469", "cleanup:287469"]
 
 
+
+# ------------------------- резерв через браузер при мёртвом прямом методе
+
+
+def test_network_error_falls_to_the_browser_rung(tmp_path):
+    """SSL/сеть умерла — лестница обязана открыть браузер, а не сдаться."""
+    import urllib.error
+
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    steps: list[str] = []
+
+    def refusing(request, timeout=0):
+        raise urllib.error.URLError(
+            "<urlopen error [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: "
+            "certificate has expired (_ssl.c:1000)>"
+        )
+
+    path, rung = rcclerk.download_with_fallback(
+        NEWEST_ID, tmp_path / "raw.pdf",
+        opener=refusing,
+        open_browser=_browser_that_saves(downloads),
+        downloads_dir=downloads, watch_timeout=2.0, poll=0.05,
+        on_step=steps.append,
+    )
+    assert rung == "browser" and path.read_bytes().startswith(b"%PDF-")
+    assert any("открываю браузер" in step for step in steps)
+
+
+def test_network_error_without_a_downloaded_file_ends_in_the_manual_step(tmp_path):
+    import urllib.error
+
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+
+    def refusing(request, timeout=0):
+        raise urllib.error.URLError("SSL: certificate has expired")
+
+    with pytest.raises(rcclerk.ManualStepNeeded) as manual:
+        rcclerk.download_with_fallback(
+            NEWEST_ID, tmp_path / "raw.pdf",
+            opener=refusing,
+            open_browser=lambda url: None,
+            downloads_dir=downloads, watch_timeout=0.2, poll=0.05,
+        )
+    assert rcclerk.document_pdf_url(NEWEST_ID) in str(manual.value)
+
+
+# ------------------------- резерв списка: сохранение страницы из браузера
+
+
+def test_saved_list_page_is_read_back_and_parsed(tmp_path):
+    import browser_save
+
+    state = {"windows": [browser_save.BrowserWindow(handle=1, title="Вкладка", executable="chrome.exe")]}
+    html = _table_html([
+        (str(NEWEST_ID), "DEED", "05/14/2019"),
+        (str(OLDEST_ID), "DEED", "06/14/1974"),
+    ])
+
+    def open_it(url: str) -> None:
+        state["windows"].append(
+            browser_save.BrowserWindow(handle=2, title="Show Results Blocks", executable="chrome.exe")
+        )
+
+    def confirm(handle, **kwargs):
+        Path(kwargs["target"]).write_bytes(html.encode("utf-8"))
+        return "confirmed"
+
+    text = rcclerk.fetch_list_via_browser(
+        BLOCK, LOT, save_dir=tmp_path,
+        open_browser=open_it,
+        windows_fn=lambda: list(state["windows"]),
+        foreground_fn=lambda handle: True,
+        press_ctrl_s_fn=lambda: True,
+        confirm_fn=confirm,
+        watch_timeout=5.0, poll=0.01, ready_delay=0.0, save_retry_sec=0.05,
+    )
+    rows = rcclerk.parse_document_rows(text)
+    assert [row.endorsement_id for row in rows] == [str(NEWEST_ID), str(OLDEST_ID)]
+    assert (tmp_path / f"LIST_PAGE_{BLOCK}-{LOT}.html").is_file()
+
+
+def test_mhtml_saved_page_is_unwrapped_for_parsing():
+    """«Веб-страница, один файл» (MHTML) — тоже честный источник списка."""
+    import base64
+
+    html = _table_html([(str(NEWEST_ID), "DEED", "05/14/2019")])
+    payload = base64.b64encode(html.encode("utf-8")).decode("ascii")
+    mhtml = (
+        "From: <Saved by browser>\r\n"
+        "Subject: Show Results Blocks\r\n"
+        "MIME-Version: 1.0\r\n"
+        "Content-Type: multipart/related; boundary=\"----=_NextPart\"\r\n"
+        "\r\n"
+        "------=_NextPart\r\n"
+        "Content-Type: text/html; charset=utf-8\r\n"
+        "Content-Transfer-Encoding: base64\r\n"
+        "\r\n"
+        f"{payload}\r\n"
+        "------=_NextPart--\r\n"
+    )
+    text = rcclerk._saved_page_html(mhtml.encode("utf-8"))
+    rows = rcclerk.parse_document_rows(text)
+    assert [row.endorsement_id for row in rows] == [str(NEWEST_ID)]
+
+
+def test_saved_page_without_rows_is_rejected_and_the_save_is_retried(tmp_path):
+    """Сохранилась не та страница (проверка/предупреждение) — пробую снова."""
+    import browser_save
+
+    state = {"windows": [], "saves": 0}
+    real = _table_html([(str(NEWEST_ID), "DEED", "05/14/2019")])
+    junk = "<html><body>Your connection is not private</body></html>"
+
+    def open_it(url: str) -> None:
+        state["windows"].append(
+            browser_save.BrowserWindow(handle=2, title="Show Results Blocks", executable="chrome.exe")
+        )
+
+    def confirm(handle, **kwargs):
+        state["saves"] += 1
+        data = junk if state["saves"] == 1 else real
+        Path(kwargs["target"]).write_bytes(data.encode("utf-8"))
+        return "confirmed"
+
+    text = rcclerk.fetch_list_via_browser(
+        BLOCK, LOT, save_dir=tmp_path,
+        open_browser=open_it,
+        windows_fn=lambda: list(state["windows"]),
+        foreground_fn=lambda handle: True,
+        press_ctrl_s_fn=lambda: True,
+        confirm_fn=confirm,
+        watch_timeout=5.0, poll=0.01, ready_delay=0.0, save_retry_sec=0.05,
+    )
+    assert state["saves"] == 2
+    assert rcclerk.parse_document_rows(text)
+
+
+def test_list_browser_timeout_gives_the_manual_step_with_the_link(tmp_path):
+    with pytest.raises(rcclerk.ManualStepNeeded) as manual:
+        rcclerk.fetch_list_via_browser(
+            BLOCK, LOT, save_dir=tmp_path,
+            open_browser=lambda url: None,
+            windows_fn=lambda: [],
+            foreground_fn=lambda handle: True,
+            press_ctrl_s_fn=lambda: True,
+            confirm_fn=lambda handle, **kwargs: "",
+            watch_timeout=0.1, poll=0.01,
+        )
+    message = str(manual.value)
+    assert rcclerk.results_url(BLOCK, LOT) in message
+    assert f"LIST_PAGE_{BLOCK}-{LOT}.html" in message
+
+
+def test_without_windows_automation_the_manual_step_explains_the_save(tmp_path, monkeypatch):
+    import browser_save
+
+    monkeypatch.setattr(browser_save, "available", lambda: False)
+    with pytest.raises(rcclerk.ManualStepNeeded) as manual:
+        rcclerk.fetch_list_via_browser(BLOCK, LOT, save_dir=tmp_path)
+    assert rcclerk.results_url(BLOCK, LOT) in str(manual.value)

@@ -250,6 +250,233 @@ def _decode_html(payload: bytes, charset: str = "") -> str:
     return payload.decode("utf-8", errors="replace")
 
 
+#: Сколько секунд ждать, пока человек в браузере пройдёт проверку или
+#: предупреждение и страница списка сохранится по Ctrl+S («резервный метод»).
+LIST_BROWSER_WAIT_SEC: float = 90.0
+
+#: Заголовок окна браузера должен быть столько секунд стабилен перед Ctrl+S.
+LIST_PAGE_STABLE_SEC: float = 1.2
+
+#: Сколько раз за ожидание пробую сохранить страницу списка.
+LIST_SAVE_ATTEMPTS: int = 2
+
+#: Пауза между попытками сохранить страницу: после неудачной (например, когда
+#: вместо списка сохранилась страница проверки или предупреждения) ждём, пока
+#: человек доведёт страницу списка до ума, и пробуем снова.
+LIST_SAVE_RETRY_SEC: float = 3.0
+
+
+def _saved_page_html(data: bytes) -> str:
+    """HTML сохранённой страницы браузера, включая MHTML («веб-страница, один файл»)."""
+    head = data.lstrip()[:512].lower()
+    if head.startswith((b"from:", b"mime-version:", b"content-type:")):
+        import email
+
+        message = email.message_from_bytes(data)
+        for part in message.walk():
+            if part.get_content_type() == "text/html":
+                payload = part.get_payload(decode=True)
+                if payload:
+                    return _decode_html(payload, str(part.get_content_charset() or ""))
+        raise RcclerkError("сохранённая страница не содержит HTML — в MHTML нет части text/html")
+    return _decode_html(data)
+
+
+def _find_saved_page(folder: Path, stem: str) -> Optional[Path]:
+    """Сохранённый файл страницы списка: имя с нужным началом, не докачанный кусок."""
+    best: Optional[Path] = None
+    try:
+        entries = list(folder.iterdir())
+    except OSError:
+        return None
+    for path in entries:
+        if not path.is_file() or not path.name.startswith(stem):
+            continue
+        if path.name.lower().endswith(PARTIAL_SUFFIXES):
+            continue
+        try:
+            stamp = path.stat().st_mtime
+        except OSError:
+            continue
+        if best is None or stamp >= best.stat().st_mtime:
+            best = path
+    return best
+
+
+def fetch_list_via_browser(
+    block: int | str,
+    lot: int | str,
+    *,
+    base: str = BASE_URL,
+    save_dir: str | Path | None = None,
+    watch_timeout: float = LIST_BROWSER_WAIT_SEC,
+    poll: float = 0.5,
+    ready_delay: float = LIST_PAGE_STABLE_SEC,
+    save_attempts: int = LIST_SAVE_ATTEMPTS,
+    save_retry_sec: float = LIST_SAVE_RETRY_SEC,
+    open_browser=None,
+    windows_fn=None,
+    foreground_fn=None,
+    press_ctrl_s_fn=None,
+    confirm_fn=None,
+    on_step=None,
+    should_stop=None,
+) -> str:
+    """Список документов через настоящий браузер — резерв, когда прямой запрос мёртв.
+
+    Страница списка открывается как её открыл бы человек; когда окно загрузилось,
+    страница сохраняется по Ctrl+S (диалог «Сохранить как» подтверждается
+    автоматически), и ``parse_document_rows`` разбирает сохранённый файл — в том
+    числе MHTML («веб-страница, один файл»). Проверку «вы не робот», капчу и
+    предупреждения браузера (включая предупреждение о сертификате) человек
+    проходит сам в открывшемся окне: автоматика их не трогает и просто ждёт,
+    пока страница списка станет настоящей — сохранённый файл без строк
+    документов отбрасывается, и попытка повторяется.
+
+    Файл страницы кладётся в ``save_dir`` как ``LIST_PAGE_<block>-<lot>.html``
+    (и остаётся диагностикой рядом с заданием). Если за ``watch_timeout`` список
+    сохранить не удалось — ``ManualStepNeeded`` со ссылкой и папкой для ручного
+    шага.
+    """
+    import tempfile
+    import time
+
+    import browser_save
+
+    if windows_fn is None and not browser_save.available():
+        raise ManualStepNeeded(
+            f"автоматика Windows (клавиатура/окна) недоступна — сохраните список вручную. "
+            f"Откройте ссылку: {results_url(block, lot, base=base)} — и сохраните страницу "
+            f"списка (Ctrl+S) в папку описаний",
+            results_url(block, lot, base=base),
+            folder=save_dir,
+        )
+
+    url = results_url(block, lot, base=base)
+    folder = (
+        Path(save_dir) if save_dir is not None
+        else Path(tempfile.mkdtemp(prefix="rcclerk_list_"))
+    )
+    folder.mkdir(parents=True, exist_ok=True)
+    stem = f"LIST_PAGE_{int(block)}-{int(lot)}"
+    target = folder / f"{stem}.html"
+
+    def step(message: str) -> None:
+        if on_step is not None:
+            on_step(message)
+
+    def check_stop() -> None:
+        if should_stop is not None and should_stop():
+            raise DownloadStopped("остановлено пользователем")
+
+    def read_saved() -> Optional[str]:
+        """HTML сохранённого списка, если файл уже похож на настоящую страницу списка."""
+        saved = _find_saved_page(folder, stem)
+        if saved is None:
+            return None
+        try:
+            html = _saved_page_html(saved.read_bytes())
+        except (OSError, RcclerkError):
+            return None
+        return html if parse_document_rows(html) else None
+
+    list_windows_fn = windows_fn or browser_save.list_windows
+    bring = foreground_fn or browser_save.foreground
+    press_s = press_ctrl_s_fn or browser_save.press_ctrl_s
+    confirm = confirm_fn or browser_save.confirm_open_save_dialog
+
+    try:
+        baseline = {window.handle: window.title for window in list_windows_fn()}
+    except Exception:  # noqa: BLE001 - список окон не критичен
+        baseline = {}
+
+    step(f"резерв: открываю список в браузере — {url}")
+    open_it = open_browser or _open_in_browser
+    try:
+        open_it(url)
+    except Exception as exc:  # noqa: BLE001 - браузера может не быть вовсе
+        raise ManualStepNeeded(
+            f"не удалось открыть браузер ({exc}). Откройте ссылку вручную: {url} — "
+            f"и сохраните страницу списка (Ctrl+S) в папку {folder} именем {stem}.html",
+            url, folder=folder,
+        ) from exc
+
+    pinned_handle = 0
+    pinned_title = ""
+    stable_since = time.monotonic()
+    last_attempt = 0.0
+    attempts = 0
+    deadline = time.monotonic() + max(0.0, float(watch_timeout))
+    while True:
+        check_stop()
+        html = read_saved()
+        if html is not None:
+            step(f"список прочитан из сохранённой страницы {stem}.html")
+            return html
+        try:
+            windows = list(list_windows_fn())
+        except Exception:  # noqa: BLE001
+            windows = []
+        now = time.monotonic()
+        pinned = next((window for window in windows if window.handle == pinned_handle), None)
+        if pinned is None:
+            changed = [
+                window for window in windows
+                if browser_save.is_supported_browser(window.executable, window.image_path)
+                and window.title
+                and (window.handle not in baseline or baseline[window.handle] != window.title)
+                and not browser_save.looks_like_save_dialog(window.title)
+            ]
+            if changed:
+                pinned = changed[0]
+                pinned_handle, pinned_title = pinned.handle, pinned.title
+                stable_since = now
+                step(f"окно браузера: «{pinned.title}»")
+        elif pinned.title != pinned_title:
+            pinned_title = pinned.title
+            stable_since = now
+        elif (
+            attempts < max(1, int(save_attempts))
+            and now - stable_since >= max(0.0, float(ready_delay))
+            and now - last_attempt >= max(0.0, float(save_retry_sec))
+            and not browser_save.looks_like_save_dialog(pinned.title)
+            and not browser_save.looks_like_cloudflare_page(pinned.title)
+        ):
+            attempts += 1
+            last_attempt = now
+            step(
+                f"сохраняю страницу списка по Ctrl+S (попытка {attempts} из {int(save_attempts)}): "
+                f"«{pinned.title}»; если браузер показывает проверку или предупреждение — "
+                f"пройдите его вручную в окне браузера"
+            )
+            if bring(pinned.handle) and press_s():
+                try:
+                    confirm(
+                        pinned.handle,
+                        target=target,
+                        # сохранение веб-страницы здесь — цель, а не ошибка
+                        is_webpage_fn=lambda handle: False,
+                        windows_fn=list_windows_fn,
+                    )
+                except Exception:  # noqa: BLE001 - диалог мог не открыться
+                    pass
+        if now >= deadline:
+            break
+        time.sleep(max(0.02, float(poll)))
+
+    hint = (
+        f"Откройте ссылку вручную: {url} — и сохраните страницу списка (Ctrl+S) "
+        f"в папку {folder} именем {stem}.html"
+    )
+    leftover = _find_saved_page(folder, stem)
+    if leftover is not None:
+        hint += f" (файл {leftover.name} сохранён, но строк документов в нём нет)"
+    raise ManualStepNeeded(
+        f"за {int(watch_timeout)} с список не сохранён из браузера. {hint}",
+        url, folder=folder,
+    )
+
+
 def document_info_url(endorsement_id: int | str, *, base: str = BASE_URL) -> str:
     """Карточка документа."""
     return f"{base}/Search/ViewDocumentInfo/{int(endorsement_id)}"
@@ -845,7 +1072,8 @@ def download_with_fallback(
     """
     Скачивает документ, спускаясь по лестнице: прямо → браузер → человек.
 
-    1. **Прямое скачивание** (`download_pdf`). Работает, если Cloudflare не мешает.
+    1. **Прямое скачивание** (`download_pdf`). Работает, если Cloudflare не мешает
+       и прямой запрос до сайта доходит (сеть и сертификат в порядке).
     2. **Браузер**: открываем ссылку и ждём завершения проверки Cloudflare. Когда
        заголовок браузерного окна показывает уже загруженный PDF, безопасный хук
        один раз отправляет Ctrl+S именно этому браузеру. Затем файл подхватывается
@@ -892,6 +1120,11 @@ def download_with_fallback(
                 time.sleep(0.2)
         except CloudflareBlocked:
             step("прямое скачивание закрыто проверкой Cloudflare — открываю браузер")
+            break
+        except RcclerkError as exc:
+            # Прямой метод умер (сеть, истёкший сертификат, неизвестный вид
+            # ответа) — резервный путь тот же, что при Cloudflare: браузер.
+            step(f"прямое скачивание не удалось ({exc}) — открываю браузер")
             break
 
     watch_dirs = candidate_downloads_dirs(downloads_dir)

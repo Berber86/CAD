@@ -3947,8 +3947,9 @@ class SurveyApp(ctk.CTk):
         self.config_data.setdefault("ui", {})["manual_mode_auto"] = enabled
         if enabled:
             self._set_status(
-                "Точный ручной режим включён для очереди и «Автопотока»: обрезки Шага 0, "
-                "классический разбор по одному лоту на PDF, всегда через ИИ; OUR OLD — резерв.",
+                "Точный ручной режим включён для очереди и «Автопотока»: выборка релевантных "
+                "страниц jev/Microsoft (при недоступности поиска — обрезки Шага 0), классический "
+                "разбор по одному лоту на PDF, всегда через ИИ; OUR OLD — резерв.",
                 key=True,
             )
         else:
@@ -5655,7 +5656,8 @@ class SurveyApp(ctk.CTk):
                 stream_session = None
                 stream_msg = (
                     "ТОЧНО КАК В РУЧНОМ РЕЖИМЕ: параллельный многоконтурный разбор отключён; "
-                    "после сбора использую обрезки Шага 0 и обычный разбор Шага 1 через ИИ."
+                    "после сбора использую выборку релевантных страниц (jev/Microsoft) "
+                    "и обычный разбор Шага 1 через ИИ."
                 )
                 self._step0_lines.append((log_mode.LEVEL_KEY, self._step0_timestamp(stream_msg)))
                 self._record_session_entry("шаг0", stream_msg, log_mode.LEVEL_KEY, to_job_sink=False)
@@ -6244,17 +6246,130 @@ class SurveyApp(ctk.CTk):
             self._consume_closed_auto_stream()
         self._finish_auto_submit_step0(items, paths, roles)
 
-    def _auto_submit_step0_exact_manual(self, outcome: Any, current: tuple[str, str, str, str]) -> None:
-        """Передаёт в классический парсер Шага 1 обрезки (если доступны) или полные PDF, всегда через ИИ."""
-        def continue_after_autocad(acad_error: str | None) -> None:
-            if acad_error:
-                brief = acad_error.splitlines()[0].strip()
-                self._step0_auto_last_error = f"AutoCAD недоступен или не отвечает — дальнейшие шаги пропущены ({brief})"
-                self._stop_auto_transition(
-                    "Автопоток остановлен перед разбором PDF "
-                    f"(AutoCAD недоступен или не отвечает — дальнейшие шаги пропущены): {acad_error}"
+    def _start_exact_manual_page_selection(self, outcome: Any, done: Any) -> None:
+        """Выборка релевантных страниц jev/Microsoft в фоне; done(replacements) — в Tk-потоке.
+
+        ``replacements`` сопоставляет полный PDF с копией только релевантных
+        страниц. Пустой словарь — обычное поведение: обрезки Шага 0.
+        """
+        full_paths: list[Path] = []
+        try:
+            folder = Path(outcome.folder).resolve()
+            for record in getattr(outcome, "records", ()) or ():
+                name = str(getattr(record, "file", "") or "").strip()
+                if not name or Path(name).name != name:
+                    continue
+                path = folder / name
+                if path.is_file() and path.resolve().parent == folder:
+                    full_paths.append(path)
+        except (OSError, TypeError, ValueError):
+            full_paths = []
+        runtime_cfg = None
+        if full_paths:
+            try:
+                runtime_cfg = self._build_runtime_config()
+            except Exception:  # noqa: BLE001 - без конфига остаются обрезки Шага 0
+                runtime_cfg = None
+        if not full_paths or runtime_cfg is None:
+            done({})
+            return
+        generation = self._generation
+
+        def run() -> None:
+            replacements: dict[Path, Path] = {}
+            try:
+                replacements = self._exact_manual_relevant_pages(
+                    runtime_cfg, full_paths, generation=generation)
+            except Exception:  # noqa: BLE001 - выборка не должна губить разбор
+                replacements = {}
+            self._post("exact_manual_pages_done", (done, replacements), generation=generation)
+
+        self._start_background(run)
+
+    def _exact_manual_relevant_pages(
+        self, runtime_cfg: tuple[Any, ...], full_paths: list[Path], *, generation: int,
+    ) -> dict[Path, Path]:
+        """Выборка релевантных страниц jev/Microsoft для точного ручного режима.
+
+        Работает в фоновом потоке (см. ``_start_exact_manual_page_selection``):
+        для каждого полного PDF ищутся страницы с обходом границ — тем же поиском,
+        что в обычном автопотоке, — и рядом с исходником пишется копия только
+        этих страниц. Копия становится источником классического разбора.
+        Любая ошибка поиска не мешает разбору: остаются обрезки Шага 0.
+        """
+        from multiple_description_pipeline import write_candidate_pages_pdf
+        from multiple_description_runtime import provider_target
+
+        base_cfg, provider, model, key, secret = runtime_cfg
+        cfg = copy.deepcopy(base_cfg)
+        search_cfg = copy.deepcopy(cfg.get("multiple_description_search") or {})
+        search_cfg["enabled"] = True  # поиск включён только для этого прохода
+        search_cfg["threshold"] = self._page_search_threshold
+        cfg["multiple_description_search"] = search_cfg
+
+        def progress(line: str) -> None:
+            self._post("step0_stream_progress", self._step0_timestamp(line), generation=generation)
+
+        def current() -> bool:
+            return (not self._step0_stop.is_set() and not self._closing
+                    and generation == self._generation)
+
+        try:
+            router = provider_target(cfg, "routerai", legal_page_search.PRIMARY, key_secret=secret,
+                                     explicit_key=key if provider == "routerai" else None)
+            api_key, base_url = router.key, router.base_url
+        except Exception as exc:  # noqa: BLE001 - нет ключа/адреса — работаем без выборки
+            progress(
+                "ТОЧНО КАК В РУЧНОМ РЕЖИМЕ: выборка релевантных страниц (jev/Microsoft) недоступна "
+                f"({type(exc).__name__}) — разберу обрезки Шага 0."
+            )
+            return {}
+
+        replacements: dict[Path, Path] = {}
+        for full in full_paths:
+            if not current():
+                break
+            candidates: list[int] = []
+            try:
+                search = legal_page_search.search_pdf(
+                    full, cfg, api_key=api_key, base_url=base_url,
+                    threshold=self._page_search_threshold,
+                    current=current, progress=progress,
                 )
-                return
+                candidates = sorted({int(n) for n in (search.get("candidate_pages") or []) if int(n) > 0})
+            except Exception as exc:  # noqa: BLE001 - один файл не срывает выборку остальных
+                if not current():
+                    break
+                progress(
+                    f"ТОЧНО КАК В РУЧНОМ РЕЖИМЕ: выборка релевантных страниц для {full.name} не удалась "
+                    f"({type(exc).__name__}) — беру обрезки Шага 0."
+                )
+                continue
+            if not candidates:
+                progress(
+                    f"ТОЧНО КАК В РУЧНОМ РЕЖИМЕ: выборка релевантных страниц — в {full.name} страниц "
+                    "с обходом границ не найдено; беру обрезки Шага 0."
+                )
+                continue
+            copied = write_candidate_pages_pdf(full, candidates)
+            if copied is None:
+                continue
+            replacements[full] = copied
+            pages_text = ", ".join(str(n) for n in candidates)
+            progress(
+                f"ТОЧНО КАК В РУЧНОМ РЕЖИМЕ: выборка релевантных страниц (jev/Microsoft): "
+                f"{full.name} — стр. {pages_text}; копия {copied.name}."
+            )
+        return replacements
+
+    def _auto_submit_step0_exact_manual(self, outcome: Any, current: tuple[str, str, str, str]) -> None:
+        """Передаёт в классический парсер Шага 1 выбранные страницы или обрезки, всегда через ИИ.
+
+        Перед разбором идёт выборка релевантных страниц jev/Microsoft (как в
+        обычном автопотоке): её вердикт становится источником классического
+        разбора, а при недоступности поиска остаются обрезки Шага 0.
+        """
+        def finish_parse_setup(replacements: dict[Path, Path]) -> None:
             try:
                 folder = Path(outcome.folder).resolve()
             except (OSError, TypeError, ValueError) as exc:
@@ -6283,6 +6398,9 @@ class SurveyApp(ctk.CTk):
                 is_old = (str(getattr(record, "tag", "") or "").upper() == "OLD"
                           or lot_identity.is_old_tag(full_path))
                 candidates: list[Path] = []
+                selected = replacements.get(full_path)
+                if selected is not None:
+                    candidates.append(selected)
                 trimmed_name = safe_name(getattr(record, "trimmed", ""))
                 if trimmed_name:
                     candidates.append(folder / trimmed_name)
@@ -6376,8 +6494,14 @@ class SurveyApp(ctk.CTk):
                     "Автопоток остановлен: ни один собранный PDF не открылся — начертить нечего."
                 )
                 return
+            selected_sources = set(replacements.values())
             for item in items:
                 item.is_main = primary_path is not None and item.path == primary_path
+                if item.path in selected_sources:
+                    # Копия содержит только страницы, отобранные выборкой
+                    # jev/Microsoft, — все её страницы и есть вердикт поиска.
+                    item.set_pages(1, item.total_pages)
+                    item.pages_note = "страницы отобраны выборкой релевантных страниц (jev/Microsoft)"
                 item.set_mode(True)  # каждый файл — принудительно через ИИ, включая PDF с текстовым слоем
             if errors:
                 self._step0_log(
@@ -6410,7 +6534,8 @@ class SurveyApp(ctk.CTk):
             self._step0_auto_last_error = ""
             self._step0_log(
                 f"ТОЧНО КАК В РУЧНОМ РЕЖИМЕ: передаю {len(items)} PDF "
-                "(обрезки Шага 0, если доступны) в классический парсер Шага 1; у каждого выбран ИИ.",
+                "(страницы выбраны jev/Microsoft, при недоступности поиска — обрезки Шага 0) "
+                "в классический парсер Шага 1; у каждого выбран ИИ.",
                 level=log_mode.LEVEL_KEY,
             )
             try:
@@ -6426,6 +6551,21 @@ class SurveyApp(ctk.CTk):
                 self._stop_auto_transition("Автопоток остановлен: классический разбор PDF не запустился.")
                 return
             self.step0_stop_button.configure(state="normal")
+
+        def continue_after_autocad(acad_error: str | None) -> None:
+            if acad_error:
+                brief = acad_error.splitlines()[0].strip()
+                self._step0_auto_last_error = f"AutoCAD недоступен или не отвечает — дальнейшие шаги пропущены ({brief})"
+                self._stop_auto_transition(
+                    "Автопоток остановлен перед разбором PDF "
+                    f"(AutoCAD недоступен или не отвечает — дальнейшие шаги пропущены): {acad_error}"
+                )
+                return
+            # Выборка релевантных страниц (jev/Microsoft) идёт до классического
+            # разбора и в фоне: страницы PDF готовятся партиями, Tk не должен
+            # замирать. Недоступность поиска не мешает — остаются обрезки Шага 0.
+            self._start_exact_manual_page_selection(outcome, finish_parse_setup)
+
         self._preflight_autocad_async(False, continue_after_autocad, context="_auto_submit_step0_exact_manual")
 
     def _finish_auto_submit_step0(
@@ -14385,6 +14525,9 @@ class SurveyApp(ctk.CTk):
         """Обработка одного сообщения из рабочего потока (тело прежнего цикла)."""
         if kind == "acad_preflight_done":
             self._finish_autocad_preflight(payload)
+        elif kind == "exact_manual_pages_done":
+            done, replacements = payload
+            done(replacements)
         elif kind == "valid_secret":
             self._last_valid_secret = str(payload)
         elif kind == "round_usages":

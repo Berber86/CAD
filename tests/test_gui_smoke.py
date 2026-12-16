@@ -6250,6 +6250,17 @@ def test_exact_manual_autoflow_uses_trimmed_pdfs_and_forces_ai(gui, tmp_path, mo
     monkeypatch.setattr(app, "_submit_pdf_set", submit)
     outcome = SimpleNamespace(ok=True, missing=[], folder=folder, records=[our_new, our_old, neighbour])
     app._auto_submit_step0_outcome(outcome)
+    # Выборка релевантных страниц (jev/Microsoft) идёт в фоне и продолжает
+    # разбор через очередь событий; в тесте ключа RouterAI нет — поиск сразу
+    # отказывает, и классический разбор собирается на обрезках Шага 0.
+    import time
+
+    for _ in range(500):
+        app._drain_events()
+        if "items" in captured:
+            break
+        time.sleep(.01)
+    assert "items" in captured, "классический разбор не дождался отказа выборки страниц"
 
     items = captured["items"]
     assert {item.path.name for item in items} == {our_new.trimmed, neighbour.trimmed}
@@ -6261,6 +6272,79 @@ def test_exact_manual_autoflow_uses_trimmed_pdfs_and_forces_ai(gui, tmp_path, mo
     }
     assert app._step0_exact_auto_context["fallback_old_path"].name == our_old.file
     assert app._step0_auto_stage == "parse"
+    assert app._multi_pdf_enabled() is False
+    assert captured["kwargs"] == {"scene_mode": "update", "fresh": True}
+
+
+def test_exact_manual_autoflow_selects_relevant_pages_via_jev_microsoft(gui, tmp_path, monkeypatch):
+    """Галочка не отключает выборку релевантных страниц: вердикт jev/Microsoft ведёт разбор."""
+    from types import SimpleNamespace
+
+    import multiple_description_runtime
+
+    app = gui.SurveyApp()
+    folder = tmp_path / "01_описания"
+    our_new = gui.deed_store.store_pdf(
+        folder, _step0_pdf(tmp_path / "our-new-source.pdf"), role="our", lot=32,
+        tag="NEW", block=6323, pages="2", trimmed_source=_step0_pdf(tmp_path / "trim-new.pdf"),
+    )
+    our_old = gui.deed_store.store_pdf(
+        folder, _step0_pdf(tmp_path / "our-old-source.pdf"), role="our", lot=32,
+        tag="OLD", block=6323,
+    )
+    neighbour = gui.deed_store.store_pdf(
+        folder, _step0_pdf(tmp_path / "neighbour-source.pdf"), role="neighbour", lot=30,
+        tag="NEW", block=6323, pages="2", trimmed_source=_step0_pdf(tmp_path / "trim-neighbour.pdf"),
+    )
+    identity = ("10 TEST STREET", "Staten Island", "6323", "32")
+    _fill_step0(app, block=identity[2], lot=identity[3], folder=folder)
+    app.step0_address_var.set(identity[0])
+    app._step0_auto_identity = identity
+    app._step0_auto_stage = "intake"
+    app._step0_exact_manual_active = True
+    captured = {}
+    searches: list[str] = []
+
+    def submit(items, **kwargs):
+        captured["items"] = list(items)
+        captured["kwargs"] = kwargs
+        app._busy = True
+
+    def fake_search(path, config, **kwargs):
+        searches.append(path.name)
+        pages = {"OUR LOT 32 NEW.pdf": [1, 2], "OUR LOT 32 OLD.pdf": [2],
+                 "LOT 30 NEW.pdf": [1, 2]}
+        return {"candidate_pages": pages[path.name]}
+
+    monkeypatch.setattr(multiple_description_runtime, "provider_target",
+                        lambda *a, **k: SimpleNamespace(key="fake", base_url="https://routerai.test/api/v1"))
+    monkeypatch.setattr(gui.legal_page_search, "search_pdf", fake_search)
+    monkeypatch.setattr(app, "_submit_pdf_set", submit)
+    outcome = SimpleNamespace(ok=True, missing=[], folder=folder,
+                              records=[our_new, our_old, neighbour])
+    app._auto_submit_step0_outcome(outcome)
+
+    import time
+
+    for _ in range(500):
+        app._drain_events()
+        if "items" in captured:
+            break
+        time.sleep(.01)
+
+    assert "items" in captured, "классический разбор не дождался выборки релевантных страниц"
+    assert sorted(searches) == ["LOT 30 NEW.pdf", "OUR LOT 32 NEW.pdf", "OUR LOT 32 OLD.pdf"]
+    items = captured["items"]
+    assert {item.path.name for item in items} == {"OUR LOT 32 NEW_p1,2.pdf", "LOT 30 NEW_p1,2.pdf"}
+    assert {item.path.name: item.is_main for item in items} == {
+        "OUR LOT 32 NEW_p1,2.pdf": True, "LOT 30 NEW_p1,2.pdf": False}
+    for item in items:
+        assert item.use_llm and not item.economy and not item.auto_mode
+        assert "jev/Microsoft" in item.pages_note
+        assert item.path.is_file()
+    # Резерв OUR OLD тоже берёт страницы из выборки, а не весь PDF.
+    assert app._step0_exact_auto_context["fallback_old_path"].name == "OUR LOT 32 OLD_p2.pdf"
+    assert app._step0_exact_auto_context["fallback_old_path"].is_file()
     assert app._multi_pdf_enabled() is False
     assert captured["kwargs"] == {"scene_mode": "update", "fresh": True}
 
